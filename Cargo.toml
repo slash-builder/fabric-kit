@@ -1,0 +1,34 @@
+[package]
+name = "fabric-kit"
+version = "0.1.0"
+authors = ["Douglas Lockamy <dlockamy@lockamystudios.com>"]
+edition = "2021"
+description = "Brand-neutral Quickring SDK — topic pub/sub, scene-state, family-graph sync, and pairing primitives for the Lockamy Studios Kit ecosystem"
+repository = "https://github.com/quickring/fabric-kit"
+license = "Apache-2.0"
+keywords = ["quickring", "sdk", "pubsub", "messaging", "kit"]
+categories = ["network-programming", "asynchronous"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+prost = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+thiserror = "1.0"
+uuid = { version = "1", features = ["serde", "v4"] }
+async-trait = "0.1"
+
+# Internal Kit deps — published to nexus.softsurve.com cargo-hosted.
+# Switch to `version = "..."` once first releases land; using path-style
+# dependencies during scaffold so the workspace builds even before the
+# Nexus registry has anything in it.
+# message-kit = { version = "0.1", registry = "lockamy" }
+# identity-kit = { version = "0.1", registry = "lockamy" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+pretty_assertions = "1.4"
