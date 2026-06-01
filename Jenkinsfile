@@ -1,3 +1,8 @@
+// Centralized, pinned Rust toolchain image — bump here to move every stage at once.
+// Build, test, and publish run inside this container so the Rust version stays
+// decoupled from the Jenkins agent host. Pinned to latest stable as of 2026-06.
+def RUST_IMAGE = 'rust:1.94-slim'
+
 pipeline {
   agent any
 
@@ -20,7 +25,7 @@ pipeline {
     }
 
     stage('Build & Test') {
-      agent { docker { image 'rust:slim'; reuseNode true } }
+      agent { docker { image RUST_IMAGE; reuseNode true } }
       steps {
         sh '''
           cargo fmt --check
@@ -33,7 +38,7 @@ pipeline {
 
     stage('Publish') {
       when { buildingTag() }
-      agent { docker { image 'rust:slim'; reuseNode true } }
+      agent { docker { image RUST_IMAGE; reuseNode true } }
       steps {
         withCredentials([usernamePassword(
           credentialsId: 'nexus-credentials',
