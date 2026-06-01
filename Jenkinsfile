@@ -29,6 +29,7 @@ pipeline {
       agent { docker { image RUST_IMAGE; reuseNode true } }
       steps {
         sh '''
+          rustup component add rustfmt clippy
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
