@@ -1,0 +1,162 @@
+// Quickring fabric — v0 wire-protocol subset.
+//
+// Ticket: QR-2 (epic QR-1, "Current — v0").
+// Source of truth: the public Quickring protocol spec,
+// quickring/quickring.me/docs/protocol.md. Wire-affecting changes here need a
+// matching spec revision (see CONTRIBUTING.md).
+//
+// This file defines only the Quickring *fabric* messages. The Envelope, tag
+// correlation, the T/R/D grammar transport, and the addressing model are owned
+// by message-kit (DEV-2) and are NOT defined here — Fabric Kit depends on
+// message-kit, never the reverse. Fabric messages are carried inside the
+// message-kit envelope payload; that wiring is tracked as AGENT.md open work,
+// pending message-kit's first release.
+//
+// Naming convention (from the protocol spec):
+//   T*  = client→hub request       (carries a tag)
+//   R*  = hub→client reply         (echoes the request tag)
+//   D*  = hub→client async deliver (unsolicited)
+
+syntax = "proto3";
+
+package quickring.v1;
+
+// ---------------------------------------------------------------------------
+// Shared types
+// ---------------------------------------------------------------------------
+
+// Describes the connecting client. Sent in THello.
+message ClientInfo {
+  string device_id = 1;
+  string device_name = 2;
+  string platform = 3; // e.g. "macos"
+  string app_version = 4;
+}
+
+// Error codes surfaced via RError. Numbers are stable once assigned.
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  HELLO_REQUIRED = 1;       // a T-message arrived before THello
+  ALREADY_HELLOED = 2;      // a second THello on a session
+  VERSION_INCOMPATIBLE = 3; // TVersion negotiation failed
+  AUTH_INVALID = 4;         // THello credentials rejected
+  TAG_IN_USE = 5;           // duplicate in-flight tag on a connection
+  TOPIC_UNAUTHORIZED = 6;   // subscribe/publish to a topic the account can't access
+  TOPIC_INVALID = 7;        // malformed topic name
+  INTERNAL = 8;             // catch-all server error
+}
+
+// Presence state of a device. v0 surfaces ONLINE/OFFLINE only (no AWAY).
+enum PresenceState {
+  PRESENCE_STATE_UNSPECIFIED = 0;
+  ONLINE = 1;
+  OFFLINE = 2;
+}
+
+message DevicePresence {
+  string device_id = 1;
+  PresenceState state = 2;
+  int64 last_seen_ms = 3; // unix ms UTC
+}
+
+// Snapshot of the other devices on the account, returned in RHello (QR-6).
+// v0 does not push live updates (no DPresence) — this digest is read at Hello.
+message PresenceDigest {
+  repeated DevicePresence devices = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle (QR-4)
+// ---------------------------------------------------------------------------
+
+message TVersion {
+  string version = 1;           // e.g. "quickring.v1"
+  uint32 max_envelope_size = 2; // client's offered ceiling, in bytes
+}
+
+message RVersion {
+  string version = 1;
+  uint32 max_envelope_size = 2; // min(client offer, server 1 MiB ceiling)
+}
+
+message THello {
+  // v0 uses the placeholder static-creds gate (swap-for-OIDC in one file).
+  // Modeled as a oneof so real auth arms can be added without a wire break.
+  oneof auth {
+    string bearer_token = 1;
+  }
+  ClientInfo client_info = 2;
+}
+
+message RHello {
+  string session_id = 1;
+  string account_id = 2;
+  int64 server_time_ms = 3; // unix ms UTC
+  string resume_token = 4;  // stub in v0
+  PresenceDigest presence_digest = 5;
+}
+
+message TPing {
+  int64 client_time_ms = 1;
+}
+
+message RPing {
+  int64 client_time_ms = 1; // echoed
+  int64 server_time_ms = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Pub/sub wire (QR-5)
+// ---------------------------------------------------------------------------
+
+message TSubscribe {
+  string topic = 1;
+}
+
+message RSubscribe {
+  string subscription_id = 1; // per-connection
+}
+
+message TPublish {
+  string topic = 1;
+  bytes payload = 2; // opaque plaintext in v0 (no E2E)
+  string payload_type = 3;
+}
+
+message RPublish {
+  string message_id = 1; // ULID, assigned by the hub
+  int64 server_time_ms = 2;
+}
+
+message DDeliver {
+  string subscription_id = 1;
+  string message_id = 2; // ULID
+  string sender_device_id = 3;
+  string sender_account_id = 4;
+  int64 server_time_ms = 5;
+  bytes payload = 6;
+  string payload_type = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+message RError {
+  ErrorCode code = 1;
+  string message = 2; // human-readable detail; not for branching
+}
+
+// ---------------------------------------------------------------------------
+// Reserved for post-v0 messages.
+//
+// Deliberately NOT defined in v0 (see QR-1 "Deliberately OUT of v0"), but their
+// type identities are reserved here so the protocol stays additive and nobody
+// reuses the names. Define them when their owning epics land:
+//
+//   Pairing (QR-13 fabric):  TPair, RPair, DPair
+//   Offline catch-up:        TCatchUp, RCatchUp
+//   Live presence push:      DPresence
+//   Unsubscribe:             TUnsubscribe, RUnsubscribe
+//   (publish dedup / rate limits are hub policy, not new message types)
+// ---------------------------------------------------------------------------

@@ -24,9 +24,12 @@ A Rust library — the canonical Quickring SDK. Dart bindings via
 bindings via `uniffi`, and a C ABI via `cbindgen`, when third-party
 non-Flutter consumers surface.
 
-Fabric Kit talks to Quickring's Current daemon. Current is the
-messagekit remote-transport provider on the device; Fabric Kit is a
-Quickring client that consumes Current's exposed surface.
+Fabric Kit's primary path is a **WebSocket connection to a Quickring
+hub** — the transport every platform can speak. On a DeviceNix box it can
+*also* talk to the local Current daemon (the message-kit remote-transport
+provider) over `AF_UNIX`; that is an optimization behind the same client
+API, not the assumed default. Nothing in the portable path requires
+DeviceNix.
 
 ---
 
@@ -62,7 +65,10 @@ Quickring client that consumes Current's exposed surface.
 
 - Rust 2021 edition.
 - `tokio` (rt-multi-thread, macros, sync, time, net).
-- `prost` for protobuf — consumes `message-kit` envelope.
+- `prost` for protobuf. The Quickring fabric messages are generated from
+  `proto/` at build time (`protox` + `prost-build`, pure-Rust — no system
+  `protoc`). The envelope is consumed as a **shared wire-spec `.proto`**, not
+  as a `message-kit` crate dependency (see ADR-0001).
 - `serde` + `serde_json`.
 - `tracing`.
 - `thiserror`.
@@ -99,11 +105,37 @@ fabric-kit/
 
 ## Dependencies (Kit graph)
 
-- **Depends on:** Messaging Kit (envelope + remote-transport plumbing),
-  Identity Kit (account / family-graph types).
+The seam to other Kits is a **wire contract, not a crate** (ADR-0001).
+The wire contract is the **Quickring open standard** — a single
+self-contained spec (envelope + fabric) owned by Quickring and published
+in `quickring/quickring.me`; message-kit and Fabric Kit are *conforming
+implementations*, not owners (ADR-0002; DeviceNix signed off 2026-06-05).
+Fabric Kit must stay buildable and shippable on every target platform,
+including ones that cannot run a Rust crate (Roku, arbitrary languages).
+
+- **Depends on:**
+  - The **Quickring standard's `.proto`** — vendored as a pinned copy from
+    quickring.me and consumed as a generated artifact. NOT the `message-kit`
+    crate (its Cargo entry stays commented out, permanently).
+  - **Identity types** (account / family-graph shapes) as proto/types —
+    NOT the Identity Kit server crate (which pulls Auth0).
 - **Depended on by:** Quickring Courier (consumer app), Refraction UI
   (user-side surfaces), Thunderhead dashboard, Score Kit (transitively
   every device Conductor), every third-party Quickring app.
+
+## Portability boundary
+
+The **wire protocol is the portability boundary**, not this SDK. Fabric
+Kit is the reference, first-class client for platforms that run native
+code (macOS, Windows, Linux, iOS, Android — via the Rust core and its
+`flutter_rust_bridge` / `uniffi` / `cbindgen` bindings). Platforms that
+cannot run native code (Roku/BrightScript, web, embedded) implement the
+published protocol directly over WebSocket. Conformance is defined at the
+protocol level so those clients are first-class, not second-class.
+
+**Planned (QR-31):** a **JSON wire profile** for constrained platforms
+without native protobuf (BrightScript/Roku, web prototypes). Protobuf
+stays canonical; JSON is a profile of it, not a fork. Locked 2026-06-05.
 
 ---
 
@@ -125,7 +157,17 @@ implemented (`pub` to Nexus dart-hosted, etc.).
 
 ## Open work
 
-- [ ] Wire envelope dependency from Messaging Kit's generated bindings.
+- [ ] Adopt the canonical envelope wire-spec `.proto` once message-kit
+      publishes it (a tracked stub stands in until then) — consumed as a
+      generated artifact, not a crate (ADR-0001).
+- [x] Envelope proto/spec home: `quickring/quickring.me` (with
+      `docs/protocol.md`); fabric-kit vendors a pinned copy.
+- [x] DeviceNix signed off (2026-06-05) to adopt the Quickring envelope as
+      message-kit's canonical bus format — DEV-1, DEV-2 reframed.
+- [ ] Quickring standard's versioning/compatibility policy + cross-impl
+      conformance suite (ADR-0002).
+- [ ] Mirror the reframe into the devicenix repo docs
+      (`os-messaging-architecture.md`, `messagekit-protocol.md`).
 - [ ] Implement `FabricClient::connect()` against a Current daemon
       socket.
 - [ ] Implement topic `subscribe` / `publish` primitives.
@@ -139,6 +181,10 @@ implemented (`pub` to Nexus dart-hosted, etc.).
 
 ## References
 
+- ADR-0001: the wire contract is Quickring's portability boundary —
+  `docs/adr/0001-wire-contract-as-portability-boundary.md`
+- ADR-0002: Quickring is a single, self-contained open standard —
+  `docs/adr/0002-quickring-as-self-contained-open-standard.md`
 - Workspace: `WORKSPACE.md` — "Kits and Products"
 - Kit-model lock: `softsurve/sol/weekly/2026-05-kit-model-lock.md`
 - Quickring protocol spec: `quickring/quickring.me/docs/protocol.md`

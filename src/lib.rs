@@ -14,6 +14,7 @@ pub mod client;
 pub mod error;
 pub mod family;
 pub mod pairing;
+pub mod proto;
 pub mod scene;
 pub mod topic;
 

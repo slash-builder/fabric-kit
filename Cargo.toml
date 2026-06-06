@@ -29,6 +29,11 @@ async-trait = "0.1"
 # message-kit = { version = "0.1", registry = "lockamy" }
 # identity-kit = { version = "0.1", registry = "lockamy" }
 
+[build-dependencies]
+# Pure-Rust protobuf toolchain — no system `protoc` needed (see build.rs).
+prost-build = "0.13"
+protox = "0.7"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 pretty_assertions = "1.4"
