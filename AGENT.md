@@ -157,17 +157,18 @@ implemented (`pub` to Nexus dart-hosted, etc.).
 
 ## Open work
 
-- [ ] Adopt the canonical envelope wire-spec `.proto` once message-kit
-      publishes it (a tracked stub stands in until then) — consumed as a
-      generated artifact, not a crate (ADR-0001).
+- [x] Canonical schema adopted: the full Quickring standard `.proto` is
+      published in `quickring/quickring.me` (tag `v0`) and **vendored here**
+      (`proto/`, see `proto/VENDORED.md`) — generated artifact, never a crate
+      dependency (ADR-0001/0002). The earlier message-kit stub is gone.
 - [x] Envelope proto/spec home: `quickring/quickring.me` (with
       `docs/protocol.md`); fabric-kit vendors a pinned copy.
 - [x] DeviceNix signed off (2026-06-05) to adopt the Quickring envelope as
       message-kit's canonical bus format — DEV-1, DEV-2 reframed.
 - [ ] Quickring standard's versioning/compatibility policy + cross-impl
       conformance suite (ADR-0002).
-- [ ] Mirror the reframe into the devicenix repo docs
-      (`os-messaging-architecture.md`, `messagekit-protocol.md`).
+- [x] Reframe mirrored into the devicenix repo docs
+      (`os-messaging-architecture.md`, `messagekit-protocol.md`, 2026-06-06).
 - [x] `FabricClient::connect()` implemented over the **WebSocket-to-hub**
       transport (the primary portable path, ADR-0001/2). The local Current
       daemon (`AF_UNIX`) transport plugs in later behind the same
@@ -178,8 +179,9 @@ implemented (`pub` to Nexus dart-hosted, etc.).
 - [ ] Implement pairing-token generation + parse with the 60s TTL.
 - [ ] Implement scene-state client (eventual consistency semantics).
 - [ ] Implement family-graph client (consumes Identity Kit).
-- [ ] Dart bindings via `flutter_rust_bridge` (when first Flutter
-      consumer is ready — likely QR-20 Courier).
+- [~] Dart bindings via `flutter_rust_bridge`: first surface shipped with the
+      v0 agent (`examples/agent/rust`, QR-8/9 — connect, publish, subscribe,
+      wire-log). A reusable published Dart package waits on QR-20 Courier.
 
 ---
 

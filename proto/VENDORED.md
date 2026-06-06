@@ -26,5 +26,4 @@ standard, never fork it here.
 ## Pin
 
 - Vendored: 2026-06-05
-- Upstream ref: _record the quickring.me tag/commit here when the standard is
-  first tagged._
+- Upstream ref: `quickring/quickring.me` tag **`v0`** (2026-06-06)
