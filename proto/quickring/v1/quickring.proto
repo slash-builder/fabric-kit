@@ -1,162 +1,358 @@
-// Quickring fabric — v0 wire-protocol subset.
+// Quickring wire protocol — v1. CANONICAL SCHEMA.
 //
-// Ticket: QR-2 (epic QR-1, "Current — v0").
-// Source of truth: the public Quickring protocol spec,
-// quickring/quickring.me/docs/protocol.md. Wire-affecting changes here need a
-// matching spec revision (see CONTRIBUTING.md).
+// This file is the single source of truth for the Quickring wire standard.
+// Per ADR-0002 (quickring/fabric-kit/docs/adr/), Quickring is a self-contained
+// open standard; every implementation — Fabric Kit (the reference SDK),
+// DeviceNix message-kit (the on-device base-layer implementation), and any
+// third-party client — vendors a PINNED copy of this file and generates its own
+// bindings. No implementation owns the schema; they conform to it.
 //
-// This file defines only the Quickring *fabric* messages. The Envelope, tag
-// correlation, the T/R/D grammar transport, and the addressing model are owned
-// by message-kit (DEV-2) and are NOT defined here — Fabric Kit depends on
-// message-kit, never the reverse. Fabric messages are carried inside the
-// message-kit envelope payload; that wiring is tracked as AGENT.md open work,
-// pending message-kit's first release.
+// Companion prose spec: ../../../docs/protocol.md (normative for semantics).
 //
-// Naming convention (from the protocol spec):
-//   T*  = client→hub request       (carries a tag)
-//   R*  = hub→client reply         (echoes the request tag)
-//   D*  = hub→client async deliver (unsolicited)
+// Two layers live in one schema (ADR-0002):
+//   • Base layer  — the Envelope, tag correlation, the T/R/D grammar, RError,
+//                   and addressing. Implemented on-device by message-kit.
+//   • Fabric layer — sessions, pub/sub, pairing, presence, catch-up. Implemented
+//                    by the Quickring daemon / hub.
+// The split is one of ownership-of-behavior, not of file: the Envelope's oneof
+// enumerates every v1 message so a capture is self-describing.
+//
+// Conventions: timestamps are unix milliseconds UTC. Tag 0 is reserved for
+// D-messages. proto3.
 
 syntax = "proto3";
 
 package quickring.v1;
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// Envelope (base layer)
+// ===========================================================================
+
+// Every message on the wire is a single Envelope.
+message Envelope {
+  // Correlation tag. Echoed by the server in the matching R-message or RError.
+  // Set to 0 for D-messages. Every T-message in v1 carries a non-zero tag.
+  uint32 tag = 1;
+
+  // Exactly one of these is set per envelope.
+  oneof body {
+    // Session lifecycle
+    TVersion     t_version     = 10;
+    RVersion     r_version     = 11;
+    THello       t_hello       = 12;
+    RHello       r_hello       = 13;
+    TPing        t_ping        = 14;
+    RPing        r_ping        = 15;
+
+    // Topic operations
+    TSubscribe   t_subscribe   = 20;
+    RSubscribe   r_subscribe   = 21;
+    TUnsubscribe t_unsubscribe = 22;
+    RUnsubscribe r_unsubscribe = 23;
+    TPublish     t_publish     = 24;
+    RPublish     r_publish     = 25;
+
+    // Offline catch-up
+    TCatchUp     t_catchup     = 30;
+    RCatchUp     r_catchup     = 31;
+
+    // Device pairing
+    TPair        t_pair        = 40;
+    RPair        r_pair        = 41;
+
+    // Error response (replaces any R-message)
+    RError       r_error       = 99;
+
+    // Server-pushed deliveries (D-messages)
+    DDeliver     d_deliver     = 100;
+    DPresence    d_presence    = 101;
+    DPairClaim   d_pair_claim  = 102;
+    // 103 intentionally skipped — reserved neighbourhood for a future DPair* push.
+    DPairResult  d_pair_result = 104;
+  }
+}
+
+// ===========================================================================
 // Shared types
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
-// Describes the connecting client. Sent in THello.
 message ClientInfo {
-  string device_id = 1;
-  string device_name = 2;
-  string platform = 3; // e.g. "macos"
-  string app_version = 4;
+  string platform = 1;    // "macos", "ios", "android", "web", "linux-headless", "thunderhead"
+  string sdk_name = 2;    // "quickring-dart", "quickring-rust", "quickring-js", or third-party id
+  string sdk_version = 3; // semver
+  string app_name = 4;    // optional; for third-party integrations
 }
 
-// Error codes surfaced via RError. Numbers are stable once assigned.
-enum ErrorCode {
-  ERROR_CODE_UNSPECIFIED = 0;
-  HELLO_REQUIRED = 1;       // a T-message arrived before THello
-  ALREADY_HELLOED = 2;      // a second THello on a session
-  VERSION_INCOMPATIBLE = 3; // TVersion negotiation failed
-  AUTH_INVALID = 4;         // THello credentials rejected
-  TAG_IN_USE = 5;           // duplicate in-flight tag on a connection
-  TOPIC_UNAUTHORIZED = 6;   // subscribe/publish to a topic the account can't access
-  TOPIC_INVALID = 7;        // malformed topic name
-  INTERNAL = 8;             // catch-all server error
-}
-
-// Presence state of a device. v0 surfaces ONLINE/OFFLINE only (no AWAY).
 enum PresenceState {
-  PRESENCE_STATE_UNSPECIFIED = 0;
-  ONLINE = 1;
-  OFFLINE = 2;
+  PRESENCE_UNKNOWN = 0;
+  PRESENCE_OFFLINE = 1;
+  PRESENCE_ONLINE = 2;
+  PRESENCE_AWAY = 3;
 }
 
 message DevicePresence {
   string device_id = 1;
   PresenceState state = 2;
-  int64 last_seen_ms = 3; // unix ms UTC
+  int64 last_seen_ms = 3;
+  ClientInfo client_info = 4;
 }
 
-// Snapshot of the other devices on the account, returned in RHello (QR-6).
-// v0 does not push live updates (no DPresence) — this digest is read at Hello.
-message PresenceDigest {
-  repeated DevicePresence devices = 1;
-}
-
-// ---------------------------------------------------------------------------
-// Session lifecycle (QR-4)
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// Session lifecycle (fabric layer)
+// ===========================================================================
 
 message TVersion {
-  string version = 1;           // e.g. "quickring.v1"
-  uint32 max_envelope_size = 2; // client's offered ceiling, in bytes
+  string version = 1;           // highest version the client supports; v1 = "quickring.v1"
+  uint32 max_envelope_size = 2; // informational; hard ceiling is 1 MiB regardless
 }
 
 message RVersion {
-  string version = 1;
-  uint32 max_envelope_size = 2; // min(client offer, server 1 MiB ceiling)
+  string version = 1;           // highest version both support
+  uint32 max_envelope_size = 2; // actual ceiling: min(client offer, server limit)
 }
 
 message THello {
-  // v0 uses the placeholder static-creds gate (swap-for-OIDC in one file).
-  // Modeled as a oneof so real auth arms can be added without a wire break.
+  // Auth credential. A oneof from day one so new methods are additive. v1
+  // implements ONLY bearer_token; the reserved arms are rejected with
+  // RError(AUTH_INVALID) if sent.
   oneof auth {
-    string bearer_token = 1;
+    string bearer_token = 1; // token from the HTTP auth flow at api.quickring.me
+    // Reserved for v2+ (not implemented in v1):
+    //   bytes client_cert = 5;
+    //   bytes device_key_challenge_response = 6;
   }
-  ClientInfo client_info = 2;
+
+  string device_id = 2;           // stable device UUID, persisted on the agent
+  optional bytes resume_token = 3; // from a prior session; restores subscriptions, not messages
+  ClientInfo client_info = 4;     // diagnostics only; never an auth input
 }
 
 message RHello {
-  string session_id = 1;
-  string account_id = 2;
-  int64 server_time_ms = 3; // unix ms UTC
-  string resume_token = 4;  // stub in v0
-  PresenceDigest presence_digest = 5;
+  string session_id = 1;                    // log correlation; not security-sensitive
+  string account_id = 2;                    // account this device belongs to
+  bytes resume_token = 3;                   // present in next THello to resume; rotated each session
+  repeated DevicePresence presence_digest = 4; // other devices + presence, for immediate UI
+  int64 server_time_ms = 5;                 // server time at RHello, for clock alignment
 }
 
 message TPing {
-  int64 client_time_ms = 1;
+  int64 client_time_ms = 1; // optional, for round-trip latency
 }
 
 message RPing {
-  int64 client_time_ms = 1; // echoed
-  int64 server_time_ms = 2;
+  int64 server_time_ms = 1;
+  int64 client_time_ms = 2; // echoed from request, if provided
 }
 
-// ---------------------------------------------------------------------------
-// Pub/sub wire (QR-5)
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// Topic operations (fabric layer)
+// ===========================================================================
 
 message TSubscribe {
   string topic = 1;
+  optional int64 since_ms = 2; // only deliveries after this server ts; omit = forward-only
 }
 
 message RSubscribe {
-  string subscription_id = 1; // per-connection
+  string subscription_id = 1; // server-issued handle, echoed in DDeliver
+  string topic = 2;           // resolved/canonicalised topic
+  int64 server_time_ms = 3;   // anchor for a future TCatchUp's since_ms
+}
+
+message TUnsubscribe {
+  string subscription_id = 1;
+}
+
+message RUnsubscribe {
+  // Empty on success.
 }
 
 message TPublish {
   string topic = 1;
-  bytes payload = 2; // opaque plaintext in v0 (no E2E)
-  string payload_type = 3;
+  bytes payload = 2;                    // opaque to the hub; ciphertext on E2E topics
+  optional string client_message_id = 3; // dedup key; (account_id, id) held 10 min in Redis
+  optional string payload_type = 4;      // app-layer hint, never interpreted by the hub
 }
 
 message RPublish {
-  string message_id = 1; // ULID, assigned by the hub
-  int64 server_time_ms = 2;
+  string message_id = 1;    // hub-assigned ULID (globally unique, time-ordered)
+  int64 server_time_ms = 2; // explicit sort key; ULID is the millisecond tiebreaker
 }
+
+// ===========================================================================
+// Server-pushed messages (fabric layer) — tag is always 0
+// ===========================================================================
 
 message DDeliver {
   string subscription_id = 1;
-  string message_id = 2; // ULID
-  string sender_device_id = 3;
-  string sender_account_id = 4;
-  int64 server_time_ms = 5;
-  bytes payload = 6;
-  string payload_type = 7;
+  string topic = 2;
+  string message_id = 3;
+  string sender_device_id = 4;
+  string sender_account_id = 5;
+  int64 server_time_ms = 6;
+  bytes payload = 7;
+  optional string payload_type = 8;
 }
 
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
+message DPresence {
+  string device_id = 1;
+  string account_id = 2;
+  PresenceState state = 3;
+  int64 last_seen_ms = 4;
+  optional ClientInfo client_info = 5; // populated only on transition to ONLINE
+}
+
+// ===========================================================================
+// Offline catch-up (fabric layer)
+// ===========================================================================
+
+message TCatchUp {
+  string subscription_id = 1; // implies topic + authorization
+  int64 since_ms = 2;         // messages with server_time_ms > since_ms
+  uint32 limit = 3;           // max in this batch; server may return fewer
+}
+
+message RCatchUp {
+  repeated DDeliver deliveries = 1; // same shape as live deliveries
+  bool has_more = 2;
+  int64 server_time_ms = 3; // use as the next since_ms to avoid races
+}
+
+// ===========================================================================
+// Device pairing (fabric layer)
+// ===========================================================================
+
+enum PairStep {
+  PAIR_STEP_UNKNOWN = 0;
+  PAIR_STEP_INITIATE = 1; // existing device: start a pairing
+  PAIR_STEP_CLAIM = 2;    // new device: claim the pair session via the QR payload
+  PAIR_STEP_APPROVE = 3;  // existing device: approve the claim
+}
+
+message TPair {
+  PairStep step = 1;
+  oneof step_body {
+    TPairInitiate initiate = 2;
+    TPairClaim claim = 3;
+    TPairApprove approve = 4;
+  }
+}
+
+message TPairInitiate {
+  string label = 1; // optional, for logs
+}
+
+message TPairClaim {
+  string pair_session_id = 1;   // from the QR code
+  bytes new_device_pubkey = 2;  // for fingerprint display on the existing device
+  ClientInfo client_info = 3;
+  string proposed_device_name = 4;
+}
+
+message TPairApprove {
+  string pair_session_id = 1;
+  bytes signature = 2; // existing-device signature over new_device_pubkey
+}
+
+message RPair {
+  PairStep step = 1;
+  oneof step_body {
+    RPairInitiated initiated = 2; // → existing device (response to INITIATE)
+    RPairClaimed claimed = 3;     // → new device (response to CLAIM)
+    RPairComplete complete = 4;   // → existing device (response to APPROVE)
+  }
+}
+
+message RPairInitiated {
+  string pair_session_id = 1; // encoded into the QR; short-lived (60s)
+  string qr_payload = 2;      // quickring://pair?... (session id + bootstrap endpoint + credential)
+  int64 expires_at_ms = 3;
+}
+
+message RPairClaimed {
+  // Terminal response to TPair(CLAIM); does NOT carry credentials. Approval
+  // arrives later as DPairResult. Keeps "one T, one R" intact.
+  string pair_session_id = 1;
+  int64 expires_at_ms = 2;
+}
+
+message RPairComplete {
+  string new_device_id = 1;
+  string new_device_name = 2;
+}
+
+message DPairClaim {
+  // → existing device(s): a new device claimed a pair session. Tag 0.
+  string pair_session_id = 1;
+  bytes new_device_pubkey = 2;
+  string proposed_device_name = 3;
+  ClientInfo new_device_client_info = 4;
+}
+
+message DPairResult {
+  // → new device: final outcome of a claimed pairing. Tag 0.
+  string pair_session_id = 1;
+  PairOutcome outcome = 2;
+  optional PairCredentials credentials = 3; // only when outcome == OUTCOME_APPROVED
+}
+
+enum PairOutcome {
+  OUTCOME_UNKNOWN = 0;
+  OUTCOME_APPROVED = 1;
+  OUTCOME_REJECTED = 2;
+  OUTCOME_TIMEOUT = 3;
+}
+
+message PairCredentials {
+  string device_id = 1;
+  string account_id = 2;
+  string bearer_token = 3; // for the new device's first THello
+  bytes resume_token = 4;
+}
+
+// ===========================================================================
+// Errors (base layer)
+// ===========================================================================
 
 message RError {
   ErrorCode code = 1;
-  string message = 2; // human-readable detail; not for branching
+  string message = 2; // human-readable; not for programmatic branching
+  bytes details = 3;  // optional structured detail; schema varies by code
 }
 
-// ---------------------------------------------------------------------------
-// Reserved for post-v0 messages.
-//
-// Deliberately NOT defined in v0 (see QR-1 "Deliberately OUT of v0"), but their
-// type identities are reserved here so the protocol stays additive and nobody
-// reuses the names. Define them when their owning epics land:
-//
-//   Pairing (QR-13 fabric):  TPair, RPair, DPair
-//   Offline catch-up:        TCatchUp, RCatchUp
-//   Live presence push:      DPresence
-//   Unsubscribe:             TUnsubscribe, RUnsubscribe
-//   (publish dedup / rate limits are hub policy, not new message types)
-// ---------------------------------------------------------------------------
+enum ErrorCode {
+  ERROR_UNKNOWN = 0;
+
+  // Session lifecycle
+  VERSION_INCOMPATIBLE = 1;
+  AUTH_INVALID = 2;
+  AUTH_EXPIRED = 3;
+  HELLO_REQUIRED = 4;  // T-message sent before THello
+  ALREADY_HELLOED = 5; // second THello on the same connection
+
+  // Protocol
+  TAG_IN_USE = 10;
+  MALFORMED_ENVELOPE = 11;
+  UNKNOWN_MESSAGE_TYPE = 12;
+  ENVELOPE_TOO_LARGE = 13;
+
+  // Topics
+  TOPIC_INVALID = 20;
+  TOPIC_UNAUTHORIZED = 21;
+  SUBSCRIPTION_NOT_FOUND = 22;
+  PUBLISH_RATE_LIMITED = 23;
+  SUBSCRIBE_RATE_LIMITED = 24;
+
+  // Catch-up
+  CATCHUP_HORIZON_EXCEEDED = 30;
+
+  // Pairing
+  PAIR_SESSION_NOT_FOUND = 40;
+  PAIR_SESSION_EXPIRED = 41;
+  PAIR_SIGNATURE_INVALID = 42;
+
+  // Generic
+  INTERNAL = 90;                // hub-side bug; report to ops
+  TEMPORARILY_UNAVAILABLE = 91; // backoff and retry
+  ABUSE_DETECTED = 92;          // suspicious pattern; connection closing
+}

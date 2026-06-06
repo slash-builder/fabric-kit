@@ -10,23 +10,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- ADR-0001: the wire contract — not the SDK — is Quickring's portability
-  boundary. The message-kit seam is a shared `.proto` wire spec, not a crate
-  dependency. See `docs/adr/0001-wire-contract-as-portability-boundary.md`.
-- `proto::wire` module: the shared message-kit envelope wire-spec
-  (`messagekit.v1`), consumed as a generated artifact (tracked stub until
-  message-kit publishes the canonical one). Fabric messages ride in its
-  payload; no `message-kit` crate dependency.
-- `proto` module: generated Quickring protocol types for the v0 wire
-  subset (QR-2) — session lifecycle (`TVersion`/`RVersion`,
-  `THello`/`RHello`, `TPing`/`RPing`), pub/sub (`TSubscribe`/`RSubscribe`,
-  `TPublish`/`RPublish`, `DDeliver`), `RError`, and shared types. Defined
-  in `proto/quickring/v1/quickring.proto` (post-v0 message identities are
-  reserved for additivity).
+- ADR-0001 & ADR-0002: the wire contract — not the SDK — is Quickring's
+  portability boundary, and Quickring is a single self-contained open standard
+  that implementations conform to. See `docs/adr/`.
+- `proto` module: generated Quickring protocol types for the **full v1 wire
+  standard** — the self-describing `Envelope` oneof plus session lifecycle,
+  topic ops, catch-up, the pairing flow, presence, and the complete `RError`
+  set. Generated from the **vendored canonical schema**
+  `proto/quickring/v1/quickring.proto` (a pinned copy of the standard in
+  `quickring/quickring.me`; see `proto/VENDORED.md`).
 - Build-time protobuf codegen via `build.rs` (`protox` + `prost-build`,
   pure-Rust — no system `protoc` required). New `[build-dependencies]`:
   `prost-build`, `protox`.
-- Round-trip tests for the generated protocol types (QR-2 acceptance).
+- Round-trip tests over the `Envelope` oneof and nested pairing oneof, plus
+  enum-stability guards (QR-2 acceptance).
+
+### Changed
+
+- QR-2 now consumes the **canonical** Quickring schema rather than a local
+  subset. Replaced the earlier hand-rolled fabric subset and the placeholder
+  `proto::wire` (message-kit envelope stub) with the single vendored canonical
+  `.proto`; the `Envelope` is part of the standard, so a message rides in its
+  `body` oneof rather than an opaque payload. No `message-kit` crate dependency.
 - Initial scaffold: `fabric-kit` Rust crate (the brand-neutral
   Quickring SDK).
 - Public module surface: `client`, `topic`, `scene`, `family`,

@@ -10,10 +10,9 @@
 use std::io::Result;
 
 fn main() -> Result<()> {
-    let protos = [
-        "proto/messagekit/v1/envelope.proto",
-        "proto/quickring/v1/quickring.proto",
-    ];
+    // Vendored canonical schema (see proto/VENDORED.md). The Envelope and all
+    // fabric messages live in this one self-describing file.
+    let protos = ["proto/quickring/v1/quickring.proto"];
     let includes = ["proto"];
 
     for proto in &protos {
