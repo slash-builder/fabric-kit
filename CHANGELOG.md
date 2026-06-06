@@ -10,6 +10,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **QR-9 — the SDK wire-tap + the debug pane's envelope log.**
+  `FabricClient::wire_events()` returns a `WireTap`: a diagnostics stream of
+  every envelope in and out as `WireEvent { seq, direction, kind, tag, time_ms }`
+  — metadata only, never payload bytes, so the no-wire-types-in-the-API rule
+  holds. The tap **replays the connection's earliest events** (the handshake)
+  from a bounded backlog before following live traffic, with seq-based dedupe.
+  Bridged to Dart as `Agent::wire_log` (StreamSink) and rendered in the agent's
+  debug pane as the raw envelope log (direction arrow, type, tag, timestamp,
+  newest at bottom). Unit test covers handshake replay + live publish events.
+
+- **QR-8 — the v0 agent app shell** at `examples/agent/`: a Flutter macOS app
+  (Material 3, go_router, provider, shared_preferences) over a
+  `flutter_rust_bridge` glue crate (`examples/agent/rust/`, `rust_lib_agent`)
+  that wraps the fabric-kit `FabricClient`. Config screen (hub URL / static
+  dev creds / device id, `--dart-define=QR_DEVICE_ID` per-instance override),
+  connect-on-start lifecycle, broadcast subscription streaming into the debug
+  pane (publish control + received list; the QR-9 raw envelope log is the
+  remaining slice). Bootstrap: `examples/agent/BOOTSTRAP.md` (flutter create +
+  FRB integrate/generate run locally). Root crate sets `autoexamples = false`.
+
+- **QR-7 — the SDK protocol core.** `FabricClient` is real: `connect()` runs
+  the Version/Hello handshake over WebSocket (the portable path per ADR-0001/2);
+  `publish()`/`subscribe()` are **tag-correlated request futures** that resolve
+  on the matching R-message and fail with `FabricError::Hub` on RError;
+  deliveries arrive on per-subscription `Delivery` streams (registration is
+  race-free against an immediately-following DDeliver); heartbeat `TPing` every
+  30s; 10s request timeout. The public API exposes **zero protobuf/tag types**
+  (`SessionInfo`, `Delivery`, `PublishReceipt`, `Subscription`).
+- `transport` module: `TransportTx`/`TransportRx` traits with the WebSocket
+  implementation — the future DeviceNix local-daemon transport and the test
+  mocks plug in behind the same seam.
+- `FabricError` gains `Timeout`, `Hub { code, message }`, and `Protocol`.
+- Tests: mock-transport unit tests (handshake, RError rejection, out-of-order
+  reply correlation, delivery routing) + `tests/live_hub.rs` against a running
+  hub (skip-with-notice when absent): pub/sub round-trip incl. own-echo + peer
+  delivery, presence digest, unauthorized publish.
+- New dependencies: `tokio-tungstenite`, `futures-util`.
+
+### Deferred (tracked on QR-7)
+
+- Reconnect with backoff. On disconnect, pending requests fail with
+  `NotConnected` and subscription streams end.
+
 - ADR-0001 & ADR-0002: the wire contract — not the SDK — is Quickring's
   portability boundary, and Quickring is a single self-contained open standard
   that implementations conform to. See `docs/adr/`.

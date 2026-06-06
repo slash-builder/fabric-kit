@@ -17,8 +17,12 @@ pub mod pairing;
 pub mod proto;
 pub mod scene;
 pub mod topic;
+pub mod transport;
 
-pub use client::FabricClient;
+pub use client::{
+    Delivery, DevicePresenceInfo, FabricClient, PublishReceipt, SessionInfo, Subscription,
+    WireDirection, WireEvent, WireTap,
+};
 pub use error::FabricError;
 
 /// Crate version, sourced from `Cargo.toml`.

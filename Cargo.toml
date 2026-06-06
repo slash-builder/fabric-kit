@@ -12,8 +12,13 @@ categories = ["network-programming", "asynchronous"]
 [lib]
 path = "src/lib.rs"
 
+# examples/agent is a Flutter app (QR-8), not a cargo example.
+autoexamples = false
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-tungstenite = "0.21"
+futures-util = "0.3"
 prost = "0.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

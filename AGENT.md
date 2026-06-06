@@ -168,9 +168,13 @@ implemented (`pub` to Nexus dart-hosted, etc.).
       conformance suite (ADR-0002).
 - [ ] Mirror the reframe into the devicenix repo docs
       (`os-messaging-architecture.md`, `messagekit-protocol.md`).
-- [ ] Implement `FabricClient::connect()` against a Current daemon
-      socket.
-- [ ] Implement topic `subscribe` / `publish` primitives.
+- [x] `FabricClient::connect()` implemented over the **WebSocket-to-hub**
+      transport (the primary portable path, ADR-0001/2). The local Current
+      daemon (`AF_UNIX`) transport plugs in later behind the same
+      `transport::TransportTx/Rx` seam.
+- [x] Topic `subscribe` / `publish` primitives (tag-correlated futures,
+      per-subscription delivery streams, heartbeat).
+- [ ] Reconnect with backoff (deferred from QR-7).
 - [ ] Implement pairing-token generation + parse with the 60s TTL.
 - [ ] Implement scene-state client (eventual consistency semantics).
 - [ ] Implement family-graph client (consumes Identity Kit).

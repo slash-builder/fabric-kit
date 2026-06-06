@@ -1,0 +1,21 @@
+# The flutter_rust_bridge glue crate for the v0 agent app (QR-8).
+# Exposes a thin Dart-facing API over the fabric-kit SDK.
+
+[package]
+name = "rust_lib_agent"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+# Must exactly match the dart-side flutter_rust_bridge version in pubspec.yaml.
+flutter_rust_bridge = "=2.12.0"
+fabric-kit = { path = "../../.." }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+anyhow = "1.0"
+
+# Standalone — do not join an enclosing cargo workspace.
+[workspace]
