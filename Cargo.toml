@@ -9,11 +9,15 @@ license = "Apache-2.0"
 keywords = ["quickring", "sdk", "pubsub", "messaging", "kit"]
 categories = ["network-programming", "asynchronous"]
 
+# examples/agent is a Flutter app (QR-8) — not a cargo example, and not part of
+# the published crate. Exclude it so `cargo publish` doesn't try to archive its
+# build/ dir (a gitignored, sometimes-dangling symlink from local macOS dev),
+# which is what made the publish fail with "failed to open for archiving".
+autoexamples = false
+exclude = ["/examples"]
+
 [lib]
 path = "src/lib.rs"
-
-# examples/agent is a Flutter app (QR-8), not a cargo example.
-autoexamples = false
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
