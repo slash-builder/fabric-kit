@@ -3,6 +3,14 @@
 // decoupled from the Jenkins agent host. Pinned to latest stable as of 2026-06.
 def RUST_IMAGE = 'rust:1.94'
 
+// The SDK live tests (tests/live_hub.rs) exercise FabricClient against a real
+// hub — the dev-a/dev-b two-instance flow end to end. CI brings up redis + the
+// published hub image as sidecars so those tests actually run (with
+// QR_REQUIRE_HUB they fail rather than skip if the hub is unreachable). The hub
+// image is published to Nexus docker-hosted by quickring/hub's pipeline.
+def DOCKER_REGISTRY = 'nexus.softsurve.com:5000'
+def HUB_IMAGE       = 'quickring-hub:latest'
+
 pipeline {
   agent any
 
@@ -26,15 +34,37 @@ pipeline {
     }
 
     stage('Build & Test') {
-      agent { docker { image RUST_IMAGE; reuseNode true } }
       steps {
-        sh '''
-          rustup component add rustfmt clippy
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          cargo build --release
-        '''
+        script {
+          // redis → hub → rust(test), linked. Mirrors the hub repo's own
+          // redis-sidecar pattern, plus the hub container so live_hub.rs runs
+          // the SDK↔hub two-instance flow. QR_REQUIRE_HUB=1 turns an
+          // unreachable hub into a hard failure instead of a silent skip.
+          docker.image('redis:7').withRun() { redis ->
+            docker.withRegistry("https://${DOCKER_REGISTRY}", 'nexus-credentials') {
+              def hubImg = docker.image("${DOCKER_REGISTRY}/${HUB_IMAGE}")
+              hubImg.pull()
+              hubImg.withRun("--link ${redis.id}:redis -e QR_HUB_ADDR=0.0.0.0:8080 -e QR_REDIS_URL=redis://redis:6379") { hub ->
+                docker.image(RUST_IMAGE).inside("--link ${redis.id}:redis --link ${hub.id}:hub -e QR_HUB_URL=ws://hub:8080/v1 -e QR_REQUIRE_HUB=1") {
+                  sh '''
+                    set -eu
+                    rustup component add rustfmt clippy
+                    cargo fmt --check
+                    cargo clippy --all-targets -- -D warnings
+                    # Wait for the hub to accept connections so the live tests
+                    # run (the hub's v0 liveness is a bare TCP accept on 8080).
+                    for i in $(seq 1 30); do
+                      bash -c 'exec 3<>/dev/tcp/hub/8080' 2>/dev/null && break
+                      echo "waiting for hub... ($i)"; sleep 1
+                    done
+                    cargo test
+                    cargo build --release
+                  '''
+                }
+              }
+            }
+          }
+        }
       }
     }
 

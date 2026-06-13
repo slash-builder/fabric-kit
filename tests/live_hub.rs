@@ -29,10 +29,18 @@ macro_rules! require_hub {
         match try_connect($device).await {
             Some(client) => client,
             None => {
-                eprintln!(
-                    "SKIPPED: no hub reachable at {} (run `make up` in quickring/hub)",
+                let note = format!(
+                    "no hub reachable at {} (run `make up` in quickring/hub)",
                     hub_url()
                 );
+                // CI provisions a hub + redis and sets QR_REQUIRE_HUB=1, so an
+                // unreachable hub is a hard failure there — never a silent skip
+                // that would let the SDK↔hub path go unvalidated. Local runs
+                // without the flag still skip gracefully.
+                if std::env::var_os("QR_REQUIRE_HUB").is_some() {
+                    panic!("QR_REQUIRE_HUB set but {note}");
+                }
+                eprintln!("SKIPPED: {note}");
                 return;
             }
         }
