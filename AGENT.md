@@ -191,6 +191,12 @@ implemented (`pub` to Nexus dart-hosted, etc.).
   `docs/adr/0001-wire-contract-as-portability-boundary.md`
 - ADR-0002: Quickring is a single, self-contained open standard —
   `docs/adr/0002-quickring-as-self-contained-open-standard.md`
+- ADR-0003: Flutter presentation, Rust shared core —
+  `docs/adr/0003-ui-architecture-flutter-presentation-with-rust-core.md`
+- ADR-0004: first-account bootstrap via an operator-held "device 0" —
+  `docs/adr/0004-first-account-bootstrap-via-device-zero.md`
+- ADR-0005: the operator console is a separate, VPN-only surface —
+  `docs/adr/0005-admin-console-separate-vpn-surface.md`
 - Workspace: `WORKSPACE.md` — "Kits and Products"
 - Kit-model lock: `softsurve/sol/weekly/2026-05-kit-model-lock.md`
 - Quickring protocol spec: `quickring/quickring.me/docs/protocol.md`
