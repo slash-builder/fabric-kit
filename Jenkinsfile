@@ -8,7 +8,20 @@ def RUST_IMAGE = 'rust:1.94'
 // published hub image as sidecars so those tests actually run (with
 // QR_REQUIRE_HUB they fail rather than skip if the hub is unreachable). The hub
 // image is published to Nexus docker-hosted by quickring/hub's pipeline.
-def DOCKER_REGISTRY = 'nexus.softsurve.com:5000'
+//
+// docker-nexus.softsurve.com, NOT nexus.softsurve.com:5000 — sol-nginx only
+// ever publishes 80/443 to the host (services/nexus/main.tf: "No published
+// ports — sol-nginx reaches Nexus over sol-net by container DNS"); the
+// docker registry is reached externally via hostname-based (SNI) routing on
+// 443, not a distinct published port. nexus:5000 is Nexus's *internal*
+// connector port inside sol-net, never externally reachable at all — a
+// Jenkins agent hitting nexus.softsurve.com:5000 from outside the network
+// just hangs (nothing answers on that port) until the Docker client's own
+// timeout fires. Found 2026-08-02: this line was the one remaining stale
+// reference to the old port-based scheme in this repo — quickring/hub's own
+// Jenkinsfile already documents and avoids this exact trap for its (push)
+// registry constant.
+def DOCKER_REGISTRY = 'docker-nexus.softsurve.com'
 def HUB_IMAGE       = 'quickring-hub:latest'
 
 pipeline {
