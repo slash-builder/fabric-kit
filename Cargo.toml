@@ -21,7 +21,16 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
-tokio-tungstenite = "0.21"
+# rustls-tls-webpki-roots: pure-Rust TLS (rustls + bundled Mozilla roots), no
+# system OpenSSL — matches this repo's protox/prost-build "no system deps"
+# stance and avoids a vendored-OpenSSL cross-compile headache across
+# Courier's real target matrix (iOS/Android/macOS). Without a TLS feature
+# here, tokio-tungstenite's `connect_async` cannot upgrade to `wss://` at
+# all — connect() would fail at the transport layer against any hub
+# reachable only over TLS (i.e. every real deployment; only a bare `ws://`
+# loopback dev hub ever worked). Found 2026-08-02 verifying Courier
+# connectivity against the newly-live production hub.
+tokio-tungstenite = { version = "0.21", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 prost = "0.13"
 serde = { version = "1.0", features = ["derive"] }
