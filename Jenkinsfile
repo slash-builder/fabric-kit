@@ -58,7 +58,15 @@ pipeline {
               def hubImg = docker.image("${DOCKER_REGISTRY}/${HUB_IMAGE}")
               hubImg.pull()
               hubImg.withRun("--link ${redis.id}:redis -e QR_HUB_ADDR=0.0.0.0:8080 -e QR_REDIS_URL=redis://redis:6379") { hub ->
-                docker.image(RUST_IMAGE).inside("--link ${redis.id}:redis --link ${hub.id}:hub -e QR_HUB_URL=ws://hub:8080/v1 -e QR_REQUIRE_HUB=1") {
+                // QR_REDIS_URL added alongside QR_HUB_URL: tests/live_pairing.rs
+                // (QR-48-50) seeds an "existing" device's key directly in Redis
+                // (device-0 simulation — see that file's own docs), which
+                // needs a real connection, not just the hub. Without this the
+                // test's own QR_REDIS_URL default (redis://127.0.0.1:6379) is
+                // wrong inside this container — Redis is reachable only via
+                // the --link alias `redis`, matching the hub sidecar's own
+                // QR_REDIS_URL=redis://redis:6379 above.
+                docker.image(RUST_IMAGE).inside("--link ${redis.id}:redis --link ${hub.id}:hub -e QR_HUB_URL=ws://hub:8080/v1 -e QR_REDIS_URL=redis://redis:6379 -e QR_REQUIRE_HUB=1") {
                   sh '''
                     set -eu
                     rustup component add rustfmt clippy
