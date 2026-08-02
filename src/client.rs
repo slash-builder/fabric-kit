@@ -19,6 +19,7 @@ use prost::Message as _;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::error::FabricError;
+use crate::pairing::DeviceKeypair;
 use crate::proto::v1;
 use crate::transport::{self, TransportRx, TransportTx};
 
@@ -74,6 +75,148 @@ pub struct Subscription {
 impl Subscription {
     pub async fn next(&mut self) -> Option<Delivery> {
         self.rx.recv().await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device pairing (QR-48-50) — TPair/RPair/DPairClaim/DPairResult.
+// ---------------------------------------------------------------------------
+
+/// Response to `TPair(INITIATE)`. Render `qr_payload` as a QR code (this
+/// SDK does not render images — that's a UI-layer concern, e.g. Courier).
+pub struct PairInitiated {
+    pub pair_session_id: String,
+    pub qr_payload: String,
+    pub expires_at_ms: i64,
+}
+
+/// A new device claimed this session — prompt the user to approve,
+/// typically after displaying a fingerprint derived from
+/// `new_device_pubkey` for the user to confirm against what the new
+/// device's own screen shows.
+pub struct PairClaimNotice {
+    pub new_device_pubkey: Vec<u8>,
+    pub proposed_device_name: String,
+}
+
+/// Confirms the hub accepted a `TPair(APPROVE)` and has dispatched
+/// credentials to the new device via `DPairResult`.
+pub struct PairApproved {
+    pub new_device_id: String,
+    pub new_device_name: String,
+}
+
+/// Immediate (synchronous) acknowledgement of `TPair(CLAIM)` — the new
+/// device's side. Does NOT carry credentials; those arrive later via
+/// [`PendingPairing::wait_for_result`]. Mirrors `RPairClaimed`'s own doc
+/// comment on the wire: this split is what keeps "one T, one R" intact.
+pub struct ClaimAcknowledged {
+    pub pair_session_id: String,
+    pub expires_at_ms: i64,
+}
+
+/// The final outcome of a claimed pairing, per protocol.md's `PairOutcome`.
+#[derive(Debug)]
+pub enum PairOutcome {
+    Approved(PairCredentials),
+    Rejected,
+    Timeout,
+}
+
+/// What the new device persists (see `pairing.rs`'s docs on key storage
+/// being the caller's job — the same applies to `bearer_token`) and uses
+/// for its first [`FabricClient::connect`].
+#[derive(Debug, Clone)]
+pub struct PairCredentials {
+    pub device_id: String,
+    pub account_id: String,
+    pub bearer_token: String,
+    pub resume_token: Vec<u8>,
+}
+
+/// Returned by [`FabricClient::pair_initiate`] alongside [`PairInitiated`]:
+/// a one-shot wait for the `DPairClaim` push (someone scanning the QR).
+/// Holds no connection reference of its own — the originating
+/// `FabricClient` must stay alive for this to resolve, same as any other
+/// pending operation on it.
+pub struct PairClaimWaiter {
+    rx: oneshot::Receiver<Result<v1::envelope::Body, FabricError>>,
+}
+
+impl PairClaimWaiter {
+    /// Wait for the `DPairClaim` push. `timeout` should generally track
+    /// the session's own `expires_at_ms` from [`PairInitiated`] —
+    /// protocol.md is explicit that a client may simply give up locally
+    /// rather than wait for an active expiry signal (see
+    /// `hub/src/pairing.rs`'s docs for why no such signal exists on the
+    /// wire).
+    pub async fn wait(self, timeout: Duration) -> Result<PairClaimNotice, FabricError> {
+        match tokio::time::timeout(timeout, self.rx).await {
+            Ok(Ok(Ok(v1::envelope::Body::DPairClaim(c)))) => Ok(PairClaimNotice {
+                new_device_pubkey: c.new_device_pubkey,
+                proposed_device_name: c.proposed_device_name,
+            }),
+            Ok(Ok(Ok(other))) => Err(FabricError::Protocol(format!(
+                "expected DPairClaim, got {other:?}"
+            ))),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err(FabricError::NotConnected), // sender dropped (connection closed)
+            Err(_) => Err(FabricError::Timeout),
+        }
+    }
+}
+
+/// A connection made via [`FabricClient::pair_claim`], before pairing has
+/// been approved. Deliberately NOT a [`FabricClient`] — there is no
+/// account yet, matching the hub's own `State::AwaitingPairResult` (the
+/// only thing valid on this connection is waiting for the outcome).
+/// Dropping it closes the connection, same as `FabricClient`.
+pub struct PendingPairing {
+    /// Kept alive so the underlying transport tasks (and thus the
+    /// connection) survive for the duration of the wait — this is not
+    /// used to send anything further.
+    _core: Core,
+    rx: oneshot::Receiver<Result<v1::envelope::Body, FabricError>>,
+}
+
+impl PendingPairing {
+    /// Wait for the `DPairResult` push. Same timeout guidance as
+    /// [`PairClaimWaiter::wait`].
+    pub async fn wait_for_result(self, timeout: Duration) -> Result<PairOutcome, FabricError> {
+        let body = match tokio::time::timeout(timeout, self.rx).await {
+            Ok(Ok(Ok(body))) => body,
+            Ok(Ok(Err(e))) => return Err(e),
+            Ok(Err(_)) => return Err(FabricError::NotConnected),
+            Err(_) => return Err(FabricError::Timeout),
+        };
+        let r = match body {
+            v1::envelope::Body::DPairResult(r) => r,
+            other => {
+                return Err(FabricError::Protocol(format!(
+                    "expected DPairResult, got {other:?}"
+                )))
+            }
+        };
+        if r.outcome == v1::PairOutcome::OutcomeApproved as i32 {
+            let creds = r.credentials.ok_or_else(|| {
+                FabricError::Protocol("OUTCOME_APPROVED with no credentials".to_string())
+            })?;
+            Ok(PairOutcome::Approved(PairCredentials {
+                device_id: creds.device_id,
+                account_id: creds.account_id,
+                bearer_token: creds.bearer_token,
+                resume_token: creds.resume_token,
+            }))
+        } else if r.outcome == v1::PairOutcome::OutcomeRejected as i32 {
+            Ok(PairOutcome::Rejected)
+        } else if r.outcome == v1::PairOutcome::OutcomeTimeout as i32 {
+            Ok(PairOutcome::Timeout)
+        } else {
+            Err(FabricError::Protocol(format!(
+                "unknown pair outcome {}",
+                r.outcome
+            )))
+        }
     }
 }
 
@@ -136,6 +279,24 @@ struct Shared {
     pending_subs: Mutex<HashMap<u32, mpsc::Sender<Delivery>>>,
     /// Live subscriptions: subscription_id → delivery channel.
     subs: Mutex<HashMap<String, mpsc::Sender<Delivery>>>,
+    /// `TPair(INITIATE)`/`TPair(CLAIM)` in flight: tag → the waiter to
+    /// rekey into `pending_pair_events` once the reply reveals the
+    /// hub-generated `pair_session_id`. Mirrors `pending_subs`'s
+    /// tag-then-id two-step for the same reason: the session id isn't
+    /// known until the reply arrives, so it can't be pre-registered by id
+    /// the way `pending_subs` is pre-registered by (already-known) tag.
+    pending_pair_setup: Mutex<HashMap<u32, ReplyTx>>,
+    /// `pair_session_id` → waiter for the eventual `DPairClaim` (after
+    /// INITIATE) or `DPairResult` (after CLAIM) push — each session
+    /// produces exactly one of these, at most once, so one waiter per id
+    /// is always sufficient. **Known gap**: an entry is only ever removed
+    /// when its event arrives; a session that's INITIATEd/CLAIMed and then
+    /// abandoned (caller drops the waiter without awaiting it, and no
+    /// DPairClaim/DPairResult ever follows) leaks its entry for the life
+    /// of the connection. Bounded in practice — pair sessions are
+    /// short-lived and a given connection only accumulates one entry per
+    /// pairing attempt it makes — but not actively swept.
+    pending_pair_events: Mutex<HashMap<String, ReplyTx>>,
     /// Wire-tap (QR-9): sequence counter, handshake backlog, live broadcast.
     wire_seq: AtomicU64,
     wire_backlog: Mutex<Vec<WireEvent>>,
@@ -149,6 +310,8 @@ impl Shared {
             pending: Mutex::new(HashMap::new()),
             pending_subs: Mutex::new(HashMap::new()),
             subs: Mutex::new(HashMap::new()),
+            pending_pair_setup: Mutex::new(HashMap::new()),
+            pending_pair_events: Mutex::new(HashMap::new()),
             wire_seq: AtomicU64::new(1),
             wire_backlog: Mutex::new(Vec::new()),
             wire_tx,
@@ -239,6 +402,87 @@ impl Core {
     }
 }
 
+/// Spawn the write/read tasks shared by every connection flavor
+/// ([`FabricClient::connect_over`] and [`FabricClient::pair_claim_over`]):
+/// one task drains `out_tx` onto the transport, the other decodes inbound
+/// frames and hands them to [`dispatch`]. Extracted so `pair_claim_over`
+/// doesn't duplicate this plumbing for its Hello-less connection — the two
+/// call sites differ only in what they send *after* this point (`THello`
+/// vs `TPair(CLAIM)`).
+fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn TransportRx>) -> Core {
+    let (out_tx, mut out_rx) = mpsc::channel::<v1::Envelope>(32);
+    let shared = Arc::new(Shared::new());
+
+    // Write task — the single writer for this connection.
+    let mut tx_half = tx_half;
+    let write_shared = Arc::clone(&shared);
+    tokio::spawn(async move {
+        while let Some(env) = out_rx.recv().await {
+            write_shared.emit_wire(WireDirection::Outbound, &env);
+            if tx_half.send(env.encode_to_vec()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Read task — correlates replies and routes deliveries.
+    let mut rx_half = rx_half;
+    let read_shared = Arc::clone(&shared);
+    tokio::spawn(async move {
+        while let Some(frame) = rx_half.recv().await {
+            let bytes = match frame {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(error = %e, "transport error");
+                    break;
+                }
+            };
+            match v1::Envelope::decode(bytes.as_slice()) {
+                Ok(env) => {
+                    read_shared.emit_wire(WireDirection::Inbound, &env);
+                    dispatch(env, &read_shared).await
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "malformed envelope from hub");
+                    break;
+                }
+            }
+        }
+        // Connection over: fail every outstanding waiter, end delivery streams.
+        for (_, reply) in read_shared.pending.lock().expect("pending lock").drain() {
+            let _ = reply.send(Err(FabricError::NotConnected));
+        }
+        read_shared
+            .pending_subs
+            .lock()
+            .expect("pending_subs lock")
+            .clear();
+        read_shared.subs.lock().expect("subs lock").clear();
+        for (_, reply) in read_shared
+            .pending_pair_setup
+            .lock()
+            .expect("pending_pair_setup lock")
+            .drain()
+        {
+            let _ = reply.send(Err(FabricError::NotConnected));
+        }
+        for (_, reply) in read_shared
+            .pending_pair_events
+            .lock()
+            .expect("pending_pair_events lock")
+            .drain()
+        {
+            let _ = reply.send(Err(FabricError::NotConnected));
+        }
+    });
+
+    Core {
+        out_tx,
+        shared,
+        next_tag: Arc::new(AtomicU32::new(1)),
+    }
+}
+
 /// The fabric client. Dropping it closes the connection.
 pub struct FabricClient {
     core: Core,
@@ -265,61 +509,7 @@ impl FabricClient {
         bearer_token: &str,
         device_id: &str,
     ) -> Result<Self, FabricError> {
-        let (out_tx, mut out_rx) = mpsc::channel::<v1::Envelope>(32);
-        let shared = Arc::new(Shared::new());
-
-        // Write task — the single writer for this connection.
-        let mut tx_half = tx_half;
-        let write_shared = Arc::clone(&shared);
-        tokio::spawn(async move {
-            while let Some(env) = out_rx.recv().await {
-                write_shared.emit_wire(WireDirection::Outbound, &env);
-                if tx_half.send(env.encode_to_vec()).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        // Read task — correlates replies and routes deliveries.
-        let mut rx_half = rx_half;
-        let read_shared = Arc::clone(&shared);
-        tokio::spawn(async move {
-            while let Some(frame) = rx_half.recv().await {
-                let bytes = match frame {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "transport error");
-                        break;
-                    }
-                };
-                match v1::Envelope::decode(bytes.as_slice()) {
-                    Ok(env) => {
-                        read_shared.emit_wire(WireDirection::Inbound, &env);
-                        dispatch(env, &read_shared).await
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "malformed envelope from hub");
-                        break;
-                    }
-                }
-            }
-            // Connection over: fail outstanding requests, end delivery streams.
-            for (_, reply) in read_shared.pending.lock().expect("pending lock").drain() {
-                let _ = reply.send(Err(FabricError::NotConnected));
-            }
-            read_shared
-                .pending_subs
-                .lock()
-                .expect("pending_subs lock")
-                .clear();
-            read_shared.subs.lock().expect("subs lock").clear();
-        });
-
-        let core = Core {
-            out_tx,
-            shared,
-            next_tag: Arc::new(AtomicU32::new(1)),
-        };
+        let core = spawn_transport_tasks(tx_half, rx_half);
 
         // 1. Version negotiation.
         let body = core
@@ -508,6 +698,224 @@ impl FabricClient {
             }
         }
     }
+
+    /// Existing-device side: start a pairing session. Returns immediately;
+    /// the caller renders `qr_payload` (in the returned [`PairInitiated`])
+    /// as a QR code and awaits the returned [`PairClaimWaiter`] for someone
+    /// to scan it.
+    pub async fn pair_initiate(
+        &self,
+        label: &str,
+    ) -> Result<(PairInitiated, PairClaimWaiter), FabricError> {
+        let (event_tx, event_rx) = oneshot::channel();
+        let tag = self.core.alloc_tag();
+        self.core
+            .shared
+            .pending_pair_setup
+            .lock()
+            .expect("pending_pair_setup lock")
+            .insert(tag, event_tx);
+
+        let result = self
+            .core
+            .request_tagged(
+                tag,
+                v1::envelope::Body::TPair(v1::TPair {
+                    step: v1::PairStep::Initiate as i32,
+                    step_body: Some(v1::t_pair::StepBody::Initiate(v1::TPairInitiate {
+                        label: label.to_string(),
+                    })),
+                }),
+            )
+            .await;
+
+        match result {
+            Ok(v1::envelope::Body::RPair(v1::RPair {
+                step_body: Some(v1::r_pair::StepBody::Initiated(r)),
+                ..
+            })) => Ok((
+                PairInitiated {
+                    pair_session_id: r.pair_session_id,
+                    qr_payload: r.qr_payload,
+                    expires_at_ms: r.expires_at_ms,
+                },
+                PairClaimWaiter { rx: event_rx },
+            )),
+            Ok(other) => {
+                self.core
+                    .shared
+                    .pending_pair_setup
+                    .lock()
+                    .expect("pending_pair_setup lock")
+                    .remove(&tag);
+                Err(FabricError::Protocol(format!(
+                    "expected RPair(Initiated), got {other:?}"
+                )))
+            }
+            Err(e) => {
+                self.core
+                    .shared
+                    .pending_pair_setup
+                    .lock()
+                    .expect("pending_pair_setup lock")
+                    .remove(&tag);
+                Err(e)
+            }
+        }
+    }
+
+    /// Existing-device side: approve a claimed session, signing
+    /// `claimed_pubkey` (from the [`PairClaimNotice`] a
+    /// [`PairClaimWaiter`] resolved to) with this device's own
+    /// [`DeviceKeypair`] — the one from when *this* device was itself
+    /// paired. See `DeviceKeypair`'s docs for why a device with no key of
+    /// its own (never itself paired) cannot approve anything.
+    pub async fn pair_approve(
+        &self,
+        pair_session_id: &str,
+        keypair: &DeviceKeypair,
+        claimed_pubkey: &[u8],
+    ) -> Result<PairApproved, FabricError> {
+        let signature = keypair.sign(claimed_pubkey);
+        let body = self
+            .core
+            .request(v1::envelope::Body::TPair(v1::TPair {
+                step: v1::PairStep::Approve as i32,
+                step_body: Some(v1::t_pair::StepBody::Approve(v1::TPairApprove {
+                    pair_session_id: pair_session_id.to_string(),
+                    signature: signature.to_vec(),
+                })),
+            }))
+            .await?;
+        match body {
+            v1::envelope::Body::RPair(v1::RPair {
+                step_body: Some(v1::r_pair::StepBody::Complete(c)),
+                ..
+            }) => Ok(PairApproved {
+                new_device_id: c.new_device_id,
+                new_device_name: c.new_device_name,
+            }),
+            other => Err(FabricError::Protocol(format!(
+                "expected RPair(Complete), got {other:?}"
+            ))),
+        }
+    }
+
+    /// New-device side: connect and claim a pairing session — the one
+    /// pre-Hello path in the whole protocol. Not a method on an existing
+    /// `FabricClient` (there is no account yet); returns a
+    /// [`PendingPairing`] instead, which can only wait for the outcome.
+    /// `pair_session_id` and the endpoint embedded in `url` both come from
+    /// the scanned QR payload (parsing `quickring://pair?...` is left to
+    /// the caller — a URL query string, not something this SDK needs to
+    /// own parsing for).
+    pub async fn pair_claim(
+        url: &str,
+        pair_session_id: &str,
+        keypair: &DeviceKeypair,
+        proposed_device_name: &str,
+    ) -> Result<(ClaimAcknowledged, PendingPairing), FabricError> {
+        let (tx, rx) = transport::ws_connect(url).await?;
+        Self::pair_claim_over(tx, rx, pair_session_id, keypair, proposed_device_name).await
+    }
+
+    /// [`pair_claim`](Self::pair_claim) over any transport pair — the
+    /// pairing-flow counterpart to [`connect_over`](Self::connect_over).
+    pub async fn pair_claim_over(
+        tx_half: Box<dyn TransportTx>,
+        rx_half: Box<dyn TransportRx>,
+        pair_session_id: &str,
+        keypair: &DeviceKeypair,
+        proposed_device_name: &str,
+    ) -> Result<(ClaimAcknowledged, PendingPairing), FabricError> {
+        let core = spawn_transport_tasks(tx_half, rx_half);
+
+        // 1. Version negotiation — identical to connect_over.
+        let body = core
+            .request(v1::envelope::Body::TVersion(v1::TVersion {
+                version: PROTOCOL_VERSION.to_string(),
+                max_envelope_size: 0,
+            }))
+            .await?;
+        match body {
+            v1::envelope::Body::RVersion(v) if v.version == PROTOCOL_VERSION => {}
+            v1::envelope::Body::RVersion(v) => {
+                return Err(FabricError::Protocol(format!(
+                    "hub speaks unsupported version {}",
+                    v.version
+                )))
+            }
+            other => {
+                return Err(FabricError::Protocol(format!(
+                    "expected RVersion, got {other:?}"
+                )))
+            }
+        }
+
+        // 2. Claim — no THello. There is no account yet; the hub accepts
+        // exactly this one message type pre-Hello.
+        let (event_tx, event_rx) = oneshot::channel();
+        let tag = core.alloc_tag();
+        core.shared
+            .pending_pair_setup
+            .lock()
+            .expect("pending_pair_setup lock")
+            .insert(tag, event_tx);
+
+        let result = core
+            .request_tagged(
+                tag,
+                v1::envelope::Body::TPair(v1::TPair {
+                    step: v1::PairStep::Claim as i32,
+                    step_body: Some(v1::t_pair::StepBody::Claim(v1::TPairClaim {
+                        pair_session_id: pair_session_id.to_string(),
+                        new_device_pubkey: keypair.public_key_bytes().to_vec(),
+                        client_info: Some(v1::ClientInfo {
+                            platform: std::env::consts::OS.to_string(),
+                            sdk_name: "fabric-kit".to_string(),
+                            sdk_version: crate::VERSION.to_string(),
+                            app_name: String::new(),
+                        }),
+                        proposed_device_name: proposed_device_name.to_string(),
+                    })),
+                }),
+            )
+            .await;
+
+        match result {
+            Ok(v1::envelope::Body::RPair(v1::RPair {
+                step_body: Some(v1::r_pair::StepBody::Claimed(r)),
+                ..
+            })) => Ok((
+                ClaimAcknowledged {
+                    pair_session_id: r.pair_session_id,
+                    expires_at_ms: r.expires_at_ms,
+                },
+                PendingPairing {
+                    _core: core,
+                    rx: event_rx,
+                },
+            )),
+            Ok(other) => {
+                core.shared
+                    .pending_pair_setup
+                    .lock()
+                    .expect("pending_pair_setup lock")
+                    .remove(&tag);
+                Err(FabricError::Protocol(format!(
+                    "expected RPair(Claimed), got {other:?}"
+                )))
+            }
+            Err(e) => {
+                core.shared
+                    .pending_pair_setup
+                    .lock()
+                    .expect("pending_pair_setup lock")
+                    .remove(&tag);
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Route one inbound envelope: replies to their pending request, deliveries to
@@ -539,8 +947,44 @@ async fn dispatch(env: v1::Envelope, shared: &Arc<Shared>) {
                 tracing::debug!("delivery for unknown subscription (ignored)");
             }
         }
-        // v0 does not surface presence pushes or pairing pushes.
-        Some(Body::DPresence(_)) | Some(Body::DPairClaim(_)) | Some(Body::DPairResult(_)) => {}
+        // v0 does not surface presence pushes.
+        Some(Body::DPresence(_)) => {}
+        // QR-48-50: route by pair_session_id to whichever
+        // PairClaimWaiter/PendingPairing registered for it (see
+        // `pending_pair_events`'s docs) — the counterpart to DDeliver's
+        // routing by subscription_id above.
+        Some(Body::DPairClaim(c)) => {
+            let waiter = shared
+                .pending_pair_events
+                .lock()
+                .expect("pending_pair_events lock")
+                .remove(&c.pair_session_id);
+            match waiter {
+                Some(reply) => {
+                    let _ = reply.send(Ok(Body::DPairClaim(c)));
+                }
+                None => tracing::debug!(
+                    pair_session_id = %c.pair_session_id,
+                    "DPairClaim for unknown/unregistered session (ignored)"
+                ),
+            }
+        }
+        Some(Body::DPairResult(r)) => {
+            let waiter = shared
+                .pending_pair_events
+                .lock()
+                .expect("pending_pair_events lock")
+                .remove(&r.pair_session_id);
+            match waiter {
+                Some(reply) => {
+                    let _ = reply.send(Ok(Body::DPairResult(r)));
+                }
+                None => tracing::debug!(
+                    pair_session_id = %r.pair_session_id,
+                    "DPairResult for unknown/unregistered session (ignored)"
+                ),
+            }
+        }
         Some(Body::RError(e)) => {
             if let Some(reply) = shared
                 .pending
@@ -558,6 +1002,51 @@ async fn dispatch(env: v1::Envelope, shared: &Arc<Shared>) {
                 .lock()
                 .expect("pending_subs lock")
                 .remove(&env.tag);
+            // In case this RError answers a TPair(INITIATE)/TPair(CLAIM)
+            // that never got as far as producing a pair_session_id to
+            // rekey into `pending_pair_events` — see the RPair arm below.
+            shared
+                .pending_pair_setup
+                .lock()
+                .expect("pending_pair_setup lock")
+                .remove(&env.tag);
+        }
+        Some(Body::RPair(rp)) => {
+            // INITIATE/CLAIM replies carry the hub-generated
+            // pair_session_id, which couldn't be known (and thus
+            // pre-registered by id) before now — rekey the tag-keyed
+            // setup waiter into the id-keyed event map, same two-step
+            // RSubscribe uses below for subscription_id. APPROVE's reply
+            // (Complete) carries no session id to rekey — it's an
+            // ordinary tagged reply with no further push to wait for, so
+            // it just falls through to the generic resolution below.
+            let pair_session_id = match &rp.step_body {
+                Some(v1::r_pair::StepBody::Initiated(r)) => Some(r.pair_session_id.clone()),
+                Some(v1::r_pair::StepBody::Claimed(r)) => Some(r.pair_session_id.clone()),
+                _ => None,
+            };
+            if let Some(session_id) = pair_session_id {
+                if let Some(tx) = shared
+                    .pending_pair_setup
+                    .lock()
+                    .expect("pending_pair_setup lock")
+                    .remove(&env.tag)
+                {
+                    shared
+                        .pending_pair_events
+                        .lock()
+                        .expect("pending_pair_events lock")
+                        .insert(session_id, tx);
+                }
+            }
+            if let Some(reply) = shared
+                .pending
+                .lock()
+                .expect("pending lock")
+                .remove(&env.tag)
+            {
+                let _ = reply.send(Ok(Body::RPair(rp)));
+            }
         }
         Some(Body::RSubscribe(r)) => {
             // Wire the delivery channel up before resolving the caller, so a

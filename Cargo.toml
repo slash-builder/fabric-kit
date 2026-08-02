@@ -39,6 +39,14 @@ tracing = "0.1"
 thiserror = "1.0"
 uuid = { version = "1", features = ["serde", "v4"] }
 async-trait = "0.1"
+# Pairing (QR-48-50): DeviceKeypair, and the APPROVE signature — Ed25519 to
+# match quickring/hub's own implementation choice (protocol.md pins no
+# algorithm, so this has to agree with what the hub actually verifies
+# against, not just be internally consistent). `rand_core` feature enables
+# SigningKey::generate, which is real (non-test) public API here — unlike
+# the hub, which only ever verifies.
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
 
 # Internal Kit deps — published to nexus.softsurve.com cargo-hosted.
 # Switch to `version = "..."` once first releases land; using path-style
@@ -55,3 +63,7 @@ protox = "0.7"
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 pretty_assertions = "1.4"
+# tests/live_pairing.rs only — seeds an "existing" device's key directly in
+# the hub's own Redis store (device-0 simulation until that service
+# exists). Not used by any published/production code path.
+redis = { version = "0.27", features = ["tokio-comp"] }

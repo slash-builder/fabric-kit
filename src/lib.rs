@@ -20,10 +20,12 @@ pub mod topic;
 pub mod transport;
 
 pub use client::{
-    Delivery, DevicePresenceInfo, FabricClient, PublishReceipt, SessionInfo, Subscription,
-    WireDirection, WireEvent, WireTap,
+    ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient, PairApproved, PairClaimNotice,
+    PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome, PendingPairing, PublishReceipt,
+    SessionInfo, Subscription, WireDirection, WireEvent, WireTap,
 };
 pub use error::FabricError;
+pub use pairing::DeviceKeypair;
 
 /// Crate version, sourced from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
