@@ -124,10 +124,39 @@ it revocable.
        with the lockout warning (UI-only; QR-11).
 2. [x] Record the resolution in the screen inventory (screens.md §2, §5a) and
        mark first-account bootstrap out of scope in protocol.md §"Device pairing".
-3. [ ] Build device-0 provisioning at signup (web + in-app API) and the
-       device-0 `APPROVE`-signing path (QR-11 backend).
+3. [x] Build device-0 provisioning at signup (web + in-app API) and the
+       device-0 `APPROVE`-signing path (QR-11 backend). **Done 2026-08-03,
+       shipped to production.** `quickring/hub` implements the pairing state
+       machine (`src/pairing.rs`: `TPair`/`RPair`/`DPairClaim`/`DPairResult`,
+       Ed25519 signature verification) plus `POST /admin/device0`
+       (`src/admin.rs`, gated by `QR_ADMIN_TOKEN`) to seed a device's public
+       key and mint it a bearer token; `quickring/api` implements
+       idempotent per-account provisioning (`src/device0.rs`) and
+       `POST /me/bootstrap-device`, which initiates a real pairing session
+       against device 0 and auto-approves on claim via a background task.
+       Found and fixed a real concurrency bug along the way: two
+       simultaneous first-provisioning calls for the same brand-new account
+       could each generate a keypair, each register with the hub, and
+       disagree about which one won — the hub's registration is a plain
+       last-write-wins overwrite, entirely independent of which caller's
+       DynamoDB conditional write happened to land first, so it's possible
+       for the *persisted* keypair and the *hub-registered* keypair to
+       silently diverge, breaking every future pairing approval for that
+       account. Fixed by claiming the DynamoDB row (conditional write,
+       no bearer token yet) *before* ever calling the hub, so only the
+       claim winner ever registers a key — caught by an integration test
+       that fires concurrent provisioning calls at a live hub, not reasoned
+       about in the abstract. Both `quickring-hub-production` and
+       `quickring-api-production` deployed and confirmed healthy. Courier's
+       pairing screens (`pairing_screen.dart`, `new_device_screen.dart`)
+       now use this real flow end-to-end instead of simulated transitions.
+       Detail: `quickring.md`'s 2026-08-03 entries, session closeout
+       `sessions/2026-08-device0-courier-pairing-prod-deploy-and-ci-archaeology.md`.
 4. [ ] Design + threat-model the web re-auth → device-0 recovery flow.
+       Still open — QR-57/58/60 (web-portal device-0 endpoints, session
+       auth, approval screen) cover this and have not been started.
 5. [ ] Fold device 0 into the E2E key-management design (`docs/encryption.md`).
+       Still open, unchanged by the 2026-08-03 work above.
 
 ## References
 
