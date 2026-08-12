@@ -109,22 +109,45 @@ message TVersion {
 message RVersion {
   string version = 1;           // highest version both support
   uint32 max_envelope_size = 2; // actual ceiling: min(client offer, server limit)
+
+  // Server-issued random nonce for device proof-of-possession at THello
+  // (additive). Delivered before THello so a paired client can sign
+  // (hello_challenge ‖ account_id ‖ device_id) with its device key and set
+  // THello.device_key_signature. Empty for servers that do not challenge;
+  // clients that hold no device key ignore it. No new round trip — RVersion
+  // already precedes THello.
+  bytes hello_challenge = 3;
 }
 
 message THello {
-  // Auth credential. A oneof from day one so new methods are additive. v1
-  // implements ONLY bearer_token; the reserved arms are rejected with
-  // RError(AUTH_INVALID) if sent.
+  // Account-authentication credential. A oneof from day one so new methods are
+  // additive. v1 implements ONLY bearer_token; the reserved arms are rejected
+  // with RError(AUTH_INVALID) if sent.
   oneof auth {
     string bearer_token = 1; // token from the HTTP auth flow at api.quickring.me
     // Reserved for v2+ (not implemented in v1):
     //   bytes client_cert = 5;
-    //   bytes device_key_challenge_response = 6;
   }
 
   string device_id = 2;           // stable device UUID, persisted on the agent
   optional bytes resume_token = 3; // from a prior session; restores subscriptions, not messages
   ClientInfo client_info = 4;     // diagnostics only; never an auth input
+
+  // Device proof-of-possession binding (additive; field 6 is the slot the
+  // oneof historically reserved for device-key auth). NOT a oneof arm: it is
+  // orthogonal to `auth` and coexists with bearer_token. When present, it is an
+  // Ed25519 signature over (hello_challenge ‖ account_id ‖ device_id) using the
+  // device's registered key. The `auth` credential still resolves the account
+  // exactly as today; if this signature is present the server ADDITIONALLY
+  // verifies it against the registered key for (account, device_id) and rejects
+  // with RError(AUTH_INVALID) on mismatch — binding device_id to a key the
+  // holder can prove, without replacing token auth. Absent → unchanged
+  // bearer-only behavior (a device with no registered key is not rejected).
+  // A standalone field (not a oneof arm) precisely so it can bind alongside a
+  // token now, and later stand alone (tokenless PoP: auth unset + signature
+  // present, once the server can resolve an account from the key) without a
+  // wire break.
+  bytes device_key_signature = 6;
 }
 
 message RHello {
