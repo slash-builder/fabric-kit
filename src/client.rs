@@ -134,6 +134,14 @@ pub struct PairCredentials {
     pub resume_token: Vec<u8>,
 }
 
+/// The inputs a paired device needs to prove possession of its key at
+/// `THello` (Ruling 2): its account, and the [`DeviceKeypair`] it was issued
+/// when it paired. Borrowed for the duration of one [`FabricClient::connect_signed`].
+struct DeviceSigner<'a> {
+    account_id: &'a str,
+    keypair: &'a DeviceKeypair,
+}
+
 /// Returned by [`FabricClient::pair_initiate`] alongside [`PairInitiated`]:
 /// a one-shot wait for the `DPairClaim` push (someone scanning the QR).
 /// Holds no connection reference of its own — the originating
@@ -509,17 +517,53 @@ impl FabricClient {
         bearer_token: &str,
         device_id: &str,
     ) -> Result<Self, FabricError> {
+        Self::connect_over_inner(tx_half, rx_half, bearer_token, device_id, None).await
+    }
+
+    /// Connect to a hub, additionally proving possession of this device's
+    /// registered key (Ruling 2 of `pairing-enablement.md`). Best-effort by
+    /// design: the `bearer_token` still authenticates the account exactly as
+    /// [`Self::connect`] does; the signature *binds* `device_id` to a key the
+    /// hub can verify. Only a genuinely paired device holds the matching
+    /// `DeviceKeypair` and knows its `account_id`, so this is the paired-device
+    /// entry point — interim-token / unpaired devices keep using
+    /// [`Self::connect`] unchanged. If the hub issues no `hello_challenge`
+    /// (older hub, or one that does not challenge), the signature is simply
+    /// omitted and the connection proceeds on the token alone.
+    pub async fn connect_signed(
+        url: &str,
+        bearer_token: &str,
+        device_id: &str,
+        account_id: &str,
+        keypair: &DeviceKeypair,
+    ) -> Result<Self, FabricError> {
+        let (tx, rx) = transport::ws_connect(url).await?;
+        let signer = DeviceSigner {
+            account_id,
+            keypair,
+        };
+        Self::connect_over_inner(tx, rx, bearer_token, device_id, Some(signer)).await
+    }
+
+    async fn connect_over_inner(
+        tx_half: Box<dyn TransportTx>,
+        rx_half: Box<dyn TransportRx>,
+        bearer_token: &str,
+        device_id: &str,
+        signer: Option<DeviceSigner<'_>>,
+    ) -> Result<Self, FabricError> {
         let core = spawn_transport_tasks(tx_half, rx_half);
 
-        // 1. Version negotiation.
+        // 1. Version negotiation. Capture the server's proof-of-possession
+        //    challenge (empty if the hub does not issue one).
         let body = core
             .request(v1::envelope::Body::TVersion(v1::TVersion {
                 version: PROTOCOL_VERSION.to_string(),
                 max_envelope_size: 0,
             }))
             .await?;
-        match body {
-            v1::envelope::Body::RVersion(v) if v.version == PROTOCOL_VERSION => {}
+        let hello_challenge = match body {
+            v1::envelope::Body::RVersion(v) if v.version == PROTOCOL_VERSION => v.hello_challenge,
             v1::envelope::Body::RVersion(v) => {
                 return Err(FabricError::Protocol(format!(
                     "hub speaks unsupported version {}",
@@ -531,7 +575,23 @@ impl FabricClient {
                     "expected RVersion, got {other:?}"
                 )))
             }
-        }
+        };
+
+        // Device proof-of-possession: sign (challenge ‖ account_id ‖ device_id)
+        // with the device key, when both a signer and a challenge are present.
+        // No challenge → no signature (graceful fallback to bearer-only).
+        let device_key_signature = match &signer {
+            Some(s) if !hello_challenge.is_empty() => {
+                let mut msg = Vec::with_capacity(
+                    hello_challenge.len() + s.account_id.len() + device_id.len(),
+                );
+                msg.extend_from_slice(&hello_challenge);
+                msg.extend_from_slice(s.account_id.as_bytes());
+                msg.extend_from_slice(device_id.as_bytes());
+                s.keypair.sign(&msg).to_vec()
+            }
+            _ => Vec::new(),
+        };
 
         // 2. Hello (authenticate + identify the device).
         let body = core
@@ -545,6 +605,7 @@ impl FabricClient {
                     sdk_version: crate::VERSION.to_string(),
                     app_name: String::new(),
                 }),
+                device_key_signature,
             }))
             .await?;
         let session = match body {
@@ -1181,6 +1242,7 @@ mod tests {
                             Body::RVersion(v1::RVersion {
                                 version: PROTOCOL_VERSION.to_string(),
                                 max_envelope_size: 1024 * 1024,
+                                hello_challenge: Vec::new(),
                             }),
                         );
                         let _ = hub_out_tx.send(r).await;
@@ -1289,6 +1351,121 @@ mod tests {
         FabricClient::connect_over(tx, rx, "dev-token", "dev-test")
             .await
             .expect("connect")
+    }
+
+    /// A minimal hub that issues a `hello_challenge` in `RVersion`, then, on
+    /// `THello`, reports back (over `report`) the challenge it issued and the
+    /// `device_key_signature` the client sent — so a test can verify the
+    /// client signed exactly `challenge ‖ account ‖ device` (Ruling 2).
+    fn spawn_challenge_hub(
+        challenge: Vec<u8>,
+        report: mpsc::Sender<(Vec<u8>, Vec<u8>)>,
+    ) -> (Box<dyn TransportTx>, Box<dyn TransportRx>) {
+        let (client_out_tx, mut client_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (hub_out_tx, hub_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        tokio::spawn(async move {
+            while let Some(frame) = client_out_rx.recv().await {
+                let env = v1::Envelope::decode(frame.as_slice()).expect("decode");
+                let tag = env.tag;
+                match env.body.expect("body") {
+                    Body::TVersion(_) => {
+                        let r = env_of(
+                            tag,
+                            Body::RVersion(v1::RVersion {
+                                version: PROTOCOL_VERSION.to_string(),
+                                max_envelope_size: 1024 * 1024,
+                                hello_challenge: challenge.clone(),
+                            }),
+                        );
+                        let _ = hub_out_tx.send(r).await;
+                    }
+                    Body::THello(h) => {
+                        let _ = report
+                            .send((challenge.clone(), h.device_key_signature.clone()))
+                            .await;
+                        let r = env_of(
+                            tag,
+                            Body::RHello(v1::RHello {
+                                session_id: "sess".into(),
+                                account_id: "acct-paired".into(),
+                                resume_token: Vec::new(),
+                                presence_digest: Vec::new(),
+                                server_time_ms: 1,
+                            }),
+                        );
+                        let _ = hub_out_tx.send(r).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (
+            Box::new(MockTx { tx: client_out_tx }),
+            Box::new(MockRx { rx: hub_out_rx }),
+        )
+    }
+
+    #[tokio::test]
+    async fn connect_signed_signs_challenge_account_device() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+        let kp = DeviceKeypair::generate();
+        let pubkey = kp.public_key_bytes();
+        let challenge = b"server-issued-nonce-0123456789ab".to_vec();
+        let (report_tx, mut report_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_challenge_hub(challenge.clone(), report_tx);
+
+        let signer = DeviceSigner {
+            account_id: "acct-paired",
+            keypair: &kp,
+        };
+        let client = FabricClient::connect_over_inner(tx, rx, "tok", "dev-42", Some(signer))
+            .await
+            .expect("connect_signed");
+        assert_eq!(client.session().account_id, "acct-paired");
+
+        let (got_challenge, sig) = report_rx.recv().await.expect("hub saw THello");
+        assert!(!sig.is_empty(), "a signature must be sent");
+
+        // The signature must verify over exactly challenge ‖ account ‖ device.
+        let mut expected_msg = got_challenge;
+        expected_msg.extend_from_slice(b"acct-paired");
+        expected_msg.extend_from_slice(b"dev-42");
+        let vk = VerifyingKey::from_bytes(&pubkey).unwrap();
+        let sig = Signature::from_bytes(&sig.try_into().expect("64-byte sig"));
+        vk.verify(&expected_msg, &sig)
+            .expect("client signed the right bytes with its device key");
+    }
+
+    #[tokio::test]
+    async fn connect_signed_omits_signature_when_no_challenge() {
+        // Hub issues an EMPTY challenge (older hub): the client must fall back
+        // to bearer-only and send no signature — best-effort, no regression.
+        let kp = DeviceKeypair::generate();
+        let (report_tx, mut report_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_challenge_hub(Vec::new(), report_tx);
+        let signer = DeviceSigner {
+            account_id: "acct-paired",
+            keypair: &kp,
+        };
+        let _client = FabricClient::connect_over_inner(tx, rx, "tok", "dev-42", Some(signer))
+            .await
+            .expect("connect");
+        let (_challenge, sig) = report_rx.recv().await.expect("hub saw THello");
+        assert!(sig.is_empty(), "no challenge → no signature");
+    }
+
+    #[tokio::test]
+    async fn plain_connect_sends_no_signature() {
+        // The unsigned path (interim-token / unpaired device) is unchanged.
+        let challenge = b"a-challenge".to_vec();
+        let (report_tx, mut report_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_challenge_hub(challenge, report_tx);
+        let _client = FabricClient::connect_over(tx, rx, "tok", "dev-42")
+            .await
+            .expect("connect");
+        let (_challenge, sig) = report_rx.recv().await.expect("hub saw THello");
+        assert!(sig.is_empty(), "plain connect never signs");
     }
 
     #[tokio::test]
