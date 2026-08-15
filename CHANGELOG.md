@@ -8,6 +8,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **QR-53 — `pair_claim_over` had no heartbeat, so a claimed pairing session
+  could be idle-closed by the hub before a human approved it.** Confirmed
+  live 2026-08-14 against production (`dlockamy@gmail.com`'s account): the
+  hub's idle-close is 90s, but `quickring/gateway`'s `enroll.rs` waits up to
+  `APPROVAL_TIMEOUT` (120s) for approval on `PendingPairing::wait_for_result`
+  — and unlike `connect_over`, `pair_claim_over` never spawned the 30s
+  `TPing` heartbeat that keeps every other connection flavor alive, so any
+  approval taking longer than 90s was structurally guaranteed to be killed
+  out from under the waiting claimant. `pair_claim_over` now spawns the same
+  heartbeat right after the claim succeeds, and stops it cleanly (a
+  `Weak`-checked liveness marker on `PendingPairing`) once the pairing
+  outcome resolves or the connection drops — it does not outlive the pairing
+  attempt. Regression tests:
+  `pair_claim_over_sends_heartbeat_before_approval_window_elapses` and
+  `pair_claim_over_heartbeat_stops_once_pairing_resolves`.
+
 ### Added
 
 - **QR-9 — the SDK wire-tap + the debug pane's envelope log.**
