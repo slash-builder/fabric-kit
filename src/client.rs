@@ -185,6 +185,14 @@ pub struct PendingPairing {
     /// used to send anything further.
     _core: Core,
     rx: oneshot::Receiver<Result<v1::envelope::Body, FabricError>>,
+    /// Liveness marker for the heartbeat task spawned in
+    /// `pair_claim_over` (QR-53). The heartbeat holds only a `Weak`
+    /// clone of this and checks it each tick; once `PendingPairing`
+    /// drops (outcome resolved, or the caller abandons the wait), the
+    /// next tick's upgrade fails and the heartbeat stops — bounded to at
+    /// most one extra `HEARTBEAT_INTERVAL` of overhang, same as
+    /// `connect_over`'s heartbeat stops itself when the connection dies.
+    _heartbeat_alive: Arc<()>,
 }
 
 impl PendingPairing {
@@ -947,16 +955,48 @@ impl FabricClient {
             Ok(v1::envelope::Body::RPair(v1::RPair {
                 step_body: Some(v1::r_pair::StepBody::Claimed(r)),
                 ..
-            })) => Ok((
-                ClaimAcknowledged {
-                    pair_session_id: r.pair_session_id,
-                    expires_at_ms: r.expires_at_ms,
-                },
-                PendingPairing {
-                    _core: core,
-                    rx: event_rx,
-                },
-            )),
+            })) => {
+                // Heartbeat: TPing every 30s, same as connect_over's step 3
+                // (client.rs:633-647), started here because this path never
+                // reaches connect_over_inner (it's pre-Hello). Without this,
+                // a claimed pairing session sits idle waiting on a human's
+                // approval — often well past the hub's idle-close — and gets
+                // killed before wait_for_result ever sees an outcome
+                // (QR-53). Stops when the connection dies (request fails,
+                // matching connect_over) or when PendingPairing drops
+                // (heartbeat_alive upgrade fails).
+                let heartbeat = core.clone();
+                let heartbeat_alive = Arc::new(());
+                let heartbeat_alive_weak = Arc::downgrade(&heartbeat_alive);
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+                    interval.tick().await; // the first tick fires immediately — skip it
+                    loop {
+                        interval.tick().await;
+                        if heartbeat_alive_weak.upgrade().is_none() {
+                            break; // PendingPairing dropped — outcome resolved or abandoned
+                        }
+                        let ping = v1::envelope::Body::TPing(v1::TPing {
+                            client_time_ms: now_ms(),
+                        });
+                        if heartbeat.request(ping).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                Ok((
+                    ClaimAcknowledged {
+                        pair_session_id: r.pair_session_id,
+                        expires_at_ms: r.expires_at_ms,
+                    },
+                    PendingPairing {
+                        _core: core,
+                        rx: event_rx,
+                        _heartbeat_alive: heartbeat_alive,
+                    },
+                ))
+            }
             Ok(other) => {
                 core.shared
                     .pending_pair_setup
@@ -1532,6 +1572,164 @@ mod tests {
         assert!(seen.contains(&(WireDirection::Outbound, "TVersion"))); // replayed
         assert!(seen.contains(&(WireDirection::Inbound, "RHello"))); // replayed
         assert!(seen.contains(&(WireDirection::Outbound, "TPublish"))); // live
+    }
+
+    // ---- pair_claim_over heartbeat (QR-53 regression) ----------------------
+
+    /// Scripted hub for the pairing-claim path: answers `TVersion` and
+    /// `TPair(CLAIM)`, reports every `TPing` it receives on `ping_tx` (and
+    /// answers with `RPing`), and pushes a `DPairResult` only when the test
+    /// sends one on `result_rx` — so a test controls exactly when the
+    /// pairing outcome resolves, independent of the heartbeat.
+    fn spawn_pair_hub(
+        ping_tx: mpsc::Sender<()>,
+        mut result_rx: mpsc::Receiver<v1::DPairResult>,
+    ) -> (Box<dyn TransportTx>, Box<dyn TransportRx>) {
+        let (client_out_tx, mut client_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (hub_out_tx, hub_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let push_tx = hub_out_tx.clone();
+
+        tokio::spawn(async move {
+            while let Some(frame) = client_out_rx.recv().await {
+                let env = v1::Envelope::decode(frame.as_slice()).expect("decode");
+                let tag = env.tag;
+                match env.body.expect("body") {
+                    Body::TVersion(_) => {
+                        let r = env_of(
+                            tag,
+                            Body::RVersion(v1::RVersion {
+                                version: PROTOCOL_VERSION.to_string(),
+                                max_envelope_size: 1024 * 1024,
+                                hello_challenge: Vec::new(),
+                            }),
+                        );
+                        let _ = hub_out_tx.send(r).await;
+                    }
+                    Body::TPair(p) if p.step == v1::PairStep::Claim as i32 => {
+                        if let Some(v1::t_pair::StepBody::Claim(c)) = p.step_body {
+                            let r = env_of(
+                                tag,
+                                Body::RPair(v1::RPair {
+                                    step: v1::PairStep::Claim as i32,
+                                    step_body: Some(v1::r_pair::StepBody::Claimed(
+                                        v1::RPairClaimed {
+                                            pair_session_id: c.pair_session_id,
+                                            expires_at_ms: 60_000,
+                                        },
+                                    )),
+                                }),
+                            );
+                            let _ = hub_out_tx.send(r).await;
+                        }
+                    }
+                    Body::TPing(p) => {
+                        let _ = ping_tx.send(()).await;
+                        let r = env_of(
+                            tag,
+                            Body::RPing(v1::RPing {
+                                server_time_ms: 1,
+                                client_time_ms: p.client_time_ms,
+                            }),
+                        );
+                        let _ = hub_out_tx.send(r).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // A second task forwards whatever DPairResult the test schedules,
+        // at whatever moment the test chooses to schedule it.
+        tokio::spawn(async move {
+            while let Some(result) = result_rx.recv().await {
+                let d = env_of(0, Body::DPairResult(result));
+                let _ = push_tx.send(d).await;
+            }
+        });
+
+        (
+            Box::new(MockTx { tx: client_out_tx }),
+            Box::new(MockRx { rx: hub_out_rx }),
+        )
+    }
+
+    /// Regression test for the production bug found 2026-08-14: a claimed
+    /// pairing session (`pair_claim_over`) had no heartbeat at all, so it
+    /// relied on the hub's idle-close *not* firing before a human approved
+    /// on another device — structurally impossible once the approval wait
+    /// (120s in `quickring/gateway`) exceeds the hub's idle timeout (90s,
+    /// confirmed live). This proves a `TPing` goes out well inside that
+    /// window; before the fix this test hangs until its own timeout fires,
+    /// because nothing on the wire ever produces a `TPing`.
+    #[tokio::test(start_paused = true)]
+    async fn pair_claim_over_sends_heartbeat_before_approval_window_elapses() {
+        let (ping_tx, mut ping_rx) = mpsc::channel(4);
+        let (_result_tx, result_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_pair_hub(ping_tx, result_rx);
+
+        let kp = DeviceKeypair::generate();
+        let (ack, _pending) =
+            FabricClient::pair_claim_over(tx, rx, "pair-sess-1", &kp, "New Device")
+                .await
+                .expect("claim");
+        assert_eq!(ack.pair_session_id, "pair-sess-1");
+
+        // `start_paused` auto-advances virtual time to the next pending
+        // timer once nothing else is runnable — i.e. straight to the 30s
+        // heartbeat tick, deterministically and without real wall-clock
+        // waiting. Bound with a 120s timeout to mirror the real
+        // APPROVAL_TIMEOUT / hub-idle-close race this bug produced.
+        tokio::time::timeout(Duration::from_secs(120), ping_rx.recv())
+            .await
+            .expect("a TPing must fire before a 120s approval wait elapses")
+            .expect("hub channel open");
+    }
+
+    /// The heartbeat must stop once the pairing outcome resolves and
+    /// `PendingPairing` drops — it must not keep pinging (and thus keep the
+    /// connection alive) forever after the caller is done with it.
+    #[tokio::test(start_paused = true)]
+    async fn pair_claim_over_heartbeat_stops_once_pairing_resolves() {
+        let (ping_tx, mut ping_rx) = mpsc::channel(8);
+        let (result_tx, result_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_pair_hub(ping_tx, result_rx);
+
+        let kp = DeviceKeypair::generate();
+        let (_ack, pending) =
+            FabricClient::pair_claim_over(tx, rx, "pair-sess-2", &kp, "New Device")
+                .await
+                .expect("claim");
+
+        // Resolve almost immediately — well before the first 30s heartbeat
+        // tick would otherwise fire.
+        result_tx
+            .send(v1::DPairResult {
+                pair_session_id: "pair-sess-2".to_string(),
+                outcome: v1::PairOutcome::OutcomeApproved as i32,
+                credentials: Some(v1::PairCredentials {
+                    device_id: "dev-new".to_string(),
+                    account_id: "acct-mock".to_string(),
+                    bearer_token: "tok".to_string(),
+                    resume_token: Vec::new(),
+                }),
+            })
+            .await
+            .expect("hub can push result");
+
+        let outcome = pending
+            .wait_for_result(Duration::from_secs(120))
+            .await
+            .expect("resolves");
+        assert!(matches!(outcome, PairOutcome::Approved(_)));
+        // `pending` (and its heartbeat liveness marker) is dropped here.
+
+        // Advance well past several heartbeat intervals; a leaked heartbeat
+        // would show up here as an unexpected TPing.
+        tokio::time::advance(HEARTBEAT_INTERVAL * 3).await;
+        assert!(
+            ping_rx.try_recv().is_err(),
+            "heartbeat kept sending TPing after PendingPairing dropped"
+        );
     }
 
     #[tokio::test]
