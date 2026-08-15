@@ -25,7 +25,16 @@ def DOCKER_REGISTRY = 'docker-nexus.softsurve.com'
 def HUB_IMAGE       = 'quickring-hub:latest'
 
 pipeline {
-  agent any
+  // Was `agent any` — non-deterministic about which node it lands on, and
+  // not every Jenkins node has Docker (this stage's Redis sidecar needs
+  // it). Found live 2026-08-14/15: a build landed on a Docker-less node
+  // ("docker: command not found", workspace path under /Volumes/... —
+  // consistent with saturn, the darwin agent), failing before Publish
+  // ever ran, while an earlier build of the same pipeline had happened to
+  // land on a Docker-capable node and published fine. Pinned to `yocto`
+  // (earth) — the same Docker-capable Linux agent every other
+  // Docker-dependent pipeline in this studio already uses.
+  agent { label 'yocto' }
 
   environment {
     NEXUS_URL  = 'https://nexus.softsurve.com'
