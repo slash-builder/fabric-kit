@@ -16,6 +16,7 @@ pub mod family;
 pub mod pairing;
 pub mod proto;
 pub mod scene;
+pub mod sealing;
 pub mod topic;
 pub mod transport;
 
@@ -26,6 +27,11 @@ pub use client::{
 };
 pub use error::FabricError;
 pub use pairing::DeviceKeypair;
+// `sealing` is primitives-only and not yet consumed by anything in this
+// crate (see the module's docs) — re-exported at the crate root so it's
+// available the moment a caller needs it, matching `DeviceKeypair`'s
+// treatment above.
+pub use sealing::{SealedContent, SealingKeypair, SymmetricKey, WrappedKey};
 
 /// Crate version, sourced from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

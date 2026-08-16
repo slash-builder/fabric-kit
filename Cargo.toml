@@ -47,6 +47,46 @@ async-trait = "0.1"
 # the hub, which only ever verifies.
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
+# Sealing primitives — crate selection and algorithm choices are normative,
+# from `quickring/quickring.me/docs/encryption.md` §5.9/§6.2/§3.2 (the
+# encryption design doc this work was pending on; landed 2026-08-16).
+# `sealing.rs` is additive only — see that module's docs for what is/isn't
+# wired up yet.
+#
+# Real RFC 9180 HPKE (`mode_base`), not a hand-rolled ECDH+HKDF: DHKEM(X25519,
+# HKDF-SHA256) / HKDF-SHA256 / ChaCha20-Poly1305 (§5.7's `hpke_suite = 0x01`).
+# `hpke` (rust-hpke), not `hpke-rs`: pure Rust on RustCrypto traits, no
+# backend-crate selection, no system dependency — matches this repo's
+# `protox`/`rustls` no-system-deps stance (Courier cross-compiles to
+# iOS/Android/macOS). Mint/serialize the sealing keypair through `hpke`'s own
+# `Kem` API only — deliberately NOT `x25519-dalek` directly: "two paths to
+# one key type is how you get two encodings" (§5.9).
+hpke = { version = "0.12", default-features = false, features = ["x25519", "alloc"] }
+# Content-layer AEAD: XChaCha20-Poly1305 specifically (192-bit random nonce),
+# not the 96-bit IETF variant — §6.2's ruling. Multiple devices publish under
+# one content key with no coordination point, so nonces are random, not
+# counter-based; 96 bits collides around 2^32 frames, 192 bits does not. The
+# *wrap* layer inside `hpke` correctly uses standard IETF ChaCha20-Poly1305
+# (every HPKE seal is single-shot with a fresh ephemeral key, so nonce reuse
+# is impossible by construction there) — that's `hpke`'s own internal choice,
+# not something built separately here.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+# Zeroize secret key material on drop (content keys, decrypted-key buffers).
+zeroize = { version = "1", features = ["zeroize_derive"] }
+# Constant-time comparison of secret-adjacent values (e.g. content-key equality).
+subtle = "2"
+# Deliberately absent: `hkdf`, `sha2`, `x25519-dalek`. There is no key
+# derivation anywhere in E1 (content keys are always CSPRNG, never derived —
+# doc §3.3) — `hkdf`/`sha2` appearing in this crate's dependency diff is
+# supposed to read as a review red flag, not a normal addition. HPKE needs
+# HKDF-SHA256 internally; that dependency lives inside the `hpke` crate, not
+# here.
+#
+# rand_core: this whole set — `ed25519-dalek` 2 (via `signature` 2), `hpke`
+# 0.12, and `chacha20poly1305` 0.10 (via `aead` 0.5) — sits on a single
+# `rand_core` 0.6, verified via `cargo generate-lockfile`. Do not add a crate
+# from a newer RustCrypto generation to this set without checking; a mismatch
+# surfaces as an inscrutable trait-bound error, not a version conflict.
 
 # Internal Kit deps — published to nexus.softsurve.com cargo-hosted.
 # Switch to `version = "..."` once first releases land; using path-style
