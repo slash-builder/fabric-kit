@@ -13,6 +13,7 @@ pub mod capability;
 pub mod client;
 pub mod error;
 pub mod family;
+pub mod household;
 pub mod pairing;
 pub mod proto;
 pub mod scene;
@@ -26,6 +27,16 @@ pub use client::{
     SessionInfo, Subscription, WireDirection, WireEvent, WireTap,
 };
 pub use error::FabricError;
+// `household` is the R8/R9 authority-root-rotation primitive
+// (`dlockamy/vault: wiki/decisions/household-roles-and-creation.md`).
+// Not yet called from `client.rs`'s wire path — there is no wire change;
+// the handoff rides the existing targeted-device-topic publish/subscribe
+// (see the module's docs) — re-exported at the crate root the moment a
+// caller needs it, matching `DeviceKeypair`'s own treatment.
+pub use household::{
+    sign_transition_attestation, verify_transition_attestation, HouseholdAuthorityRoot,
+    TransitionAttestation,
+};
 pub use pairing::DeviceKeypair;
 // `sealing` is primitives-only and not yet consumed by anything in this
 // crate (see the module's docs) — re-exported at the crate root so it's
