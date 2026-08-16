@@ -1,0 +1,601 @@
+//! Sealing-key cryptographic primitives: X25519 (via real RFC 9180 HPKE)
+//! keypairs, Ed25519 cross-signing between a device's identity key and its
+//! sealing key, and AEAD content encryption.
+//!
+//! ## Scope: primitives only, nothing wired up yet
+//!
+//! This module is a **self-contained addition**. Nothing in `client.rs`,
+//! `topic.rs`, or anywhere on the live envelope/publish/subscribe path calls
+//! into it. The byte-exact wire formats this module's primitives ultimately
+//! serve — `ContentKeyGrant` (§5.7), `SealedBlob` (§7.2), the `QRE1`
+//! ciphertext header (§6.1) — are `docs/encryption.md`'s
+//! (`quickring/quickring.me`) to specify and messaging-architect's/
+//! data-architect's to wire; this module builds the primitives underneath
+//! them, not the byte layouts themselves.
+//!
+//! `quickring/hub`'s `pairing.rs` already reserves storage for the *result*
+//! this module's [`cross_sign_sealing_key`] produces —
+//! `device_sealing_key_key` / `set_device_sealing_key` — declared and
+//! persistable, populated by nobody. This module is what will eventually
+//! populate it; it does not touch hub's storage code.
+//!
+//! ## Why a separate keypair, not a converted one
+//!
+//! `docs/encryption.md` §3.2 (restating the capability-model ruling as the
+//! authoritative home): "do *not* seal by converting the Ed25519 identity
+//! key to X25519 ... One extra 32-byte key is cheaper than the argument."
+//! [`SealingKeypair`] is that separate key; [`cross_sign_sealing_key`] /
+//! [`verify_sealing_key_cross_signature`] are the binding (§3.2's
+//! `qr-sealing-binding-v1` construction, Appendix A).
+//!
+//! ## Algorithm choices — normative, from `docs/encryption.md`
+//!
+//! - **Real RFC 9180 HPKE, `mode_base`** for key wrapping ([`wrap_key`] /
+//!   [`unwrap_key`]): DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 /
+//!   ChaCha20-Poly1305 (§5.7's `hpke_suite = 0x01`), via the `hpke` crate
+//!   (rust-hpke — pure Rust, no backend selection, no system dependency).
+//!   Deliberately **not** a hand-rolled ECDH+HKDF construction, and
+//!   deliberately **not** `x25519-dalek` directly — "two paths to one key
+//!   type is how you get two encodings" (§5.9). `mode_base` rather than
+//!   `mode_auth`: sender authentication is layered on top with an explicit
+//!   Ed25519 signature by the caller (see §5.7's reasoning — an
+//!   auditable, transferable artifact, and it speaks in terms of the
+//!   *identity* key like every other trust decision in this system, rather
+//!   than the sealing key). This module's [`wrap_key`]/[`unwrap_key`] are
+//!   the HPKE primitive only; producing/verifying that signature over a
+//!   concrete grant record is the wire-integration layer's job.
+//! - **XChaCha20-Poly1305** for content encryption ([`encrypt`] /
+//!   [`decrypt`]) — a 192-bit random nonce, not the 96-bit IETF variant.
+//!   §6.2's ruling: multiple devices publish under one content key with no
+//!   coordination point, so nonces must be random rather than
+//!   counter-based, and a 96-bit random nonce collides around 2^32 frames
+//!   under one key — reachable in practice. XChaCha20-Poly1305's 192-bit
+//!   nonce removes the problem by construction. (The HPKE wrap layer
+//!   correctly uses standard IETF ChaCha20-Poly1305 internally — every HPKE
+//!   seal is single-shot with a fresh ephemeral key, so nonce reuse cannot
+//!   happen there; different constraint, different answer, deliberately.)
+//! - **No key derivation anywhere in this module.** §3.3's rule: a content
+//!   key is always CSPRNG, never derived. This crate does not depend on
+//!   `hkdf` or `sha2` directly for that reason (HPKE needs HKDF-SHA256
+//!   internally; that lives inside the `hpke` crate, not here) — see
+//!   `Cargo.toml`.
+//!
+//! ## Key storage is the caller's job
+//!
+//! Same rule as [`crate::pairing::DeviceKeypair`]: this module owns the
+//! cryptography only. Where a [`SealingKeypair`]'s seed or a
+//! [`SymmetricKey`] lives at rest is a platform/application decision this
+//! brand-neutral SDK does not make (`docs/encryption.md` §3.5: platform
+//! secure storage, never `shared_preferences`, never an environment
+//! variable). [`SealingKeypair::to_bytes`]/[`SealingKeypair::from_bytes`]
+//! and [`SymmetricKey::to_bytes`]/[`SymmetricKey::from_bytes`] are the
+//! serialization boundary.
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use hpke::kem::X25519HkdfSha256;
+use hpke::{
+    single_shot_open, single_shot_seal, Deserializable, Kem as KemTrait, OpModeR, OpModeS,
+    Serializable,
+};
+use rand::RngCore;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::FabricError;
+use crate::pairing::DeviceKeypair;
+
+/// The KEM this module's HPKE usage is fixed to: DHKEM(X25519, HKDF-SHA256)
+/// — `docs/encryption.md` §5.7's `hpke_suite = 0x01`.
+type SealingKem = X25519HkdfSha256;
+/// The HPKE KDF for that suite — HKDF-SHA256. (Internal to `hpke`; this
+/// crate does not depend on `hkdf`/`sha2` directly, see module docs.)
+type SealingKdf = hpke::kdf::HkdfSha256;
+/// The HPKE AEAD for that suite — standard IETF ChaCha20-Poly1305 (distinct
+/// from the content layer's XChaCha20-Poly1305; see module docs on why the
+/// two are different on purpose).
+type SealingAead = hpke::aead::ChaCha20Poly1305;
+
+/// Domain-separation context string for the sealing-key binding signature
+/// (`docs/encryption.md` §3.2, Appendix A `qr-sealing-binding-v1`). Followed
+/// by a `0x00` terminator in the signed material — see
+/// [`sealing_binding_message`].
+const SEALING_BINDING_CONTEXT: &[u8] = b"qr-sealing-binding-v1";
+
+/// A device's X25519 sealing keypair — distinct from its Ed25519 identity
+/// key ([`DeviceKeypair`]). See this module's docs for why the two are never
+/// the same key. Minted and serialized exclusively through `hpke`'s own
+/// `Kem` API (`docs/encryption.md` §5.9: "two paths to one key type is how
+/// you get two encodings").
+pub struct SealingKeypair(<SealingKem as KemTrait>::PrivateKey);
+
+impl SealingKeypair {
+    /// Generate a fresh keypair from the OS CSPRNG.
+    pub fn generate() -> Self {
+        let (private_key, _public_key) = SealingKem::gen_keypair(&mut rand::rngs::OsRng);
+        Self(private_key)
+    }
+
+    /// Reload a previously-generated keypair from its persisted 32-byte
+    /// seed (see [`to_bytes`](Self::to_bytes)). Infallible: any 32 bytes are
+    /// a valid X25519 private-key encoding for this KEM.
+    pub fn from_bytes(seed: [u8; 32]) -> Self {
+        let private_key = <SealingKem as KemTrait>::PrivateKey::from_bytes(&seed)
+            .expect("32 bytes is always a valid X25519 private key encoding");
+        Self(private_key)
+    }
+
+    /// The 32-byte seed to persist. Round-trips through
+    /// [`from_bytes`](Self::from_bytes).
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0.to_bytes().into()
+    }
+
+    /// The 32-byte public key — the value [`cross_sign_sealing_key`] signs,
+    /// and what gets registered as `hub/src/pairing.rs`'s
+    /// `device_sealing_key_key` once the integration design lands.
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        SealingKem::sk_to_pk(&self.0).to_bytes().into()
+    }
+}
+
+/// Sign `sealing_public_key` with a device's Ed25519 identity key, binding
+/// it to that identity and to `device_id` — `docs/encryption.md` §3.2's
+/// `qr-sealing-binding-v1` construction (Appendix A). Domain-separated on
+/// purpose: the existing F6 pairing attestation signs a bare 32-byte
+/// pubkey with no context string, which the doc calls out as a
+/// cross-protocol hazard the moment a second 32-byte signature material
+/// exists in the system — this is that second material, so it does not
+/// repeat the omission.
+///
+/// The counterpart a verifier checks with is
+/// [`verify_sealing_key_cross_signature`].
+pub fn cross_sign_sealing_key(
+    identity: &DeviceKeypair,
+    device_id: &str,
+    sealing_public_key: &[u8; 32],
+    created_at_ms: i64,
+) -> Result<[u8; 64], FabricError> {
+    let message = sealing_binding_message(device_id, sealing_public_key, created_at_ms)?;
+    Ok(identity.sign(&message))
+}
+
+/// Verify a cross-signature produced by [`cross_sign_sealing_key`]. Rejects
+/// a tampered `device_id`, a tampered `sealing_public_key`, a tampered
+/// `created_at_ms`, or a signature from any key other than
+/// `identity_public_key`.
+pub fn verify_sealing_key_cross_signature(
+    identity_public_key: &[u8; 32],
+    device_id: &str,
+    sealing_public_key: &[u8; 32],
+    created_at_ms: i64,
+    signature: &[u8; 64],
+) -> Result<(), FabricError> {
+    let verifying_key = VerifyingKey::from_bytes(identity_public_key)
+        .map_err(|e| FabricError::Protocol(format!("invalid identity public key: {e}")))?;
+    let signature = Signature::from_bytes(signature);
+    let message = sealing_binding_message(device_id, sealing_public_key, created_at_ms)?;
+    verifying_key.verify(&message, &signature).map_err(|_| {
+        FabricError::Protocol(
+            "sealing key cross-signature does not verify against the given identity key".into(),
+        )
+    })
+}
+
+/// Build the exact `qr-sealing-binding-v1` signed material:
+/// `context ‖ 0x00 ‖ len16(device_id) ‖ device_id_utf8 ‖ sealing_public_key ‖ be64(created_at_ms)`.
+fn sealing_binding_message(
+    device_id: &str,
+    sealing_public_key: &[u8; 32],
+    created_at_ms: i64,
+) -> Result<Vec<u8>, FabricError> {
+    let device_id = device_id.as_bytes();
+    let device_id_len: u16 = device_id
+        .len()
+        .try_into()
+        .map_err(|_| FabricError::Protocol("device_id too long to length-prefix".into()))?;
+
+    let mut message =
+        Vec::with_capacity(SEALING_BINDING_CONTEXT.len() + 1 + 2 + device_id.len() + 32 + 8);
+    message.extend_from_slice(SEALING_BINDING_CONTEXT);
+    message.push(0x00);
+    message.extend_from_slice(&device_id_len.to_be_bytes());
+    message.extend_from_slice(device_id);
+    message.extend_from_slice(sealing_public_key);
+    message.extend_from_slice(&created_at_ms.to_be_bytes());
+    Ok(message)
+}
+
+/// A random 256-bit symmetric key — the unit [`encrypt`]/[`decrypt`] and
+/// [`wrap_key`]/[`unwrap_key`] operate on (e.g. a household content key, or
+/// any other secret wrapped per-recipient). Zeroized on drop
+/// (`docs/encryption.md` §5.9: "`zeroize` on every key type").
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct SymmetricKey([u8; 32]);
+
+impl SymmetricKey {
+    /// Generate a fresh key from the OS CSPRNG. Always a fresh CSPRNG draw,
+    /// **never** derived from any other key (§3.3's "never derive, always
+    /// wrap" rule — this constructor is the only one that exists for a
+    /// reason).
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    /// Wrap 32 already-generated bytes as a key (e.g. after
+    /// [`unwrap_key`]).
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The raw 32 bytes, for wherever the caller ends up storing/using them.
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0
+    }
+
+    /// Constant-time equality (`docs/encryption.md` §5.9: "`subtle` for
+    /// constant-time comparison of ... any tag-adjacent value" — key
+    /// material is the sharpest case of that). A caller comparing a
+    /// recovered key against one it already holds (e.g. §5.8's split-brain
+    /// check) MUST use this, not `==`.
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+
+/// The nonce and ciphertext produced by [`encrypt`].
+pub struct SealedContent {
+    /// XChaCha20-Poly1305's 192-bit nonce (24 bytes) — see module docs on
+    /// why this is XChaCha, not the 96-bit IETF variant.
+    pub nonce: [u8; 24],
+    pub ciphertext: Vec<u8>,
+}
+
+/// AEAD-encrypt `plaintext` under `key` with XChaCha20-Poly1305,
+/// authenticating (but not encrypting) `aad`. A fresh random 24-byte nonce
+/// is generated per call.
+pub fn encrypt(
+    key: &SymmetricKey,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<SealedContent, FabricError> {
+    let cipher = XChaCha20Poly1305::new_from_slice(&key.0)
+        .map_err(|_| FabricError::Protocol("invalid symmetric key length".into()))?;
+    let nonce_bytes = random_xnonce();
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| FabricError::Protocol("AEAD encryption failed".into()))?;
+    Ok(SealedContent {
+        nonce: nonce_bytes,
+        ciphertext,
+    })
+}
+
+/// Decrypt a [`SealedContent`] produced by [`encrypt`]. Fails (rather than
+/// returning garbage) for a tampered ciphertext, the wrong key, or `aad`
+/// that does not match what was passed to [`encrypt`].
+pub fn decrypt(
+    key: &SymmetricKey,
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, FabricError> {
+    let cipher = XChaCha20Poly1305::new_from_slice(&key.0)
+        .map_err(|_| FabricError::Protocol("invalid symmetric key length".into()))?;
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| {
+            FabricError::Protocol(
+                "AEAD decryption failed (tampered ciphertext, wrong key, or wrong AAD)".into(),
+            )
+        })
+}
+
+/// A symmetric key wrapped for one recipient via HPKE `mode_base` — the
+/// output of [`wrap_key`], the input to [`unwrap_key`]. `enc` is the HPKE
+/// encapsulated (ephemeral) key every recipient needs to decapsulate the
+/// shared secret; it is not secret itself (`docs/encryption.md` §5.7's
+/// `enc` field).
+pub struct WrappedKey {
+    pub enc: [u8; 32],
+    pub ciphertext: Vec<u8>,
+}
+
+/// Wrap `key_to_protect` to `recipient_public_key` via real RFC 9180 HPKE,
+/// `mode_base`. `info` and `aad` are caller-supplied context binding (e.g.
+/// `docs/encryption.md` §5.7's `qr-contentkey-v1` construction, binding the
+/// wrap to a specific key id, epoch, and recipient) — this primitive does
+/// not hardcode a wire-format-specific `info`/`aad`, that is the
+/// integration layer's job.
+///
+/// `mode_base` does not authenticate the sender — HPKE mints a fresh
+/// ephemeral keypair internally per call (`enc` in the returned
+/// [`WrappedKey`]). Sender authentication, where needed, is an explicit
+/// Ed25519 signature over the resulting grant record, layered on top by the
+/// caller (see module docs on why `mode_base` + signature was chosen over
+/// `mode_auth`).
+pub fn wrap_key(
+    recipient_public_key: &[u8; 32],
+    key_to_protect: &SymmetricKey,
+    info: &[u8],
+    aad: &[u8],
+) -> Result<WrappedKey, FabricError> {
+    let recipient_public_key =
+        <SealingKem as KemTrait>::PublicKey::from_bytes(recipient_public_key).map_err(|e| {
+            FabricError::Protocol(format!("invalid recipient sealing public key: {e}"))
+        })?;
+
+    let (encapped_key, ciphertext) = single_shot_seal::<SealingAead, SealingKdf, SealingKem, _>(
+        &OpModeS::Base,
+        &recipient_public_key,
+        info,
+        &key_to_protect.0,
+        aad,
+        &mut rand::rngs::OsRng,
+    )
+    .map_err(|_| FabricError::Protocol("HPKE seal failed".into()))?;
+
+    Ok(WrappedKey {
+        enc: encapped_key.to_bytes().into(),
+        ciphertext,
+    })
+}
+
+/// Unwrap a [`WrappedKey`] produced by [`wrap_key`], using
+/// `recipient_private_key` (must be the private half of the
+/// `recipient_public_key` [`wrap_key`] was called with) and the same
+/// `info`/`aad` used to produce it. Fails for the wrong recipient key,
+/// mismatched `info`/`aad`, or a tampered blob.
+pub fn unwrap_key(
+    recipient_private_key: &SealingKeypair,
+    wrapped: &WrappedKey,
+    info: &[u8],
+    aad: &[u8],
+) -> Result<SymmetricKey, FabricError> {
+    let encapped_key = <SealingKem as KemTrait>::EncappedKey::from_bytes(&wrapped.enc)
+        .map_err(|e| FabricError::Protocol(format!("invalid encapsulated key: {e}")))?;
+
+    let plaintext = single_shot_open::<SealingAead, SealingKdf, SealingKem>(
+        &OpModeR::Base,
+        &recipient_private_key.0,
+        &encapped_key,
+        info,
+        &wrapped.ciphertext,
+        aad,
+    )
+    .map_err(|_| {
+        FabricError::Protocol(
+            "HPKE open failed (wrong recipient key, mismatched info/aad, or tampered blob)".into(),
+        )
+    })?;
+
+    let bytes: [u8; 32] = plaintext
+        .try_into()
+        .map_err(|_| FabricError::Protocol("unwrapped key has unexpected length".into()))?;
+    Ok(SymmetricKey(bytes))
+}
+
+fn random_xnonce() -> [u8; 24] {
+    let mut nonce = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    nonce
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_produces_usable_keys() {
+        let kp = SealingKeypair::generate();
+        assert_eq!(kp.public_key_bytes().len(), 32);
+    }
+
+    #[test]
+    fn to_bytes_from_bytes_round_trips_to_the_same_key() {
+        let kp = SealingKeypair::generate();
+        let seed = kp.to_bytes();
+        let reloaded = SealingKeypair::from_bytes(seed);
+        assert_eq!(kp.public_key_bytes(), reloaded.public_key_bytes());
+    }
+
+    #[test]
+    fn different_keypairs_have_different_public_keys() {
+        let a = SealingKeypair::generate();
+        let b = SealingKeypair::generate();
+        assert_ne!(a.public_key_bytes(), b.public_key_bytes());
+    }
+
+    #[test]
+    fn cross_signature_verifies() {
+        let identity = DeviceKeypair::generate();
+        let sealing = SealingKeypair::generate();
+        let sealing_pk = sealing.public_key_bytes();
+
+        let sig = cross_sign_sealing_key(&identity, "dev-1", &sealing_pk, 1_755_300_000_000)
+            .expect("sign");
+
+        verify_sealing_key_cross_signature(
+            &identity.public_key_bytes(),
+            "dev-1",
+            &sealing_pk,
+            1_755_300_000_000,
+            &sig,
+        )
+        .expect("cross-signature must verify against the signing identity");
+    }
+
+    #[test]
+    fn cross_signature_rejects_tampered_sealing_pubkey() {
+        let identity = DeviceKeypair::generate();
+        let sealing = SealingKeypair::generate();
+        let sig = cross_sign_sealing_key(&identity, "dev-1", &sealing.public_key_bytes(), 1)
+            .expect("sign");
+
+        let mut tampered = sealing.public_key_bytes();
+        tampered[0] ^= 0xFF;
+
+        verify_sealing_key_cross_signature(
+            &identity.public_key_bytes(),
+            "dev-1",
+            &tampered,
+            1,
+            &sig,
+        )
+        .expect_err("a tampered sealing public key must not verify");
+    }
+
+    #[test]
+    fn cross_signature_rejects_tampered_device_id() {
+        let identity = DeviceKeypair::generate();
+        let sealing = SealingKeypair::generate();
+        let sealing_pk = sealing.public_key_bytes();
+        let sig = cross_sign_sealing_key(&identity, "dev-1", &sealing_pk, 1).expect("sign");
+
+        verify_sealing_key_cross_signature(
+            &identity.public_key_bytes(),
+            "dev-2",
+            &sealing_pk,
+            1,
+            &sig,
+        )
+        .expect_err("a signature bound to a different device_id must not verify");
+    }
+
+    #[test]
+    fn cross_signature_rejects_wrong_signer() {
+        let identity = DeviceKeypair::generate();
+        let impostor = DeviceKeypair::generate();
+        let sealing = SealingKeypair::generate();
+        let sealing_pk = sealing.public_key_bytes();
+
+        let sig = cross_sign_sealing_key(&identity, "dev-1", &sealing_pk, 1).expect("sign");
+
+        verify_sealing_key_cross_signature(
+            &impostor.public_key_bytes(),
+            "dev-1",
+            &sealing_pk,
+            1,
+            &sig,
+        )
+        .expect_err("a signature from a different identity key must not verify");
+    }
+
+    #[test]
+    fn aead_round_trips() {
+        let key = SymmetricKey::generate();
+        let sealed = encrypt(&key, b"hello sealed world", b"context").expect("encrypt");
+        assert_eq!(sealed.nonce.len(), 24);
+        let plaintext =
+            decrypt(&key, &sealed.nonce, &sealed.ciphertext, b"context").expect("decrypt");
+        assert_eq!(plaintext, b"hello sealed world");
+    }
+
+    #[test]
+    fn aead_rejects_tampered_ciphertext() {
+        let key = SymmetricKey::generate();
+        let mut sealed = encrypt(&key, b"hello sealed world", b"context").expect("encrypt");
+        let last = sealed.ciphertext.len() - 1;
+        sealed.ciphertext[last] ^= 0xFF;
+
+        decrypt(&key, &sealed.nonce, &sealed.ciphertext, b"context")
+            .expect_err("a tampered ciphertext must not decrypt");
+    }
+
+    #[test]
+    fn aead_rejects_wrong_key() {
+        let key = SymmetricKey::generate();
+        let wrong_key = SymmetricKey::generate();
+        let sealed = encrypt(&key, b"hello sealed world", b"context").expect("encrypt");
+
+        decrypt(&wrong_key, &sealed.nonce, &sealed.ciphertext, b"context")
+            .expect_err("decryption under the wrong key must fail");
+    }
+
+    #[test]
+    fn aead_rejects_wrong_aad() {
+        let key = SymmetricKey::generate();
+        let sealed = encrypt(&key, b"hello sealed world", b"context").expect("encrypt");
+
+        decrypt(
+            &key,
+            &sealed.nonce,
+            &sealed.ciphertext,
+            b"different-context",
+        )
+        .expect_err("decryption with mismatched AAD must fail");
+    }
+
+    #[test]
+    fn wrap_unwrap_round_trips_between_independent_keypairs() {
+        let recipient = SealingKeypair::generate();
+        let content_key = SymmetricKey::generate();
+
+        let wrapped =
+            wrap_key(&recipient.public_key_bytes(), &content_key, b"info", b"aad").expect("wrap");
+        let unwrapped = unwrap_key(&recipient, &wrapped, b"info", b"aad").expect("unwrap");
+
+        assert!(content_key.ct_eq(&unwrapped));
+    }
+
+    #[test]
+    fn unwrap_fails_for_the_wrong_recipient_key() {
+        let recipient = SealingKeypair::generate();
+        let wrong_recipient = SealingKeypair::generate();
+        let content_key = SymmetricKey::generate();
+
+        let wrapped =
+            wrap_key(&recipient.public_key_bytes(), &content_key, b"info", b"aad").expect("wrap");
+
+        let result = unwrap_key(&wrong_recipient, &wrapped, b"info", b"aad");
+        assert!(
+            result.is_err(),
+            "a different recipient key must not be able to unwrap"
+        );
+    }
+
+    #[test]
+    fn unwrap_fails_for_mismatched_info() {
+        let recipient = SealingKeypair::generate();
+        let content_key = SymmetricKey::generate();
+
+        let wrapped =
+            wrap_key(&recipient.public_key_bytes(), &content_key, b"info", b"aad").expect("wrap");
+
+        let result = unwrap_key(&recipient, &wrapped, b"different-info", b"aad");
+        assert!(
+            result.is_err(),
+            "unwrapping with a different HPKE info string must not succeed"
+        );
+    }
+
+    #[test]
+    fn unwrap_fails_for_mismatched_aad() {
+        let recipient = SealingKeypair::generate();
+        let content_key = SymmetricKey::generate();
+
+        let wrapped =
+            wrap_key(&recipient.public_key_bytes(), &content_key, b"info", b"aad").expect("wrap");
+
+        let result = unwrap_key(&recipient, &wrapped, b"info", b"different-aad");
+        assert!(
+            result.is_err(),
+            "unwrapping with different AAD must not succeed"
+        );
+    }
+}
