@@ -47,6 +47,13 @@ async-trait = "0.1"
 # the hub, which only ever verifies.
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
+# F7 (quickring.me: docs/encryption.md 5.5): SHA-256 for the device
+# fingerprint the human compares during APPROVE. Display hashing only --
+# NOT key derivation. encryption.md 3.3's tripwire is `hkdf` and content-key
+# derivation; there is none here and there must not be. Pinned to "0.10" to
+# match the version ed25519-dalek's own tree already resolves to, so no
+# second `sha2`/`digest` major enters the tree.
+sha2 = "0.10"
 
 # Internal Kit deps — published to nexus.softsurve.com cargo-hosted.
 # Switch to `version = "..."` once first releases land; using path-style

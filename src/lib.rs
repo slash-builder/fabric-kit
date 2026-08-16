@@ -9,10 +9,12 @@
 //!
 //! See `AGENT.md` and `softsurve/sol/weekly/2026-05-kit-model-lock.md`.
 
+pub mod attestation;
 pub mod capability;
 pub mod client;
 pub mod error;
 pub mod family;
+pub mod fingerprint;
 pub mod pairing;
 pub mod proto;
 pub mod scene;
@@ -25,6 +27,7 @@ pub use client::{
     SessionInfo, Subscription, WireDirection, WireEvent, WireTap,
 };
 pub use error::FabricError;
+pub use fingerprint::{device_fingerprint, identity_only_fingerprint};
 pub use pairing::DeviceKeypair;
 
 /// Crate version, sourced from `Cargo.toml`.
