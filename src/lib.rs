@@ -15,9 +15,11 @@ pub mod client;
 pub mod error;
 pub mod family;
 pub mod fingerprint;
+pub mod household;
 pub mod pairing;
 pub mod proto;
 pub mod scene;
+pub mod sealing;
 pub mod topic;
 pub mod transport;
 
@@ -28,7 +30,22 @@ pub use client::{
 };
 pub use error::FabricError;
 pub use fingerprint::{device_fingerprint, identity_only_fingerprint};
+// `household` is the R8/R9 authority-root-rotation primitive
+// (`dlockamy/vault: wiki/decisions/household-roles-and-creation.md`).
+// Not yet called from `client.rs`'s wire path — there is no wire change;
+// the handoff rides the existing targeted-device-topic publish/subscribe
+// (see the module's docs) — re-exported at the crate root the moment a
+// caller needs it, matching `DeviceKeypair`'s own treatment.
+pub use household::{
+    sign_transition_attestation, verify_transition_attestation, HouseholdAuthorityRoot,
+    TransitionAttestation,
+};
 pub use pairing::DeviceKeypair;
+// `sealing` is primitives-only and not yet consumed by anything in this
+// crate (see the module's docs) — re-exported at the crate root so it's
+// available the moment a caller needs it, matching `DeviceKeypair`'s
+// treatment above.
+pub use sealing::{SealedContent, SealingKeypair, SymmetricKey, WrappedKey};
 
 /// Crate version, sourced from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
