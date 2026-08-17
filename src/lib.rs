@@ -9,10 +9,12 @@
 //!
 //! See `AGENT.md` and `softsurve/sol/weekly/2026-05-kit-model-lock.md`.
 
+pub mod attestation;
 pub mod capability;
 pub mod client;
 pub mod error;
 pub mod family;
+pub mod fingerprint;
 pub mod household;
 pub mod pairing;
 pub mod proto;
@@ -27,6 +29,7 @@ pub use client::{
     SessionInfo, Subscription, WireDirection, WireEvent, WireTap,
 };
 pub use error::FabricError;
+pub use fingerprint::{device_fingerprint, identity_only_fingerprint};
 // `household` is the R8/R9 authority-root-rotation primitive
 // (`dlockamy/vault: wiki/decisions/household-roles-and-creation.md`).
 // Not yet called from `client.rs`'s wire path — there is no wire change;

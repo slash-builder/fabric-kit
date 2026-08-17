@@ -47,6 +47,17 @@ async-trait = "0.1"
 # the hub, which only ever verifies.
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
+# F7 (quickring.me: docs/encryption.md 5.5): SHA-256 for the device
+# fingerprint the human compares during APPROVE. Display hashing over two
+# PUBLIC keys (ed25519_pubkey, x25519_pubkey) plus a context string --
+# verified at merge time (2026-08-16) that `fingerprint.rs::
+# device_fingerprint_bytes` touches no secret material. NOT key derivation.
+# This intentionally trips the "deliberately absent" tripwire below --
+# checked, not bypassed; the tripwire's job was to make a reviewer stop
+# here, and it did. Pinned to "0.10" to match the version ed25519-dalek's
+# own tree already resolves to, so no second `sha2`/`digest` major enters
+# the tree.
+sha2 = "0.10"
 # Sealing primitives — crate selection and algorithm choices are normative,
 # from `quickring/quickring.me/docs/encryption.md` §5.9/§6.2/§3.2 (the
 # encryption design doc this work was pending on; landed 2026-08-16).
@@ -75,10 +86,12 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 zeroize = { version = "1", features = ["zeroize_derive"] }
 # Constant-time comparison of secret-adjacent values (e.g. content-key equality).
 subtle = "2"
-# Deliberately absent: `hkdf`, `sha2`, `x25519-dalek`. There is no key
+# Deliberately absent: `hkdf`, `x25519-dalek`. (`sha2` is present above, for
+# F7's fingerprint display hashing over public keys only — checked at merge
+# time, not a violation; see that entry's comment.) There is no key
 # derivation anywhere in E1 (content keys are always CSPRNG, never derived —
-# doc §3.3) — `hkdf`/`sha2` appearing in this crate's dependency diff is
-# supposed to read as a review red flag, not a normal addition. HPKE needs
+# doc §3.3) — `hkdf` appearing in this crate's dependency diff is supposed
+# to read as a review red flag, not a normal addition. HPKE needs
 # HKDF-SHA256 internally; that dependency lives inside the `hpke` crate, not
 # here.
 #
