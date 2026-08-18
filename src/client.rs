@@ -768,6 +768,64 @@ impl FabricClient {
         }
     }
 
+    /// Fetch and verify roster entries — D3, `quickring.me:
+    /// docs/protocol.md` "Roster read" / `docs/encryption.md` §5.4. This
+    /// is the **only** way this SDK exposes a peer's public keys, and
+    /// deliberately so: there is no "get the roster I already fetched"
+    /// method anywhere in this crate. `encryption.md` §5.4.4's
+    /// fetch-before-wrap rule is normative — a roster entry MUST NOT come
+    /// from a cache when it is used to produce an HPKE wrap or seal — so
+    /// the caller who is about to wrap should call this directly, every
+    /// time, right before wrapping. See [`crate::roster`]'s module docs for
+    /// the full verification story.
+    ///
+    /// `device_ids`: empty fetches the **whole roster** — the form
+    /// `encryption.md` §5.4.4 recommends when the caller is about to wrap,
+    /// so the request itself does not disclose the wrap target to the hub.
+    /// Non-empty asks for specific devices, which reveals the target but is
+    /// otherwise equivalent (and is the only way to resolve an approver
+    /// chain that isn't fully covered by the entries returned — see
+    /// [`crate::roster`]'s docs on what whole-roster buys the chain
+    /// verifier).
+    ///
+    /// `known_authority_root_pubkey`: the household authority root this
+    /// device already holds and trusts. Verification step 1 checks the
+    /// reply against this value, and accepts a different (rotated) root
+    /// only through a verified `TransitionAttestation` chaining from it —
+    /// never on the hub's word alone.
+    ///
+    /// Every entry in the returned [`crate::roster::RosterFetch`] has
+    /// already passed all seven §5.4.5 checks; an entry that fails any of
+    /// them is absent from the result, not present-with-a-warning. A
+    /// mismatched, unverifiable authority root is a harder failure and
+    /// surfaces as `Err` rather than an empty result — see
+    /// [`crate::roster::verify_roster`]'s docs.
+    pub async fn fetch_roster(
+        &self,
+        device_ids: &[String],
+        known_authority_root_pubkey: &[u8; 32],
+    ) -> Result<crate::roster::RosterFetch, FabricError> {
+        let body = self
+            .core
+            .request(v1::envelope::Body::TRoster(v1::TRoster {
+                device_ids: device_ids.to_vec(),
+            }))
+            .await?;
+        let reply = match body {
+            v1::envelope::Body::RRoster(r) => r,
+            other => {
+                return Err(FabricError::Protocol(format!(
+                    "expected RRoster, got {other:?}"
+                )))
+            }
+        };
+        crate::roster::verify_roster(
+            &reply,
+            known_authority_root_pubkey,
+            &self.session.account_id,
+        )
+    }
+
     /// Existing-device side: start a pairing session. Returns immediately;
     /// the caller renders `qr_payload` (in the returned [`PairInitiated`])
     /// as a QR code and awaits the returned [`PairClaimWaiter`] for someone
@@ -846,6 +904,16 @@ impl FabricClient {
         claimed_pubkey: &[u8],
     ) -> Result<PairApproved, FabricError> {
         let signature = keypair.sign(claimed_pubkey);
+        // `signed_at_ms` landed on the wire with F7 (this is inside the v2
+        // attestation material — protocol.md's "The pairing attestation —
+        // v1 and v2"), but this method still signs the bare v1 material
+        // above (`crate::attestation::sign_attestation_v2` is the v2
+        // primitive, and isn't called from here yet — that wire
+        // integration is separate, not-yet-started work, matching the
+        // "primitives only" scope note on `attestation.rs`/`sealing.rs`).
+        // `signed_at_ms` is ignored by the hub for a v1 approval, so
+        // `now_ms()` here is a harmless placeholder, not a claim that this
+        // call produces a v2 attestation.
         let body = self
             .core
             .request(v1::envelope::Body::TPair(v1::TPair {
@@ -853,6 +921,7 @@ impl FabricClient {
                 step_body: Some(v1::t_pair::StepBody::Approve(v1::TPairApprove {
                     pair_session_id: pair_session_id.to_string(),
                     signature: signature.to_vec(),
+                    signed_at_ms: now_ms(),
                 })),
             }))
             .await?;
@@ -946,6 +1015,20 @@ impl FabricClient {
                             app_name: String::new(),
                         }),
                         proposed_device_name: proposed_device_name.to_string(),
+                        // F7's sealing-key fields on the wire
+                        // (protocol.md/encryption.md §5.3). Left empty:
+                        // `pair_claim`/`pair_claim_over` do not yet mint a
+                        // `SealingKeypair` (`crate::sealing`) or cross-sign
+                        // it (`crate::sealing::cross_sign_sealing_key`) at
+                        // claim time — that wire integration is separate,
+                        // not-yet-started work. Sending all three empty is
+                        // exactly what the proto's own comment defines as a
+                        // v1 pairing ("Empty when the claiming device
+                        // predates F7"), so this is a correct v1 claim,
+                        // not a malformed v2 one.
+                        new_device_sealing_pubkey: Vec::new(),
+                        new_device_sealing_binding_sig: Vec::new(),
+                        sealing_created_at_ms: 0,
                     })),
                 }),
             )
@@ -1209,11 +1292,15 @@ fn body_kind(body: &Option<v1::envelope::Body>) -> &'static str {
         Some(Body::RCatchup(_)) => "RCatchUp",
         Some(Body::TPair(_)) => "TPair",
         Some(Body::RPair(_)) => "RPair",
+        // D3 (roster.rs) — sent/received by `FabricClient::fetch_roster`.
+        Some(Body::TRoster(_)) => "TRoster",
+        Some(Body::RRoster(_)) => "RRoster",
         Some(Body::RError(_)) => "RError",
         Some(Body::DDeliver(_)) => "DDeliver",
         Some(Body::DPresence(_)) => "DPresence",
         Some(Body::DPairClaim(_)) => "DPairClaim",
         Some(Body::DPairResult(_)) => "DPairResult",
+        Some(Body::DSessionRevoked(_)) => "DSessionRevoked",
         None => "(empty)",
     }
 }
