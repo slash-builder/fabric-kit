@@ -12,11 +12,13 @@
 pub mod attestation;
 pub mod capability;
 pub mod client;
+pub mod content_key;
 pub mod error;
 pub mod family;
 pub mod fingerprint;
 pub mod household;
 pub mod pairing;
+pub mod payload;
 pub mod proto;
 pub mod roster;
 pub mod scene;
@@ -29,6 +31,15 @@ pub use client::{
     PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome, PendingPairing, PublishReceipt,
     SessionInfo, Subscription, WireDirection, WireEvent, WireTap,
 };
+// E1 (`dlockamy/vault: wiki/coordination/claude.md` — content-key
+// delegation + payload encryption primitives) — `ContentKeyGrant` (§5.7,
+// §5.8) and the byte-exact wrapping around `sealing::wrap_key`/
+// `unwrap_key`. Not yet consumed by anything in this crate: the §5.6
+// `qr.view/invoke`/`qr.view/reply` exchange that carries a grant between
+// two devices needs client-side pub/sub plumbing that does not exist in
+// `client.rs` yet. Re-exported at the crate root now, matching `sealing`'s
+// and `roster`'s own "ready for a caller" treatment.
+pub use content_key::{grant_content_key, verify_content_key_grant, ContentKeyGrant};
 pub use error::FabricError;
 pub use fingerprint::{device_fingerprint, identity_only_fingerprint};
 // `household` is the R8/R9 authority-root-rotation primitive
@@ -45,17 +56,23 @@ pub use pairing::DeviceKeypair;
 // D3 (`dlockamy/vault: wiki/decisions/d3-roster-read-wire-path.md`) — the
 // TRoster/RRoster client verifier. Live and callable
 // (`FabricClient::fetch_roster`), but nothing in this crate's own code
-// calls it yet: content-key delegation (§5.6) and payload encryption
-// (§6/§7) — the actual consumers of a `VerifiedRosterEntry`'s sealing key —
-// are separate, not-yet-started work. Re-exported at the crate root now so
-// it's ready the moment that work needs it, matching `sealing`'s own
+// calls it yet: content-key delegation (`content_key.rs`, §5.6-§5.8) and
+// payload encryption (`payload.rs`, §6) — the actual consumers of a
+// `VerifiedRosterEntry`'s sealing key — exist as primitives now but are not
+// yet wired to a live `qr.view`/publish-subscribe caller (that plumbing
+// doesn't exist in `client.rs` yet). Re-exported at the crate root now so
+// it's ready the moment that wiring lands, matching `sealing`'s own
 // treatment below.
 pub use roster::{RosterFetch, VerifiedRosterEntry, VerifiedSealingKey};
 // `sealing` is primitives-only and not yet consumed by anything in this
 // crate (see the module's docs) — re-exported at the crate root so it's
 // available the moment a caller needs it, matching `DeviceKeypair`'s
 // treatment above.
-pub use sealing::{SealedContent, SealingKeypair, SymmetricKey, WrappedKey};
+pub use sealing::{encrypt_with_nonce, SealedContent, SealingKeypair, SymmetricKey, WrappedKey};
+// `payload` is the §6.1-§6.3 `QRE1` content-encryption framing built on
+// `sealing`'s primitives — same "ready for a caller, not yet consumed"
+// status as `content_key` above (see that module's docs).
+pub use payload::{decode_frame, encode_frame};
 
 /// Crate version, sourced from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
