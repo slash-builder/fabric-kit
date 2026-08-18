@@ -34,7 +34,7 @@
 
 use crate::error::FabricError;
 use crate::roster::VerifiedRosterEntry;
-use crate::sealing;
+use crate::sealing::{self, SymmetricKey};
 
 /// A household content key (32 bytes, AES-256 equivalent strength).
 ///
@@ -117,16 +117,42 @@ pub fn seal_to_devices(request: SealRequest) -> Result<SealResult, FabricError> 
         }
 
         // Extract the device's X25519 sealing public key from its attestation
-        // TODO: Verify the correct method name on VerifiedRosterEntry
-        let sealing_pubkey = &entry.sealing_key.pubkey;
+        // P12: Only wrap to devices that have a sealing key. Skip devices without one.
+        let sealing_key = match &entry.sealing {
+            Some(verified_sealing_key) => verified_sealing_key,
+            None => continue, // Skip this device; no sealing key to wrap to
+        };
 
         // HPKE wrap: mode_base (no sender auth)
-        let wrapped = sealing::wrap_key(&sealing_pubkey, &request.content_key.0)
+        // Construct SymmetricKey from the content key bytes
+        let symmetric_key = SymmetricKey(request.content_key.0);
+
+        // Build info and aad for context binding (RFC 9180 HPKE)
+        // info: "qr-seal-v1" || key_id || device_id
+        // aad: empty (no additional authenticated data for this seal operation)
+        let info_prefix = b"qr-seal-v1";
+        let mut info = Vec::with_capacity(info_prefix.len() + key_id.len() + entry.device_id.len());
+        info.extend_from_slice(info_prefix);
+        info.extend_from_slice(key_id.as_bytes());
+        info.extend_from_slice(entry.device_id.as_bytes());
+
+        let wrapped = sealing::wrap_key(
+            &sealing_key.x25519_pubkey,
+            &symmetric_key,
+            &info,
+            b"", // aad: empty
+        )
             .map_err(|_| FabricError::InvalidSealing)?;
+
+        // Combine encapsulated key + ciphertext into a single HPKE blob
+        // Format: 32-byte enc || variable-length ciphertext
+        let mut hpke_ciphertext = Vec::with_capacity(32 + wrapped.ciphertext.len());
+        hpke_ciphertext.extend_from_slice(&wrapped.enc);
+        hpke_ciphertext.extend_from_slice(&wrapped.ciphertext);
 
         wrapped_keys.push(WrappedContentKey {
             target_device_id: entry.device_id.clone(),
-            hpke_ciphertext: wrapped,
+            hpke_ciphertext,
             key_epoch: 0, // QR-142 will introduce epoch rotation
         });
     }
