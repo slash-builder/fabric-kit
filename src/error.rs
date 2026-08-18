@@ -10,6 +10,9 @@ pub enum FabricError {
     #[error("pairing token expired or invalid")]
     InvalidPairing,
 
+    #[error("key sealing failed or invalid")]
+    InvalidSealing,
+
     #[error("transport: {0}")]
     Transport(String),
 

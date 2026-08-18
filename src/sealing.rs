@@ -215,7 +215,7 @@ fn sealing_binding_message(
 /// any other secret wrapped per-recipient). Zeroized on drop
 /// (`docs/encryption.md` §5.9: "`zeroize` on every key type").
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub struct SymmetricKey([u8; 32]);
+pub struct SymmetricKey(pub [u8; 32]);
 
 impl SymmetricKey {
     /// Generate a fresh key from the OS CSPRNG. Always a fresh CSPRNG draw,

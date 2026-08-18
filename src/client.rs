@@ -33,6 +33,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 pub struct SessionInfo {
     pub session_id: String,
     pub account_id: String,
+    pub device_id: String,
     pub server_time_ms: i64,
     /// The account's other devices, from the RHello presence digest.
     pub devices: Vec<DevicePresenceInfo>,
@@ -668,6 +669,7 @@ impl FabricClient {
             v1::envelope::Body::RHello(h) => SessionInfo {
                 session_id: h.session_id,
                 account_id: h.account_id,
+                device_id: device_id.to_string(),
                 server_time_ms: h.server_time_ms,
                 devices: h
                     .presence_digest

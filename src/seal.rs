@@ -40,7 +40,7 @@ use crate::sealing::{self, SymmetricKey};
 ///
 /// This is a shared secret that all household members use to encrypt/decrypt
 /// shared content. Each device holds it wrapped to its own sealing key.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct HouseholdContentKey(pub [u8; 32]);
 
 impl HouseholdContentKey {
