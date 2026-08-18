@@ -2,16 +2,19 @@
 //! keypairs, Ed25519 cross-signing between a device's identity key and its
 //! sealing key, and AEAD content encryption.
 //!
-//! ## Scope: primitives only, nothing wired up yet
+//! ## Scope: primitives, nothing wired up to a live caller yet
 //!
-//! This module is a **self-contained addition**. Nothing in `client.rs`,
-//! `topic.rs`, or anywhere on the live envelope/publish/subscribe path calls
-//! into it. The byte-exact wire formats this module's primitives ultimately
-//! serve — `ContentKeyGrant` (§5.7), `SealedBlob` (§7.2), the `QRE1`
-//! ciphertext header (§6.1) — are `docs/encryption.md`'s
-//! (`quickring/quickring.me`) to specify and messaging-architect's/
-//! data-architect's to wire; this module builds the primitives underneath
-//! them, not the byte layouts themselves.
+//! Nothing in `client.rs`, `topic.rs`, or anywhere on the live
+//! envelope/publish/subscribe path calls into this module (directly, or via
+//! [`crate::content_key`]/[`crate::payload`] below). The byte-exact wire
+//! formats this module's primitives serve are now built on top of it:
+//! [`crate::content_key`] implements `ContentKeyGrant` (§5.7-§5.8) and
+//! [`crate::payload`] implements the `QRE1` ciphertext frame (§6.1-§6.3),
+//! both in `docs/encryption.md` (`quickring/quickring.me`). `SealedBlob`
+//! (§7.2) has no implementation yet. None of the three is consumed by a
+//! live wire caller — that needs the `qr.view`/publish-subscribe plumbing
+//! `client.rs` doesn't have yet — but the primitive layer this module owns
+//! is no longer the only thing "built but not wired."
 //!
 //! `quickring/hub`'s `pairing.rs` already reserves storage for the *result*
 //! this module's [`cross_sign_sealing_key`] produces —
@@ -262,22 +265,49 @@ pub fn encrypt(
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<SealedContent, FabricError> {
+    let nonce_bytes = random_xnonce();
+    let ciphertext = encrypt_with_nonce(key, &nonce_bytes, plaintext, aad)?;
+    Ok(SealedContent {
+        nonce: nonce_bytes,
+        ciphertext,
+    })
+}
+
+/// AEAD-encrypt `plaintext` under `key` with XChaCha20-Poly1305 and a
+/// **caller-supplied** nonce, authenticating `aad`.
+///
+/// [`encrypt`] is the right choice for almost every caller — prefer it.
+/// This variant exists for wire formats whose AAD construction is defined
+/// to include the nonce value itself (`quickring.me: docs/encryption.md`
+/// §6.3's `QRE1` frame: `AAD = header_bytes[0..52] ‖ …`, and the header
+/// contains the nonce at bytes 28..52). That ordering means the nonce must
+/// be chosen — and the header built — *before* the AAD can be assembled,
+/// which is *before* the AEAD call that would otherwise generate the nonce
+/// internally. [`encrypt`] cannot serve that caller because it never
+/// exposes the nonce it picked until after sealing.
+///
+/// **Freshness is entirely the caller's responsibility here.** A nonce MUST
+/// be drawn fresh from a CSPRNG for every call, exactly as [`encrypt`] does
+/// internally — reusing a nonce under XChaCha20-Poly1305 is exactly as
+/// unsafe here as it would be anywhere else in this module. This function
+/// does not generate or validate the nonce; it only uses the one given.
+pub fn encrypt_with_nonce(
+    key: &SymmetricKey,
+    nonce: &[u8; 24],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, FabricError> {
     let cipher = XChaCha20Poly1305::new_from_slice(&key.0)
         .map_err(|_| FabricError::Protocol("invalid symmetric key length".into()))?;
-    let nonce_bytes = random_xnonce();
-    let ciphertext = cipher
+    cipher
         .encrypt(
-            XNonce::from_slice(&nonce_bytes),
+            XNonce::from_slice(nonce),
             Payload {
                 msg: plaintext,
                 aad,
             },
         )
-        .map_err(|_| FabricError::Protocol("AEAD encryption failed".into()))?;
-    Ok(SealedContent {
-        nonce: nonce_bytes,
-        ciphertext,
-    })
+        .map_err(|_| FabricError::Protocol("AEAD encryption failed".into()))
 }
 
 /// Decrypt a [`SealedContent`] produced by [`encrypt`]. Fails (rather than
@@ -525,6 +555,28 @@ mod tests {
 
         decrypt(&wrong_key, &sealed.nonce, &sealed.ciphertext, b"context")
             .expect_err("decryption under the wrong key must fail");
+    }
+
+    #[test]
+    fn encrypt_with_nonce_round_trips_through_decrypt() {
+        let key = SymmetricKey::generate();
+        let nonce = [0x42u8; 24];
+        let ciphertext =
+            encrypt_with_nonce(&key, &nonce, b"a caller-chosen nonce", b"aad").expect("encrypt");
+        let plaintext = decrypt(&key, &nonce, &ciphertext, b"aad").expect("decrypt");
+        assert_eq!(plaintext, b"a caller-chosen nonce");
+    }
+
+    #[test]
+    fn encrypt_with_nonce_is_deterministic_for_the_same_inputs() {
+        // Not itself a security property (nonce reuse is the caller's to
+        // avoid, per this function's docs) — a correctness check that the
+        // function does not draw any hidden randomness of its own.
+        let key = SymmetricKey::generate();
+        let nonce = [0x07u8; 24];
+        let a = encrypt_with_nonce(&key, &nonce, b"same every time", b"aad").expect("encrypt");
+        let b = encrypt_with_nonce(&key, &nonce, b"same every time", b"aad").expect("encrypt");
+        assert_eq!(a, b);
     }
 
     #[test]
