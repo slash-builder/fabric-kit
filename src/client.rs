@@ -73,8 +73,56 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    /// Receive next delivery from subscription.
     pub async fn next(&mut self) -> Option<Delivery> {
         self.rx.recv().await
+    }
+
+    /// Decrypt a sealed delivery (E1) if encrypted with qr.seal/box sentinel.
+    ///
+    /// If the delivery's `payload_type` is "qr.seal/box" (P22 sentinel), this
+    /// decrypts the payload using the provided content key and returns the
+    /// plaintext in a new Delivery. Otherwise, returns the delivery unchanged.
+    ///
+    /// # Arguments
+    ///
+    /// * `delivery` - Delivery from this subscription
+    /// * `content_key` - Household content key (unwrapped from sealed copy)
+    ///
+    /// # Returns
+    ///
+    /// Decrypted Delivery (if was encrypted) or original Delivery (if not)
+    ///
+    /// # Errors
+    ///
+    /// Returns `FabricError` if decryption fails (tampered payload, wrong key, etc.)
+    pub fn decrypt_if_sealed(
+        &self,
+        delivery: Delivery,
+        content_key: &crate::sealing::SymmetricKey,
+    ) -> Result<Delivery, FabricError> {
+        // P22: Check if this is a sealed frame (sentinel payload_type)
+        if delivery.payload_type.as_deref() != Some("qr.seal/box") {
+            // Not encrypted; return as-is
+            return Ok(delivery);
+        }
+
+        // E1: Decrypt using payload framing
+        let plaintext = crate::payload::decode_frame(
+            &delivery.payload,
+            content_key,
+            &self.topic,
+            &delivery.sender_device_id,
+        )?;
+
+        // Return a new Delivery with plaintext payload
+        // Note: inner_type from §6.5 is not yet implemented; payload_type
+        // remains "qr.seal/box" to indicate this was decrypted
+        Ok(Delivery {
+            payload: plaintext,
+            payload_type: Some("qr.seal/box".to_string()),
+            ..delivery
+        })
     }
 }
 
@@ -711,6 +759,62 @@ impl FabricClient {
                 "expected RPublish, got {other:?}"
             ))),
         }
+    }
+
+    /// Encrypt plaintext with household content key and publish to qr.view/* topic (E1).
+    ///
+    /// This is the end-to-end encryption primitive: plaintext is encrypted with
+    /// the household's content key, and the ciphertext is published with a constant
+    /// sentinel `payload_type` to prevent hub-side traffic analysis.
+    ///
+    /// # Arguments
+    ///
+    /// * `topic` - Must start with `qr.view/` (enforced per P22)
+    /// * `content_key` - Household content key (unwrapped from sealed copy via E0)
+    /// * `key_id` - Key identifier (16 CSPRNG bytes, same as used in seal_to_devices)
+    /// * `plaintext` - Plaintext to encrypt
+    ///
+    /// # Proof obligations
+    ///
+    /// - **P22:** Outer `payload_type` is ALWAYS `"qr.seal/box"` (constant sentinel).
+    ///   Application code cannot override this. The real type is inside ciphertext.
+    /// - **P11:** Caller is responsible for checking KEY_PENDING state before calling.
+    ///
+    /// # Errors
+    ///
+    /// Returns `FabricError` if:
+    /// - Topic does not start with `qr.view/` (security boundary)
+    /// - Encryption fails
+    /// - Publish fails
+    pub async fn publish_encrypted(
+        &self,
+        topic: &str,
+        content_key: &crate::sealing::SymmetricKey,
+        key_id: [u8; 16],
+        plaintext: &[u8],
+    ) -> Result<PublishReceipt, FabricError> {
+        // P22: Enforce qr.view/* boundary
+        if !topic.starts_with("qr.view/") {
+            return Err(FabricError::Protocol(
+                "publish_encrypted requires qr.view/* topic (P22)".into(),
+            ));
+        }
+
+        // E1: Encrypt plaintext using payload framing (QRE1 §6.1)
+        let encrypted_frame = crate::payload::encode_frame(
+            content_key,
+            key_id,
+            topic,
+            &self.session.device_id,
+            plaintext,
+        )?;
+
+        // P22: UNCONDITIONALLY set payload_type to sentinel.
+        // This is load-bearing: no application code override possible.
+        let sentinel_type = Some("qr.seal/box".to_string());
+
+        // Publish the encrypted frame with sentinel type
+        self.publish(topic, encrypted_frame, sentinel_type).await
     }
 
     /// Subscribe to a topic; returns a stream of [`Delivery`]s.
