@@ -59,6 +59,10 @@ impl HouseholdContentKey {
 pub struct SealRequest {
     /// The content key to wrap
     pub content_key: HouseholdContentKey,
+    /// Key identifier (16 CSPRNG bytes, minted with the key per §3.5)
+    /// **CRITICAL**: This MUST be independent random bytes, never derived from key material.
+    /// Deriving from key material would leak half the key in plaintext frame headers.
+    pub key_id: [u8; 16],
     /// A freshly-verified roster (from [`crate::roster::verify_roster`])
     pub roster: Vec<VerifiedRosterEntry>,
 }
@@ -78,7 +82,7 @@ pub struct WrappedContentKey {
 pub struct SealResult {
     /// One wrapped key per device (excluding device-0 per P12)
     pub wrapped_keys: Vec<WrappedContentKey>,
-    /// Identifier for this key version (derived from content key hash)
+    /// Identifier for this key version (hex-encoded CSPRNG bytes per §3.5)
     pub key_id: String,
 }
 
@@ -105,9 +109,8 @@ pub struct SealResult {
 pub fn seal_to_devices(request: SealRequest) -> Result<SealResult, FabricError> {
     let mut wrapped_keys = Vec::new();
 
-    // Derive a key ID from the first 16 bytes of the content key (base64)
-    let key_id_bytes = &request.content_key.0[..16];
-    let key_id = base64_encode(key_id_bytes);
+    // Use the provided key_id (CSPRNG bytes, not derived from key material per §3.5)
+    let key_id = hex::encode(request.key_id);
 
     // Iterate over the roster
     for entry in request.roster.iter() {
@@ -163,11 +166,6 @@ pub fn seal_to_devices(request: SealRequest) -> Result<SealResult, FabricError> 
     })
 }
 
-/// Quick hex encode helper (for key_id generation)
-fn base64_encode(bytes: &[u8]) -> String {
-    // Simple hex encoding for now; could use base64 once added to Cargo.toml
-    hex::encode(bytes)
-}
 
 #[cfg(test)]
 mod tests {
@@ -195,12 +193,18 @@ mod tests {
         }
     }
 
+    /// Create a test key_id (16 CSPRNG bytes per §3.5, mocked for testing)
+    fn test_key_id() -> [u8; 16] {
+        [99u8; 16]  // Test constant; in production this is CSPRNG
+    }
+
     #[test]
     fn test_skip_device_zero() {
         // P12: device-0 must never appear in wrap targets
         let content_key = HouseholdContentKey([1u8; 32]);
         let request = SealRequest {
             content_key,
+            key_id: test_key_id(),
             roster: vec![
                 test_roster_entry("0"),    // device-0 should be skipped
                 test_roster_entry("1"),    // device-1 should be wrapped
@@ -226,6 +230,7 @@ mod tests {
         let content_key = HouseholdContentKey([2u8; 32]);
         let request = SealRequest {
             content_key,
+            key_id: test_key_id(),
             roster: vec![
                 test_roster_entry("1"),                // has sealing key → wrapped
                 test_roster_entry_no_sealing("2"),     // no sealing key → skipped
@@ -249,33 +254,37 @@ mod tests {
 
     #[test]
     fn test_key_id_generation() {
-        // Key ID should be deterministic from content key
+        // Key ID should be passed as parameter (per §3.5, must be independent CSPRNG bytes)
         let content_key = HouseholdContentKey([42u8; 32]);
+        let key_id = test_key_id();
         let request = SealRequest {
             content_key,
+            key_id,
             roster: vec![test_roster_entry("1")],
         };
 
         let result = seal_to_devices(request).expect("seal_to_devices succeeded");
 
-        // Key ID should be hex-encoded first 16 bytes of content key
-        // [42u8; 32] → first 16 bytes all 42 (0x2a)
-        let expected_key_id = hex::encode([42u8; 16]);
+        // Key ID should match the provided parameter (hex-encoded)
+        let expected_key_id = hex::encode(key_id);
         assert_eq!(result.key_id, expected_key_id);
     }
 
     #[test]
     fn test_key_id_deterministic() {
-        // Key ID must be stable across multiple calls with same content key
+        // Key ID must be deterministic — same input produces same output
         let content_key = HouseholdContentKey([77u8; 32]);
+        let key_id = test_key_id();
         let roster = vec![test_roster_entry("1")];
 
         let request1 = SealRequest {
             content_key,
+            key_id,
             roster: roster.clone(),
         };
         let request2 = SealRequest {
             content_key,
+            key_id,
             roster: roster.clone(),
         };
 
@@ -291,6 +300,7 @@ mod tests {
         let content_key = HouseholdContentKey([99u8; 32]);
         let request = SealRequest {
             content_key,
+            key_id: test_key_id(),
             roster: vec![],
         };
 
@@ -306,6 +316,7 @@ mod tests {
         let content_key = HouseholdContentKey([123u8; 32]);
         let request = SealRequest {
             content_key,
+            key_id: test_key_id(),
             roster: vec![
                 test_roster_entry("1"),
                 test_roster_entry("2"),
