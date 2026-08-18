@@ -27,3 +27,26 @@ standard, never fork it here.
 
 - Vendored: 2026-06-05
 - Upstream ref: `quickring/quickring.me` tag **`v0`** (2026-06-06)
+- **Deviation, 2026-08-18:** re-vendored from `quickring/quickring.me`
+  `origin/main` at `73bbdbf` (`feat(protocol): D3 roster-read wire schema —
+  TRoster/RRoster at 50/51 (#11)`), not a tag. This breaks the "pull a
+  tagged version" rule above deliberately — D3 (`TRoster`/`RRoster`,
+  envelope 50/51, `PairingAttestation`, `TransitionAttestation`,
+  `ROSTER_RATE_LIMITED`) is merged to `quickring.me` `main` but no new
+  `v1`-line tag has been cut yet, and the roster-read client SDK is the E0
+  blocker everything downstream depends on
+  (`dlockamy/vault: wiki/decisions/d3-roster-read-wire-path.md`). This pull
+  also picked up two things that were already on `quickring.me` `main` but
+  hadn't previously been vendored here: `DSessionRevoked` (envelope 105)
+  and F7's sealing-key fields on `TPairClaim`/`TPairApprove`
+  (`new_device_sealing_pubkey`, `new_device_sealing_binding_sig`,
+  `sealing_created_at_ms`, `TPairApprove.signed_at_ms`) — the vendored copy
+  was stale on those independently of D3, so this brings it fully current
+  with `main` rather than cherry-picking just the roster messages. Fields
+  this crate doesn't yet populate (the new `TPairClaim`/`TPairApprove`
+  fields) are sent empty/zero at the one call site each, which the wire
+  itself defines as a valid v1 pairing — see `src/client.rs`'s
+  `pair_approve`/`pair_claim_over` for the exact comments. **Re-pin to a
+  real tag once a new `v1`-line tag is cut on `quickring.me`**; until then
+  this file is ahead of the documented pin by D3 plus those two
+  already-landed-but-unvendored items.

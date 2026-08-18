@@ -18,6 +18,7 @@ pub mod fingerprint;
 pub mod household;
 pub mod pairing;
 pub mod proto;
+pub mod roster;
 pub mod scene;
 pub mod sealing;
 pub mod topic;
@@ -41,6 +42,15 @@ pub use household::{
     TransitionAttestation,
 };
 pub use pairing::DeviceKeypair;
+// D3 (`dlockamy/vault: wiki/decisions/d3-roster-read-wire-path.md`) — the
+// TRoster/RRoster client verifier. Live and callable
+// (`FabricClient::fetch_roster`), but nothing in this crate's own code
+// calls it yet: content-key delegation (§5.6) and payload encryption
+// (§6/§7) — the actual consumers of a `VerifiedRosterEntry`'s sealing key —
+// are separate, not-yet-started work. Re-exported at the crate root now so
+// it's ready the moment that work needs it, matching `sealing`'s own
+// treatment below.
+pub use roster::{RosterFetch, VerifiedRosterEntry, VerifiedSealingKey};
 // `sealing` is primitives-only and not yet consumed by anything in this
 // crate (see the module's docs) — re-exported at the crate root so it's
 // available the moment a caller needs it, matching `DeviceKeypair`'s

@@ -85,6 +85,11 @@ mod tests {
                 new_device_pubkey: b"pubkey".to_vec(),
                 client_info: None,
                 proposed_device_name: "Doug's iPad".to_string(),
+                // F7 (encryption.md §5.3) — empty here since this test only
+                // exercises the nested-oneof round trip, not a real claim.
+                new_device_sealing_pubkey: Vec::new(),
+                new_device_sealing_binding_sig: Vec::new(),
+                sealing_created_at_ms: 0,
             })),
         };
 
