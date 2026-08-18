@@ -100,21 +100,6 @@ use crate::error::FabricError;
 use crate::proto::v1;
 use crate::sealing::verify_sealing_key_cross_signature;
 
-/// Domain-separation context for the R8 authority-transition signature
-/// (`docs/encryption.md` §4.3). Followed by a `0x00` terminator in the
-/// signed material — see [`transition_material`].
-///
-/// **Not** the same construction as
-/// [`crate::household::sign_transition_attestation`]/
-/// [`crate::household::verify_transition_attestation`] — see this module's
-/// top-level docs and this crate's PR description for why: that pair signs
-/// only the bare 32-byte new-root pubkey with no domain separation, no
-/// `account_id`, and no timestamp, which does not match §4.3's normative
-/// material and cannot safely verify a wire [`v1::TransitionAttestation`].
-/// This module reconstructs §4.3's real material independently rather than
-/// reusing that (mismatched) helper.
-const AUTHORITY_TRANSITION_CONTEXT: &[u8] = b"qr-authority-transition-v1";
-
 /// Bound on how many approver hops [`verify_link`] will walk before
 /// refusing to trust a chain. Real households are small and pairing chains
 /// are expected to be shallow (root, then one or two levels of "an already
@@ -408,6 +393,21 @@ fn verify_sealing(
 /// Verify a wire [`v1::TransitionAttestation`] against the §4.3 material,
 /// under the OLD root the caller already holds — never the new one, and
 /// never anything served in the reply itself for the signing key.
+///
+/// The reconstruction-and-signature-check itself is
+/// [`crate::household::verify_transition_attestation`] — the same §4.3
+/// material builder and Ed25519 check that `household.rs` uses to verify
+/// a locally-produced attestation, reused here rather than duplicated
+/// (see this module's top-level docs history: this module independently
+/// reconstructed §4.3's material until `household.rs`'s own construction
+/// was fixed to match it — confirmed byte-for-byte identical before this
+/// module switched to calling it). What stays local to this module is the
+/// part that is specifically a *roster-reply* trust decision, not a
+/// property of the attestation record itself: the served attestation's
+/// `approver_pubkey` MUST literally be the root this device already holds
+/// (never merely "some root that made a valid signature"), and its
+/// `household_authority_root_pubkey` MUST match the root the rest of this
+/// `RRoster` reply actually claims.
 fn verify_transition(
     t: &v1::TransitionAttestation,
     old_root: &[u8; 32],
@@ -432,39 +432,13 @@ fn verify_transition(
     let Ok(signature) = <[u8; 64]>::try_from(t.signature.as_slice()) else {
         return false;
     };
-    let Some(material) = transition_material(account_id, old_root, &new_root, t.signed_at_ms)
-    else {
-        return false;
+    let record = crate::household::TransitionAttestation {
+        device0_pubkey: *old_root,
+        household_authority_root_pubkey: new_root,
+        signature,
+        signed_at_ms: t.signed_at_ms,
     };
-    let Ok(verifying_key) = VerifyingKey::from_bytes(old_root) else {
-        return false;
-    };
-    verifying_key
-        .verify(&material, &Signature::from_bytes(&signature))
-        .is_ok()
-}
-
-/// Build the exact §4.3 signed material:
-/// `"qr-authority-transition-v1" ‖ 0x00 ‖ len16(account_id) ‖ account_id_utf8
-/// ‖ old_root_pubkey ‖ new_root_pubkey ‖ be64(signed_at_ms)`.
-fn transition_material(
-    account_id: &str,
-    old_root: &[u8; 32],
-    new_root: &[u8; 32],
-    signed_at_ms: i64,
-) -> Option<Vec<u8>> {
-    let id = account_id.as_bytes();
-    let id_len = u16::try_from(id.len()).ok()?;
-    let mut m =
-        Vec::with_capacity(AUTHORITY_TRANSITION_CONTEXT.len() + 1 + 2 + id.len() + 32 + 32 + 8);
-    m.extend_from_slice(AUTHORITY_TRANSITION_CONTEXT);
-    m.push(0x00);
-    m.extend_from_slice(&id_len.to_be_bytes());
-    m.extend_from_slice(id);
-    m.extend_from_slice(old_root);
-    m.extend_from_slice(new_root);
-    m.extend_from_slice(&signed_at_ms.to_be_bytes());
-    Some(m)
+    crate::household::verify_transition_attestation(&record, account_id)
 }
 
 #[cfg(test)]
@@ -764,7 +738,7 @@ mod tests {
         let old_root = HouseholdAuthorityRoot::generate();
         let new_root = HouseholdAuthorityRoot::generate();
 
-        let material = transition_material(
+        let material = crate::household::transition_material(
             ACCOUNT_ID,
             &old_root.public_key_bytes(),
             &new_root.public_key_bytes(),
@@ -800,7 +774,7 @@ mod tests {
         let old_root = HouseholdAuthorityRoot::generate();
         let new_root = HouseholdAuthorityRoot::generate();
 
-        let material = transition_material(
+        let material = crate::household::transition_material(
             "acct-OTHER",
             &old_root.public_key_bytes(),
             &new_root.public_key_bytes(),
