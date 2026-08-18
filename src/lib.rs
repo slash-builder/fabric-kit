@@ -22,6 +22,7 @@ pub mod payload;
 pub mod proto;
 pub mod roster;
 pub mod scene;
+pub mod seal;
 pub mod sealing;
 pub mod topic;
 pub mod transport;
@@ -64,6 +65,12 @@ pub use pairing::DeviceKeypair;
 // it's ready the moment that wiring lands, matching `sealing`'s own
 // treatment below.
 pub use roster::{RosterFetch, VerifiedRosterEntry, VerifiedSealingKey};
+// E0 (`dlockamy/vault: wiki/meta/qr-140-e0-seal-to-device-key-design.md`) —
+// seal-to-device-key (QR-140) primitive for wrapping the household content key
+// to each device's sealing key. Not yet consumed by the wire path (that needs
+// the E1 key-distribution exchange), but the primitive is ready for a caller.
+// Re-exported at the crate root, matching the pattern of other primitives.
+pub use seal::{seal_to_devices, HouseholdContentKey, SealRequest, SealResult, WrappedContentKey};
 // `sealing` is primitives-only and not yet consumed by anything in this
 // crate (see the module's docs) — re-exported at the crate root so it's
 // available the moment a caller needs it, matching `DeviceKeypair`'s
