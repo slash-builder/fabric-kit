@@ -172,22 +172,155 @@ fn base64_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::roster::{VerifiedRosterEntry, VerifiedSealingKey};
+
+    /// Create a test roster entry with a sealing key
+    fn test_roster_entry(device_id: &str) -> VerifiedRosterEntry {
+        VerifiedRosterEntry {
+            device_id: device_id.to_string(),
+            ed25519_pubkey: [42u8; 32],
+            sealing: Some(VerifiedSealingKey {
+                x25519_pubkey: [99u8; 32],
+                created_at_ms: 1000,
+            }),
+        }
+    }
+
+    /// Create a test roster entry without a sealing key
+    fn test_roster_entry_no_sealing(device_id: &str) -> VerifiedRosterEntry {
+        VerifiedRosterEntry {
+            device_id: device_id.to_string(),
+            ed25519_pubkey: [42u8; 32],
+            sealing: None,
+        }
+    }
 
     #[test]
     fn test_skip_device_zero() {
-        // Test that device-0 is never in wrap targets (P12)
-        // This is a placeholder; full test requires a mock roster
-        // and proper setup.
+        // P12: device-0 must never appear in wrap targets
+        let content_key = HouseholdContentKey([1u8; 32]);
+        let request = SealRequest {
+            content_key,
+            roster: vec![
+                test_roster_entry("0"),    // device-0 should be skipped
+                test_roster_entry("1"),    // device-1 should be wrapped
+            ],
+        };
 
-        // TODO: Implement once VerifiedRosterEntry mock is available
-        // Key assertion: if roster contains device_id="0", it must not
-        // appear in the result's wrapped_keys
+        let result = seal_to_devices(request).expect("seal_to_devices succeeded");
+
+        // Device-0 must not appear in results
+        assert!(
+            !result.wrapped_keys.iter().any(|k| k.target_device_id == "0"),
+            "device-0 must not appear in wrap targets (P12)"
+        );
+
+        // Device-1 must be present
+        assert_eq!(result.wrapped_keys.len(), 1);
+        assert_eq!(result.wrapped_keys[0].target_device_id, "1");
+    }
+
+    #[test]
+    fn test_skip_devices_without_sealing_key() {
+        // P12 refinement: devices without sealing keys are skipped
+        let content_key = HouseholdContentKey([2u8; 32]);
+        let request = SealRequest {
+            content_key,
+            roster: vec![
+                test_roster_entry("1"),                // has sealing key → wrapped
+                test_roster_entry_no_sealing("2"),     // no sealing key → skipped
+                test_roster_entry("3"),                // has sealing key → wrapped
+            ],
+        };
+
+        let result = seal_to_devices(request).expect("seal_to_devices succeeded");
+
+        // Only devices 1 and 3 should be wrapped
+        assert_eq!(result.wrapped_keys.len(), 2);
+        assert_eq!(result.wrapped_keys[0].target_device_id, "1");
+        assert_eq!(result.wrapped_keys[1].target_device_id, "3");
+
+        // Device 2 (no sealing key) should not appear
+        assert!(
+            !result.wrapped_keys.iter().any(|k| k.target_device_id == "2"),
+            "device without sealing key must be skipped"
+        );
     }
 
     #[test]
     fn test_key_id_generation() {
         // Key ID should be deterministic from content key
-        let key = HouseholdContentKey([42u8; 32]);
-        // TODO: call seal_to_devices with empty roster, verify key_id is stable
+        let content_key = HouseholdContentKey([42u8; 32]);
+        let request = SealRequest {
+            content_key,
+            roster: vec![test_roster_entry("1")],
+        };
+
+        let result = seal_to_devices(request).expect("seal_to_devices succeeded");
+
+        // Key ID should be hex-encoded first 16 bytes of content key
+        // [42u8; 32] → first 16 bytes all 42 (0x2a)
+        let expected_key_id = hex::encode([42u8; 16]);
+        assert_eq!(result.key_id, expected_key_id);
+    }
+
+    #[test]
+    fn test_key_id_deterministic() {
+        // Key ID must be stable across multiple calls with same content key
+        let content_key = HouseholdContentKey([77u8; 32]);
+        let roster = vec![test_roster_entry("1")];
+
+        let request1 = SealRequest {
+            content_key,
+            roster: roster.clone(),
+        };
+        let request2 = SealRequest {
+            content_key,
+            roster: roster.clone(),
+        };
+
+        let result1 = seal_to_devices(request1).expect("seal succeeded");
+        let result2 = seal_to_devices(request2).expect("seal succeeded");
+
+        assert_eq!(result1.key_id, result2.key_id, "key_id must be deterministic");
+    }
+
+    #[test]
+    fn test_empty_roster() {
+        // Empty roster should produce empty wrapped_keys
+        let content_key = HouseholdContentKey([99u8; 32]);
+        let request = SealRequest {
+            content_key,
+            roster: vec![],
+        };
+
+        let result = seal_to_devices(request).expect("seal_to_devices succeeded");
+
+        assert_eq!(result.wrapped_keys.len(), 0);
+        assert!(!result.key_id.is_empty());
+    }
+
+    #[test]
+    fn test_wrap_multiple_devices() {
+        // Multiple devices should all be wrapped
+        let content_key = HouseholdContentKey([123u8; 32]);
+        let request = SealRequest {
+            content_key,
+            roster: vec![
+                test_roster_entry("1"),
+                test_roster_entry("2"),
+                test_roster_entry("3"),
+                test_roster_entry("4"),
+            ],
+        };
+
+        let result = seal_to_devices(request).expect("seal_to_devices succeeded");
+
+        assert_eq!(result.wrapped_keys.len(), 4);
+        for (i, entry) in result.wrapped_keys.iter().enumerate() {
+            assert_eq!(entry.target_device_id, format!("{}", i + 1));
+            assert!(!entry.hpke_ciphertext.is_empty());
+            assert_eq!(entry.key_epoch, 0);
+        }
     }
 }
