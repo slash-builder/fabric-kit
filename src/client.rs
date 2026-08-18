@@ -826,6 +826,91 @@ impl FabricClient {
         )
     }
 
+    /// Wrap a household content key to all paired devices' sealing keys (E0).
+    ///
+    /// This is the seal-to-device primitive that enables remote install with
+    /// secrets: after a new device pairs, it receives its wrapped content key
+    /// and can immediately decrypt the household's content stream.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - Content key + key_id + freshly-verified roster
+    ///
+    /// # Proof obligations
+    ///
+    /// - **P12:** Device-0 (household entity) is never in wrap targets
+    /// - **P11:** Caller is responsible for checking KEY_PENDING before calling
+    ///
+    /// # Errors
+    ///
+    /// Returns `FabricError` if wrapping fails (should not happen; indicates
+    /// an internal bug in the sealing layer).
+    pub fn seal_to_devices(
+        &self,
+        request: crate::seal::SealRequest,
+    ) -> Result<crate::seal::SealResult, FabricError> {
+        // E0 is a synchronous local operation: no wire interaction.
+        // The roster has already been verified (§5.4.5); this just wraps to it.
+        crate::seal::seal_to_devices(request)
+    }
+
+    /// Unwrap a sealed content key using this device's sealing key (E0).
+    ///
+    /// After pairing, a device receives a wrapped content key and must unwrap
+    /// it using its own sealing keypair before it can decrypt household content.
+    ///
+    /// # Arguments
+    ///
+    /// * `wrapped_key` - HPKE-wrapped key (from QRK1 grant or E0 seal operation)
+    /// * `device_keypair` - This device's sealing keypair (from pairing)
+    /// * `key_id` - The key identifier this wrap was for (needed to reconstruct info/aad)
+    /// * `device_id` - This device's ID (needed to reconstruct info/aad)
+    ///
+    /// # Returns
+    ///
+    /// The unwrapped household content key
+    ///
+    /// # Errors
+    ///
+    /// Returns `FabricError` if unwrapping fails (wrong keypair, tampered
+    /// ciphertext, or other HPKE errors).
+    pub fn unwrap_content_key(
+        &self,
+        wrapped_key: &crate::seal::WrappedContentKey,
+        device_keypair: &crate::sealing::SealingKeypair,
+        key_id: [u8; 16],
+        device_id: &str,
+    ) -> Result<crate::seal::HouseholdContentKey, FabricError> {
+        // Extract the encapsulated key and ciphertext from the HPKE blob
+        // Format (per E0 implementation): 32-byte enc ‖ variable-length ciphertext
+        if wrapped_key.hpke_ciphertext.len() < 32 {
+            return Err(FabricError::Protocol(
+                "wrapped key ciphertext too short (minimum 32 bytes)".into(),
+            ));
+        }
+
+        let mut enc = [0u8; 32];
+        enc.copy_from_slice(&wrapped_key.hpke_ciphertext[0..32]);
+
+        let ciphertext = wrapped_key.hpke_ciphertext[32..].to_vec();
+
+        // Construct the wrapped key struct for the sealing::unwrap_key function
+        let wrapped = crate::sealing::WrappedKey { enc, ciphertext };
+
+        // Rebuild info/aad using the same pattern as seal_to_devices
+        // info: "qr-seal-v1" ‖ hex(key_id) ‖ device_id
+        let mut info = Vec::new();
+        info.extend_from_slice(b"qr-seal-v1");
+        info.extend_from_slice(hex::encode(key_id).as_bytes());
+        info.extend_from_slice(device_id.as_bytes());
+
+        // HPKE unwrap (mode_base: DH-only, no sender auth)
+        let symmetric_key = crate::sealing::unwrap_key(device_keypair, &wrapped, &info, b"")?;
+
+        // Convert SymmetricKey to HouseholdContentKey
+        Ok(crate::seal::HouseholdContentKey(symmetric_key.0))
+    }
+
     /// Existing-device side: start a pairing session. Returns immediately;
     /// the caller renders `qr_payload` (in the returned [`PairInitiated`])
     /// as a QR code and awaits the returned [`PairClaimWaiter`] for someone
