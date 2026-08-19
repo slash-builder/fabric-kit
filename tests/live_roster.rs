@@ -10,70 +10,73 @@
 //! that file's module docs for why it's deliberate and scoped to this test
 //! only.
 //!
-//! ## One confirmed, live-environment fact that shapes every test below
+//! ## History (both blockers below are now CLOSED — kept as one line each
+//! ## for context; this file used to work around them, it no longer needs
+//! ## to)
 //!
-//! This file was originally written against an API that never existed
-//! (`existing.read_roster(&[])` returning `Option<Roster>`, `PairOutcome`
-//! compared for equality, etc. — none of that is real; see `src/client.rs`
-//! and `src/roster.rs` for the actual shapes). Rewriting it against the
-//! *real* API and running it against the live hub (`quickring-hub-1`,
-//! built from `quickring/hub` `origin/main` @ `5efa6e5`) surfaced two
-//! further, deeper facts that the original stub's "in a real test suite we
-//! would…" comments were papering over. Both were confirmed by actually
-//! running the calls below against the live stack, repeatedly, with
-//! different inputs — not guessed:
+//! 1. **Hub-side, closed by `quickring/hub` PR #20 (`b0d9b58`).**
+//!    `RRoster.household_authority_root_pubkey` was not populated via the
+//!    sanctioned dev/redis-seed pairing path, so `fetch_roster`
+//!    deterministically failed at verification step 1 (previously asserted
+//!    here as the expected, documented failure mode). Hub PR #20 makes the
+//!    dev-seed path able to bootstrap device-0 (ADR-0004: pre-handoff,
+//!    device-0's own registered identity key IS the household authority
+//!    root, `encryption.md` §4.1/§4.3) — this file now bootstraps its own
+//!    device-0 root directly for every test (`seed_device_zero_root`),
+//!    mirroring hub's own
+//!    `tests/ws_roster.rs::dev_seeded_device0_yields_a_stable_correct_root_after_a_real_pairing`
+//!    at the SDK/Redis layer (this test has no access to hub's internal
+//!    `bootstrap_cli` crate, only the wire and Redis) rather than depending
+//!    on whatever the live stack happens to be pre-seeded with.
+//! 2. **SDK-side, closed by fabric-kit PR #11 (`97b522d`).**
+//!    `pair_claim`/`pair_approve` used to send/sign only v1 material, so a
+//!    live pairing through this SDK could never produce a sealing-key-
+//!    bearing roster entry. They now mint and cross-sign a real X25519
+//!    sealing key and sign v2 attestation material for every claim, so a
+//!    live pairing through this SDK is a v2 pairing, full stop.
 //!
-//! 1. **Hub-side (out of scope for this fix, still open):**
-//!    `FabricClient::fetch_roster` deterministically returns
-//!    `Err(FabricError::Protocol(_))` at verification step 1
-//!    (`encryption.md` §5.4.5), because this hub build does not populate
-//!    `RRoster.household_authority_root_pubkey` as a valid 32-byte key when
-//!    reached via the sanctioned dev/redis-seed pairing path
-//!    (`seed_device_key` below, same as `live_pairing.rs`) — confirmed for
-//!    both the whole-roster and targeted-`device_ids` forms, and independent
-//!    of which `known_authority_root_pubkey` is passed (the length check on
-//!    the *served* root happens before any comparison). There is no
-//!    `X-Admin-Token` available in this environment to try the
-//!    `POST /admin/device0` bootstrap path instead (it 401s without one), so
-//!    whether that path populates the field differently is unconfirmed and
-//!    not claimed here.
-//! 2. **SDK-side — CLOSED.** `FabricClient::pair_claim`/`pair_claim_over` now
-//!    mint an X25519 sealing key and cross-sign it
-//!    (`crate::sealing::cross_sign_sealing_key`, §3.2) at `TPair(CLAIM)`
-//!    time, and `pair_approve` signs `crate::attestation::sign_attestation_v2`
-//!    whenever the claim it is approving carried one (which, through this
-//!    SDK, is now every claim). A pairing performed through this SDK's real,
-//!    public pairing API is a v2 pairing. `tests/live_pairing.rs`'s
-//!    `full_pairing_flow_via_the_sdk` proves this live: the claiming
-//!    device's real `PairCredentials::sealing_keypair`, and the real
-//!    binding signature relayed back via `DPairClaim`, both verify under
-//!    the production `crate::sealing` primitives.
+//! With both closed, `fetch_roster` now succeeds end to end and returns a
+//! real, verified, sealing-key-bearing entry —
+//! [`roster_read_after_v2_pairing`], this file's original, no-longer-
+//! worked-around acceptance criterion — and [`fetch_before_wrap_enforced`]'s
+//! positive path now wraps to an actually-fetched roster instead of a
+//! hand-constructed stand-in.
 //!
-//! Fact 1 alone still means no test below can perform a live `fetch_roster`
-//! call that succeeds and returns a sealing-key-bearing entry — fact 2's
-//! fix makes that entry producible in principle, but fetch_roster itself is
-//! still hub-blocked before it ever gets far enough to read one back. Where
-//! the original spec asked for that exact assertion, the tests below
-//! instead (a) prove the live, real, currently true behavior with a real
-//! assertion, precisely documented as the confirmed-gap finding it is, and
-//! (b) for the load-bearing signature-reconstruction property specifically,
-//! exercise the *same* public, production verification primitives
-//! `roster::verify_link`'s v2 branch calls (`attestation::
-//! attestation_material_v2`/`sign_attestation_v2`/`verify_attestation_v2`,
-//! `sealing::cross_sign_sealing_key`/`verify_sealing_key_cross_signature`)
-//! directly, grounded in a real live-paired device's real identity keys —
-//! and, since fact 2 closed, its real sealing key too (see
-//! `signature_reconstruction_from_entry_fields` below: it now uses
-//! `creds.sealing_keypair` from the actual live pairing rather than a
-//! synthetically-minted one for the sealing-binding half of this test).
-//! `roster::verify_roster` itself is `pub(crate)` — confirmed by trying to
-//! call it from this file, which does not compile — so it is not reachable
-//! from an integration test at all; these are the real functions one layer
-//! down that it actually calls.
+//! ## Two things that are still true, and still shape this file
+//!
+//! - `roster::verify_roster` and `roster::verify_link` remain `pub(crate)`
+//!   (confirmed: calling either from this file does not compile), so
+//!   [`signature_reconstruction_from_entry_fields`] still exercises the
+//!   *same* public production functions `verify_link`'s v2 branch calls
+//!   directly (`attestation::{attestation_material_v2,sign_attestation_v2,
+//!   verify_attestation_v2}`, `sealing::{cross_sign_sealing_key,
+//!   verify_sealing_key_cross_signature}`) rather than the private wrapper
+//!   — not a reimplementation of the check, the same check, called
+//!   directly. It is now grounded in an identity that
+//!   [`roster_read_after_v2_pairing`] independently proves DOES verify end
+//!   to end via the real, now-unblocked `fetch_roster` path, which it
+//!   didn't when this test was first written.
+//! - Every real pairing in this file has device-0 itself perform
+//!   `pair_approve`, not a separate seeded approver. This is not
+//!   arbitrary: `roster::verify_link` only terminates a chain at the root
+//!   directly (`approver_pubkey == root`) or by recursively resolving the
+//!   approver's *own* attestation — and a device registered only via a
+//!   bare identity-key seed (no attestation of its own) can never supply
+//!   one. An attestation approved by any device other than device-0 would
+//!   therefore never client-side-verify here, independent of both facts
+//!   above. This matches ADR-0004's own shape ("device 0 ... is the
+//!   'existing device'" for a household's first real pairing) — it is the
+//!   correct actor for this flow, not a workaround.
+//! - `VerifiedRosterEntry`/`VerifiedSealingKey` are still public structs
+//!   with all-public fields and no private invariant, so
+//!   [`fetch_before_wrap_enforced`]'s negative half (an entry that never
+//!   came from `fetch_roster` wraps just as successfully) is unaffected by
+//!   either fix above — it is a property of the type shape, not of
+//!   whatever the hub or a live pairing currently do.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fabric_kit::{attestation, sealing, DeviceKeypair, FabricClient, FabricError};
+use fabric_kit::{attestation, sealing, DeviceKeypair, FabricClient};
 use fabric_kit::{HouseholdContentKey, SealRequest, VerifiedRosterEntry, VerifiedSealingKey};
 
 fn hub_url() -> String {
@@ -151,7 +154,7 @@ macro_rules! require_redis {
 /// Seed a device's Ed25519 key directly in the hub's own Redis store — same
 /// `qr:devicekey:<account>:<device_id>` coupling `live_pairing.rs` uses, for
 /// the same reason (simulating a device that already completed a prior
-/// pairing / device-0, per ADR-0004).
+/// pairing).
 async fn seed_device_key(account: &str, device_id: &str, pubkey: &[u8]) {
     let client = redis::Client::open(redis_url()).expect("redis client");
     let mut conn = client
@@ -166,46 +169,86 @@ async fn seed_device_key(account: &str, device_id: &str, pubkey: &[u8]) {
         .expect("seed device key");
 }
 
+/// Hand this test suite ownership of `account`'s device-0 root,
+/// deterministically, every call — see this file's module docs ("History",
+/// point 1). The live dev/staging stack seeds `acct-dev`'s device-0 once
+/// with a throwaway keypair whose private half was discarded on purpose (so
+/// nothing could ever sign under it), and hub PR #20's own bootstrap
+/// primitive (`bootstrap_cli::bootstrap_device0`) is `SET NX` — first write
+/// wins — so a second bootstrap attempt through *that* path is correctly a
+/// no-op (confirmed by `quickring/hub`'s own
+/// `dev_seeded_device0_yields_a_stable_correct_root_after_a_real_pairing`).
+/// This test has no access to that hub-internal primitive — only the wire
+/// and Redis — so it mirrors hub's own dev-seed pattern at the layer it CAN
+/// reach: `DEL` the exact key `pairing::register_device_key_if_absent`
+/// writes (`qr:devicekey:<account>:device-0`, confirmed against
+/// `quickring/hub`'s `src/pairing.rs`: `device_key_key` /
+/// `DEVICE_ZERO_ID == "device-0"`), then a plain, unconditional `SET` — the
+/// same `seed_device_key` helper already used for every other seeded
+/// device in this file — to install a keypair this test generated and
+/// fully controls. `roster.rs`'s root resolution reads this exact key
+/// directly (`pairing::device_pubkey(.., DEVICE_ZERO_ID)`), not through
+/// roster-set membership, so no other write is needed for device-0 to
+/// resolve correctly.
+async fn seed_device_zero_root(account: &str) -> DeviceKeypair {
+    let client = redis::Client::open(redis_url()).expect("redis client");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("redis connect");
+    let _: () = redis::cmd("DEL")
+        .arg(format!("qr:devicekey:{account}:device-0"))
+        .query_async(&mut conn)
+        .await
+        .expect("delete any stale/throwaway device-0 root key");
+
+    let device0_keypair = DeviceKeypair::generate();
+    seed_device_key(account, "device-0", &device0_keypair.public_key_bytes()).await;
+    device0_keypair
+}
+
 /// Everything one real, completed live pairing produces that a test below
-/// might want — named fields rather than a growing tuple. `account` and
-/// `existing_device_id` are not read by every test in this file (some only
-/// need the claimed device's own identity/credentials), same as the
-/// pre-refactor tuple's `_account`/`_existing_id` bindings — kept here for
-/// completeness/future tests rather than dropped.
+/// might want — named fields rather than a growing tuple.
 #[allow(dead_code)]
 struct PairedDevice {
-    approver_keypair: DeviceKeypair,
+    /// device-0's own keypair for this test run — also the household
+    /// authority root (pre-handoff, ADR-0004) and the approver of record
+    /// on the new device's attestation. See this file's module docs for
+    /// why device-0 itself, not a separate seeded approver, performs
+    /// `pair_approve` here.
+    device0_keypair: DeviceKeypair,
+    device0_pubkey: [u8; 32],
     account: String,
-    existing_device_id: String,
     new_keypair: DeviceKeypair,
-    /// Per F7, includes the real `sealing_keypair` this pairing minted.
+    /// Per F7 (fabric-kit PR #11), includes the real `sealing_keypair` this
+    /// pairing minted.
     creds: fabric_kit::PairCredentials,
     /// The real §3.2 binding signature this pairing produced at
-    /// `TPair(CLAIM)` time, read back verbatim via the approver's
+    /// `TPair(CLAIM)` time, read back verbatim via device-0's own
     /// `DPairClaim` — i.e. the actual bytes that crossed the wire, not a
     /// locally-reconstructed stand-in.
     sealing_binding_sig: Vec<u8>,
     sealing_created_at_ms: i64,
 }
 
-/// Run one real pairing to completion (device-a seeded as the approving
-/// device, device-b as the fresh claimant).
+/// Run one real pairing to completion: device-0 is (re-)seeded and owned by
+/// this call (see `seed_device_zero_root`), then approves a fresh claimant
+/// device — the household's first real device, per ADR-0004's own shape.
 async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
-    let approver_keypair = DeviceKeypair::generate();
-    let existing_device_id = format!("roster-existing-{label_suffix}");
-    seed_device_key(
-        "acct-dev",
-        &existing_device_id,
-        &approver_keypair.public_key_bytes(),
-    )
-    .await;
+    let account_id = "acct-dev";
+    let device0_keypair = seed_device_zero_root(account_id).await;
+    let device0_pubkey = device0_keypair.public_key_bytes();
 
-    let existing = FabricClient::connect(&hub_url(), "dev-token", &existing_device_id)
+    let device0 = FabricClient::connect(&hub_url(), "dev-token", "device-0")
         .await
-        .expect("connect existing (seeded) device");
-    let account = existing.session().account_id.clone();
+        .expect("connect as device-0 (just seeded above)");
+    let account = device0.session().account_id.clone();
+    assert_eq!(
+        account, account_id,
+        "dev-token always authenticates as acct-dev"
+    );
 
-    let (initiated, claim_waiter) = existing
+    let (initiated, claim_waiter) = device0
         .pair_initiate(&format!("roster test {label_suffix}"))
         .await
         .expect("initiate");
@@ -230,8 +273,8 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
         .expect("F7: every claim made through this SDK now carries sealing-key material")
         .clone();
 
-    let approved = existing
-        .pair_approve(&initiated.pair_session_id, &approver_keypair, &notice)
+    let approved = device0
+        .pair_approve(&initiated.pair_session_id, &device0_keypair, &notice)
         .await
         .expect("approve");
 
@@ -246,9 +289,9 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
     assert_eq!(creds.device_id, approved.new_device_id);
 
     PairedDevice {
-        approver_keypair,
+        device0_keypair,
+        device0_pubkey,
         account,
-        existing_device_id,
         new_keypair,
         creds,
         sealing_binding_sig: sealing.binding_sig,
@@ -256,61 +299,123 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
     }
 }
 
+/// QR-137: pair a device for real, fetch the real roster, and confirm the
+/// paired device shows up as a fully verified, sealing-key-bearing entry —
+/// this file's original acceptance criterion, no longer blocked (see module
+/// docs, "History"). Stretch goal folded in here rather than as a separate
+/// test, since it is the natural continuation of "fetch_roster returned a
+/// real entry": drives the actual E0 primitives live —
+/// `seal_to_devices` against the just-fetched roster, then
+/// `unwrap_content_key` on the paired device's own connection with its own
+/// minted sealing keypair — and asserts the round-tripped content key is
+/// byte-identical to the one that was sealed. This makes the test the E0
+/// live-verification path end to end: real pairing → real roster read →
+/// real HPKE wrap → real HPKE unwrap, no synthetic stand-in anywhere in the
+/// chain.
 #[tokio::test]
 async fn roster_read_after_v2_pairing() {
-    // QR-137: pair a device for real, then fetch the roster for real. See
-    // this file's module docs (fact 1) — this currently, deterministically
-    // fails at verification step 1 against the live hub, because
-    // `RRoster.household_authority_root_pubkey` is not populated by this
-    // hub build via the sanctioned dev/redis-seed pairing path. That is a
-    // hub-side gap, not a fabric-kit gap: the assertion below is the real,
-    // reproducible behavior, not a guess or a stand-in.
     require_hub!("roster-read-probe");
     require_redis!();
 
     let paired = pair_a_real_device("read").await;
-
-    // The provable part: pairing itself, for real, end to end — a device
-    // that didn't exist before this test now has a real, hub-issued id,
-    // and (F7) a real sealing keypair it can use once fetch_roster is
-    // unblocked.
     assert_eq!(
         paired.creds.device_id.len(),
         36,
         "device id is a real hub-minted uuid"
     );
-    let _ = paired.creds.sealing_keypair.public_key_bytes(); // usable, not just present
 
-    // The blocked part, asserted precisely rather than skipped or narrated:
-    let existing = FabricClient::connect(&hub_url(), "dev-token", "roster-read-refetch")
+    let reader = FabricClient::connect(&hub_url(), "dev-token", "roster-read-refetch")
         .await
         .expect("reconnect to fetch roster");
-    let known_root = paired.approver_keypair.public_key_bytes();
-    let result = existing.fetch_roster(&[], &known_root).await;
-    match result {
-        Err(FabricError::Protocol(msg)) => {
-            assert!(
-                msg.contains("household_authority_root_pubkey"),
-                "expected the known household_authority_root_pubkey-length \
-                 failure (encryption.md §5.4.5 step 1), got: {msg}"
-            );
-        }
-        other => panic!(
-            "fetch_roster's failure mode changed since this was last verified live \
-             (was: RRoster.household_authority_root_pubkey not a 32-byte key). \
-             Got {other:?} — if the hub now populates the root, fact 1 in this \
-             file's module docs is stale and this test (and #1's positive \
-             assertion) should be revisited to prove the roster entry itself."
-        ),
-    }
+    // Targeted (not whole-roster) form: `acct-dev` is a long-lived shared
+    // dev/staging account that accumulates devices across every CI/dev
+    // run of this suite, and an explicit-device-ids request is never
+    // truncated (protocol.md, NORMATIVE) — a whole-roster fetch could in
+    // principle be truncated below this run's own device on a
+    // sufficiently stale account. This entry's chain is exactly one hop
+    // (device-0 is the direct approver — see module docs), so the
+    // whole-roster form's multi-hop-chain benefit doesn't apply here
+    // anyway.
+    let fetched = reader
+        .fetch_roster(
+            &[paired.creds.device_id.clone()],
+            &paired.device0_pubkey,
+        )
+        .await
+        .expect(
+            "fetch_roster now succeeds — hub PR #20 closed the \
+             household_authority_root_pubkey gap",
+        );
+
+    assert_eq!(
+        fetched.effective_authority_root_pubkey, paired.device0_pubkey,
+        "the verified root must be device-0's own key (pre-handoff, ADR-0004)"
+    );
+
+    let entry = fetched
+        .entries
+        .get(&paired.creds.device_id)
+        .expect("the just-paired device is present as a fully verified roster entry");
+    assert_eq!(entry.device_id, paired.creds.device_id);
+    assert_eq!(entry.ed25519_pubkey, paired.new_keypair.public_key_bytes());
+
+    let sealing = entry
+        .sealing
+        .expect("F7 (fabric-kit PR #11): a v2 pairing must yield a usable sealing key");
+    assert_eq!(
+        sealing.x25519_pubkey,
+        paired.creds.sealing_keypair.public_key_bytes(),
+        "the roster-served sealing key must match what this device actually minted"
+    );
+
+    // --- Stretch: the E0 live round trip ---
+    let content_key = HouseholdContentKey::from_bytes(&[0x5Eu8; 32]);
+    let key_id = [0x11u8; 16];
+    let seal_request = SealRequest {
+        content_key,
+        key_id,
+        roster: fetched.entries.into_values().collect(),
+    };
+    let sealed =
+        fabric_kit::seal_to_devices(seal_request).expect("seal to the just-fetched roster");
+    let wrapped = sealed
+        .wrapped_keys
+        .iter()
+        .find(|w| w.target_device_id == paired.creds.device_id)
+        .expect("a wrapped key for the paired device");
+
+    // The paired device connects with its own issued credentials — the
+    // realistic shape (see `live_pairing.rs`'s `full_pairing_flow_via_the_sdk`
+    // for the same "fresh connect proves the credential actually works"
+    // pattern) — and unwraps with the sealing keypair it minted at claim
+    // time.
+    let new_device = FabricClient::connect(
+        &hub_url(),
+        &paired.creds.bearer_token,
+        &paired.creds.device_id,
+    )
+    .await
+    .expect("the newly paired device connects with its own issued credentials");
+    let unwrapped = new_device
+        .unwrap_content_key(
+            wrapped,
+            &paired.creds.sealing_keypair,
+            key_id,
+            &paired.creds.device_id,
+        )
+        .expect("unwrap with the device's own minted sealing key");
+    assert_eq!(
+        unwrapped.to_bytes(),
+        content_key.to_bytes(),
+        "E0 round trip: seal_to_devices -> unwrap_content_key must recover \
+         the original content key byte-for-byte"
+    );
 }
 
 /// QR-137, test #5 (LOAD-BEARING): signature reconstruction from the
 /// entry's own fields, not a repeated copy. `roster::verify_roster` and
 /// `roster::verify_link` are `pub(crate)` (confirmed: calling either from
-/// this file does not compile), and the live `fetch_roster` round trip that
-/// would otherwise hand us a real `RRoster` to tamper is blocked today (see
-/// this file's module docs, fact 1). So this exercises the *exact* public,
+/// this file does not compile), so this exercises the *exact* public,
 /// production functions `verify_link`'s v2 branch calls —
 /// `attestation::attestation_material_v2`, `attestation::sign_attestation_v2`,
 /// `attestation::verify_attestation_v2`, and the sealing-key binding
@@ -319,24 +424,27 @@ async fn roster_read_after_v2_pairing() {
 /// order `src/roster.rs` uses, applied to a real live-paired device's real
 /// identity (`device_id`, Ed25519 pubkey) rather than synthetic bytes. This
 /// is not a reimplementation of the check: it is the same check, called
-/// directly instead of through the private wrapper.
+/// directly instead of through the private wrapper — and, per this file's
+/// module docs, `roster_read_after_v2_pairing` now independently proves
+/// (via the real, unblocked `fetch_roster` path) that these are exactly
+/// the right materials: an identically-constructed entry actually verifies
+/// end to end there.
 ///
-/// F7 wiring (fact 2, now closed) strengthens the sealing-binding half of
-/// this test specifically: `x25519_pubkey`, `binding_sig`, and
-/// `created_at_ms` below are no longer minted/signed locally by the test —
-/// they are the actual values `pair_claim_over` produced at `TPair(CLAIM)`
-/// time and read back, verbatim, via the approver's `DPairClaim`. Only the
-/// v2 *attestation* signature is still test-local (fabric-kit's public API
-/// never returns the one `pair_approve` actually sent — see
-/// `full_pairing_flow_via_the_sdk` in `tests/live_pairing.rs` for the proof
-/// that the real one verifies, by way of the hub accepting it).
+/// `x25519_pubkey`, `binding_sig`, and `created_at_ms` below are the actual
+/// values `pair_claim_over` produced at `TPair(CLAIM)` time and read back,
+/// verbatim, via device-0's `DPairClaim` — not minted/signed locally by the
+/// test. Only the v2 *attestation* signature is still test-local
+/// (fabric-kit's public API never returns the one `pair_approve` actually
+/// sent — see `full_pairing_flow_via_the_sdk` in `tests/live_pairing.rs`
+/// for the proof that the real one verifies, by way of the hub accepting
+/// it).
 #[tokio::test]
 async fn signature_reconstruction_from_entry_fields() {
     require_hub!("roster-tamper-probe");
     require_redis!();
 
     let paired = pair_a_real_device("tamper").await;
-    let approver_keypair = paired.approver_keypair;
+    let device0_keypair = paired.device0_keypair;
     let new_keypair = paired.new_keypair;
     let new_device_id = paired.creds.device_id.clone();
 
@@ -349,14 +457,14 @@ async fn signature_reconstruction_from_entry_fields() {
     // --- v2 pairing attestation: sign, verify, then tamper each field ---
     // (Still test-local — see doc comment above for why.)
     let signature = attestation::sign_attestation_v2(
-        &approver_keypair,
+        &device0_keypair,
         &new_device_id,
         &ed25519_pubkey,
         &x25519_pubkey,
         signed_at_ms,
     )
     .expect("sign v2 attestation");
-    let approver_pubkey = approver_keypair.public_key_bytes();
+    let approver_pubkey = device0_keypair.public_key_bytes();
 
     assert!(
         attestation::verify_attestation_v2(
@@ -417,8 +525,8 @@ async fn signature_reconstruction_from_entry_fields() {
 
     // --- sealing-key binding cross-signature: the REAL bytes this pairing
     // produced at TPair(CLAIM) time, read back verbatim via DPairClaim —
-    // not a locally-reconstructed stand-in (F7, fact 2, closed). Per the
-    // 2026-08-18 security sign-off §4 correction, this binding covers
+    // not a locally-reconstructed stand-in (F7). Per the 2026-08-18
+    // security sign-off §4 correction, this binding covers
     // `identity_pubkey ‖ sealing_pubkey ‖ created_at_ms` — deliberately
     // NOT `device_id` (unlike the attestation above, which does cover it —
     // that's the approver's job, not this self-binding's).
@@ -469,16 +577,41 @@ async fn signature_reconstruction_from_entry_fields() {
     );
 }
 
-/// QR-137: fetch-before-wrap. The real, provable API shape and behavior,
-/// given the live `fetch_roster` round trip itself is blocked today (this
-/// file's module docs, fact 1) — see doc comments inline for what each
-/// assertion actually proves and what it deliberately does not.
+/// QR-137: fetch-before-wrap. Now that `fetch_roster` is unblocked (module
+/// docs, "History"), the positive path wraps to an actually-fetched,
+/// actually-verified roster — no hand-constructed entry needed for that
+/// half any more. See doc comments inline for what each assertion proves.
 #[tokio::test]
 async fn fetch_before_wrap_enforced() {
     require_hub!("roster-wrap-probe");
     require_redis!();
 
-    let new_device_id = pair_a_real_device("wrap").await.creds.device_id;
+    let paired = pair_a_real_device("wrap").await;
+
+    let reader = FabricClient::connect(&hub_url(), "dev-token", "roster-wrap-refetch")
+        .await
+        .expect("reconnect to fetch roster");
+    let fetched = reader
+        .fetch_roster(
+            &[paired.creds.device_id.clone()],
+            &paired.device0_pubkey,
+        )
+        .await
+        .expect("fetch_roster now succeeds (hub PR #20)");
+    assert_eq!(fetched.entries.len(), 1, "entries: {:?}", fetched.entries);
+
+    // The real, provable positive path: seal to the actual freshly-fetched,
+    // actually-verified roster.
+    let content_key = HouseholdContentKey::from_bytes(&[0x42u8; 32]);
+    let request = SealRequest {
+        content_key,
+        key_id: [7u8; 16],
+        roster: fetched.entries.into_values().collect(),
+    };
+    let result =
+        fabric_kit::seal_to_devices(request).expect("wrap to the real, freshly fetched roster");
+    assert_eq!(result.wrapped_keys.len(), 1);
+    assert_eq!(result.wrapped_keys[0].target_device_id, paired.creds.device_id);
 
     // Fact, confirmed by grep across src/client.rs and the wire proto: there
     // is no `FabricClient` method or `TRoster`-family message that removes
@@ -486,8 +619,9 @@ async fn fetch_before_wrap_enforced() {
     // client can observe but not trigger). So the originally-specified
     // negative test — pair, fetch, remove device-side, wrap, assert the
     // stale cached entry is rejected — cannot be built against this SDK's
-    // real public API at all today, independent of fact 1. That gap is
-    // real, not an oversight in this test.
+    // real public API at all today. That gap is real, not an oversight in
+    // this test, and is unrelated to (and unaffected by) either fix in this
+    // file's "History" section.
     //
     // What the API shape *does* prove, structurally: `RosterFetch` and
     // `FabricClient` expose no "get the roster I already fetched" method —
@@ -505,29 +639,9 @@ async fn fetch_before_wrap_enforced() {
     // `seal_to_devices` accepts it without complaint. That is a real,
     // assertion-backed gap between `seal.rs`'s doc comment ("the roster
     // passed to `seal_to_devices` MUST be freshly verified…") and what the
-    // type system / runtime actually enforces at this layer.
-    let sealing_keypair = sealing::SealingKeypair::generate();
-    let legitimate_entry = VerifiedRosterEntry {
-        device_id: new_device_id.clone(),
-        ed25519_pubkey: [0xAB; 32], // not read by seal_to_devices at all — see src/seal.rs
-        sealing: Some(VerifiedSealingKey {
-            x25519_pubkey: sealing_keypair.public_key_bytes(),
-            created_at_ms: now_ms(),
-        }),
-    };
-
-    let content_key = HouseholdContentKey::from_bytes(&[0x42; 32]);
-    let request = SealRequest {
-        content_key,
-        key_id: [7u8; 16],
-        roster: vec![legitimate_entry],
-    };
-    let result = fabric_kit::seal_to_devices(request).expect("wrap to a real device's sealing key");
-    assert_eq!(result.wrapped_keys.len(), 1);
-    assert_eq!(result.wrapped_keys[0].target_device_id, new_device_id);
-
-    // The provable gap: an entry that was never produced by fetch_roster
-    // (nor by anything resembling verification) wraps just as successfully.
+    // type system / runtime actually enforces at this layer. Unchanged by
+    // either fix above — this is a property of the type shape, not of
+    // whatever the hub or a live pairing currently do.
     let ghost_sealing = sealing::SealingKeypair::generate();
     let never_fetched_entry = VerifiedRosterEntry {
         device_id: "ghost-never-fetched".to_string(),
@@ -538,7 +652,7 @@ async fn fetch_before_wrap_enforced() {
         }),
     };
     let ghost_request = SealRequest {
-        content_key: HouseholdContentKey::from_bytes(&[0x99; 32]),
+        content_key: HouseholdContentKey::from_bytes(&[0x99u8; 32]),
         key_id: [9u8; 16],
         roster: vec![never_fetched_entry],
     };
