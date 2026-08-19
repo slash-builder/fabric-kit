@@ -143,9 +143,37 @@ pub struct PairInitiated {
 /// typically after displaying a fingerprint derived from
 /// `new_device_pubkey` for the user to confirm against what the new
 /// device's own screen shows.
+#[derive(Debug, Clone)]
 pub struct PairClaimNotice {
     pub new_device_pubkey: Vec<u8>,
     pub proposed_device_name: String,
+    /// F7 (`encryption.md` §5.3). The device id the hub reserved for this
+    /// claim — minted at CLAIM rather than APPROVE because it is *inside*
+    /// the v2 attestation material the approver signs. Empty on a v1 claim
+    /// (`sealing` is `None` in exactly the same cases — see
+    /// `DPairClaim`'s wire doc: "all three [sealing fields] travel
+    /// together or none of them do").
+    pub new_device_id: String,
+    /// `Some` when the claiming device minted an X25519 sealing key at
+    /// claim time (a v2 claim); `None` for a pre-F7 (v1) claim. Relayed
+    /// verbatim from `DPairClaim` — the hub neither mints nor rewrites
+    /// these fields.
+    pub sealing: Option<PairClaimSealing>,
+}
+
+/// The F7 sealing material relayed on `DPairClaim` — see [`PairClaimNotice::sealing`].
+#[derive(Debug, Clone)]
+pub struct PairClaimSealing {
+    /// X25519 sealing public key, 32 bytes.
+    pub x25519_pubkey: Vec<u8>,
+    /// Ed25519 signature over the `qr-sealing-binding-v1` material
+    /// (`crate::sealing::cross_sign_sealing_key`), 64 bytes. Not verified
+    /// by `pair_approve` itself — nothing in the pairing flow verifies the
+    /// claim-time binding; a roster reader does, later
+    /// (`crate::roster`/`encryption.md` §5.4.5).
+    pub binding_sig: Vec<u8>,
+    /// Covered by `binding_sig`.
+    pub created_at_ms: i64,
 }
 
 /// Confirms the hub accepted a `TPair(APPROVE)` and has dispatched
@@ -175,12 +203,57 @@ pub enum PairOutcome {
 /// What the new device persists (see `pairing.rs`'s docs on key storage
 /// being the caller's job — the same applies to `bearer_token`) and uses
 /// for its first [`FabricClient::connect`].
-#[derive(Debug, Clone)]
+///
+/// **F7.** `sealing_keypair` is the X25519 [`crate::sealing::SealingKeypair`]
+/// `pair_claim`/`pair_claim_over` minted at `TPair(CLAIM)` time and
+/// cross-signed with this device's identity key
+/// (`crate::sealing::cross_sign_sealing_key`, §3.2). Only its public half
+/// and the binding signature ever crossed the wire — the private half never
+/// left this process — so it has to travel back to the caller some way, and
+/// this is that way: the device needs it persisted (same "caller's job"
+/// rule as everything else here) to unwrap content later sealed to it
+/// (§5.7-§5.8, QR-140/QR-141).
+///
+/// Does not derive `Debug`/`Clone`: [`crate::sealing::SealingKeypair`]
+/// deliberately implements neither (same as [`DeviceKeypair`]), so this
+/// type provides hand-written equivalents that redact every secret field
+/// (`bearer_token`, `resume_token`, `sealing_keypair`) rather than printing
+/// or duplicating them implicitly.
 pub struct PairCredentials {
     pub device_id: String,
     pub account_id: String,
     pub bearer_token: String,
     pub resume_token: Vec<u8>,
+    pub sealing_keypair: crate::sealing::SealingKeypair,
+}
+
+impl std::fmt::Debug for PairCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairCredentials")
+            .field("device_id", &self.device_id)
+            .field("account_id", &self.account_id)
+            .field("bearer_token", &"<redacted>")
+            .field("resume_token", &"<redacted>")
+            .field("sealing_keypair", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Clone for PairCredentials {
+    fn clone(&self) -> Self {
+        Self {
+            device_id: self.device_id.clone(),
+            account_id: self.account_id.clone(),
+            bearer_token: self.bearer_token.clone(),
+            resume_token: self.resume_token.clone(),
+            // Round-trips through the sanctioned serialization boundary
+            // (`SealingKeypair::to_bytes`/`from_bytes`) rather than a
+            // derived `Clone` the type deliberately doesn't offer.
+            sealing_keypair: crate::sealing::SealingKeypair::from_bytes(
+                self.sealing_keypair.to_bytes(),
+            ),
+        }
+    }
 }
 
 /// The inputs a paired device needs to prove possession of its key at
@@ -209,10 +282,27 @@ impl PairClaimWaiter {
     /// wire).
     pub async fn wait(self, timeout: Duration) -> Result<PairClaimNotice, FabricError> {
         match tokio::time::timeout(timeout, self.rx).await {
-            Ok(Ok(Ok(v1::envelope::Body::DPairClaim(c)))) => Ok(PairClaimNotice {
-                new_device_pubkey: c.new_device_pubkey,
-                proposed_device_name: c.proposed_device_name,
-            }),
+            Ok(Ok(Ok(v1::envelope::Body::DPairClaim(c)))) => {
+                // All three F7 sealing fields travel together or none of
+                // them do — the hub's own `SealingClaim::from_wire` enforces
+                // this before it ever relays a `DPairClaim`, so a non-empty
+                // pubkey is sufficient here to detect the v2 case.
+                let sealing = if !c.new_device_sealing_pubkey.is_empty() {
+                    Some(PairClaimSealing {
+                        x25519_pubkey: c.new_device_sealing_pubkey,
+                        binding_sig: c.new_device_sealing_binding_sig,
+                        created_at_ms: c.sealing_created_at_ms,
+                    })
+                } else {
+                    None
+                };
+                Ok(PairClaimNotice {
+                    new_device_pubkey: c.new_device_pubkey,
+                    proposed_device_name: c.proposed_device_name,
+                    new_device_id: c.new_device_id,
+                    sealing,
+                })
+            }
             Ok(Ok(Ok(other))) => Err(FabricError::Protocol(format!(
                 "expected DPairClaim, got {other:?}"
             ))),
@@ -242,6 +332,12 @@ pub struct PendingPairing {
     /// most one extra `HEARTBEAT_INTERVAL` of overhang, same as
     /// `connect_over`'s heartbeat stops itself when the connection dies.
     _heartbeat_alive: Arc<()>,
+    /// F7. The sealing keypair minted and cross-signed in `pair_claim_over`
+    /// before the `TPair(CLAIM)` that carries its public half — carried
+    /// here across the approval wait and moved into [`PairCredentials`] on
+    /// [`PairOutcome::Approved`]. Dropped (never persisted) on
+    /// `Rejected`/`Timeout`.
+    sealing_keypair: crate::sealing::SealingKeypair,
 }
 
 impl PendingPairing {
@@ -271,6 +367,7 @@ impl PendingPairing {
                 account_id: creds.account_id,
                 bearer_token: creds.bearer_token,
                 resume_token: creds.resume_token,
+                sealing_keypair: self.sealing_keypair,
             }))
         } else if r.outcome == v1::PairOutcome::OutcomeRejected as i32 {
             Ok(PairOutcome::Rejected)
@@ -1082,37 +1179,76 @@ impl FabricClient {
         }
     }
 
-    /// Existing-device side: approve a claimed session, signing
-    /// `claimed_pubkey` (from the [`PairClaimNotice`] a
+    /// Existing-device side: approve a claimed session, signing the claimed
+    /// device's key material (from the [`PairClaimNotice`] a
     /// [`PairClaimWaiter`] resolved to) with this device's own
     /// [`DeviceKeypair`] — the one from when *this* device was itself
     /// paired. See `DeviceKeypair`'s docs for why a device with no key of
     /// its own (never itself paired) cannot approve anything.
+    ///
+    /// **F7.** Which material gets signed is decided by `notice`, never by
+    /// this device: `notice.sealing.is_some()` is exactly the same fact the
+    /// hub itself used to decide the session is v2 (`DPairClaim` relays the
+    /// `TPairClaim` sealing fields verbatim), so this can never drift from
+    /// what the hub will verify against. `Some` →
+    /// [`crate::attestation::sign_attestation_v2`], covering
+    /// `notice.new_device_id`, the claimed Ed25519 identity key, and the
+    /// claimed X25519 sealing key. `None` → the pre-F7 bare-pubkey v1
+    /// signature, unchanged.
     pub async fn pair_approve(
         &self,
         pair_session_id: &str,
         keypair: &DeviceKeypair,
-        claimed_pubkey: &[u8],
+        notice: &PairClaimNotice,
     ) -> Result<PairApproved, FabricError> {
-        let signature = keypair.sign(claimed_pubkey);
-        // `signed_at_ms` landed on the wire with F7 (this is inside the v2
-        // attestation material — protocol.md's "The pairing attestation —
-        // v1 and v2"), but this method still signs the bare v1 material
-        // above (`crate::attestation::sign_attestation_v2` is the v2
-        // primitive, and isn't called from here yet — that wire
-        // integration is separate, not-yet-started work, matching the
-        // "primitives only" scope note on `attestation.rs`/`sealing.rs`).
-        // `signed_at_ms` is ignored by the hub for a v1 approval, so
-        // `now_ms()` here is a harmless placeholder, not a claim that this
-        // call produces a v2 attestation.
+        let signed_at_ms = now_ms();
+        let signature = match &notice.sealing {
+            Some(sealing) => {
+                let ed25519_pubkey: [u8; 32] = notice
+                    .new_device_pubkey
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| {
+                        FabricError::Protocol(
+                            "new_device_pubkey must be 32 bytes for a v2 attestation".into(),
+                        )
+                    })?;
+                let x25519_pubkey: [u8; 32] =
+                    sealing.x25519_pubkey.as_slice().try_into().map_err(|_| {
+                        FabricError::Protocol(
+                            "new_device_sealing_pubkey must be 32 bytes for a v2 attestation"
+                                .into(),
+                        )
+                    })?;
+                crate::attestation::sign_attestation_v2(
+                    keypair,
+                    &notice.new_device_id,
+                    &ed25519_pubkey,
+                    &x25519_pubkey,
+                    signed_at_ms,
+                )
+                .ok_or_else(|| {
+                    FabricError::Protocol(
+                        "failed to build v2 attestation material (new_device_id too long)".into(),
+                    )
+                })?
+                .to_vec()
+            }
+            // Pre-F7 (v1) claim: the bare identity-key signature, unchanged
+            // from before F7 landed. `signed_at_ms` is inside the v2
+            // material only — the hub ignores it on this path — so sending
+            // `now_ms()` here is a harmless placeholder, not a claim that
+            // this branch produces a v2 attestation.
+            None => keypair.sign(&notice.new_device_pubkey).to_vec(),
+        };
         let body = self
             .core
             .request(v1::envelope::Body::TPair(v1::TPair {
                 step: v1::PairStep::Approve as i32,
                 step_body: Some(v1::t_pair::StepBody::Approve(v1::TPairApprove {
                     pair_session_id: pair_session_id.to_string(),
-                    signature: signature.to_vec(),
-                    signed_at_ms: now_ms(),
+                    signature,
+                    signed_at_ms,
                 })),
             }))
             .await?;
@@ -1183,6 +1319,22 @@ impl FabricClient {
 
         // 2. Claim — no THello. There is no account yet; the hub accepts
         // exactly this one message type pre-Hello.
+        //
+        // F7 (protocol.md/encryption.md §5.3): mint a fresh sealing keypair
+        // and cross-sign its public half with this device's identity key
+        // (§3.2's `qr-sealing-binding-v1` binding, corrected per the
+        // 2026-08-18 security sign-off to cover the identity key rather
+        // than `device_id` — see `crate::sealing::cross_sign_sealing_key`'s
+        // docs for why: this device has no `device_id` yet, so a binding
+        // that covered one could not be produced here). Every claim made
+        // through this SDK is therefore a v2 claim; there is no toggle to
+        // send a v1 (sealing-less) claim on purpose.
+        let sealing_keypair = crate::sealing::SealingKeypair::generate();
+        let sealing_pubkey = sealing_keypair.public_key_bytes();
+        let sealing_created_at_ms = now_ms();
+        let sealing_binding_sig =
+            crate::sealing::cross_sign_sealing_key(keypair, &sealing_pubkey, sealing_created_at_ms);
+
         let (event_tx, event_rx) = oneshot::channel();
         let tag = core.alloc_tag();
         core.shared
@@ -1207,19 +1359,12 @@ impl FabricClient {
                         }),
                         proposed_device_name: proposed_device_name.to_string(),
                         // F7's sealing-key fields on the wire
-                        // (protocol.md/encryption.md §5.3). Left empty:
-                        // `pair_claim`/`pair_claim_over` do not yet mint a
-                        // `SealingKeypair` (`crate::sealing`) or cross-sign
-                        // it (`crate::sealing::cross_sign_sealing_key`) at
-                        // claim time — that wire integration is separate,
-                        // not-yet-started work. Sending all three empty is
-                        // exactly what the proto's own comment defines as a
-                        // v1 pairing ("Empty when the claiming device
-                        // predates F7"), so this is a correct v1 claim,
-                        // not a malformed v2 one.
-                        new_device_sealing_pubkey: Vec::new(),
-                        new_device_sealing_binding_sig: Vec::new(),
-                        sealing_created_at_ms: 0,
+                        // (protocol.md/encryption.md §5.3). All three
+                        // travel together — the hub rejects a claim that
+                        // sets some but not all (`SealingClaim::from_wire`).
+                        new_device_sealing_pubkey: sealing_pubkey.to_vec(),
+                        new_device_sealing_binding_sig: sealing_binding_sig.to_vec(),
+                        sealing_created_at_ms,
                     })),
                 }),
             )
@@ -1268,6 +1413,7 @@ impl FabricClient {
                         _core: core,
                         rx: event_rx,
                         _heartbeat_alive: heartbeat_alive,
+                        sealing_keypair,
                     },
                 ))
             }

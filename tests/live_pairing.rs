@@ -147,16 +147,28 @@ async fn full_pairing_flow_via_the_sdk() {
         new_keypair.public_key_bytes().to_vec()
     );
     assert_eq!(notice.proposed_device_name, "SDK New Device");
+    // F7: a claim made through this SDK is now always v2 — the hub reserved
+    // a real device id at CLAIM time and relayed the sealing-key material
+    // verbatim on DPairClaim.
+    assert_eq!(
+        notice.new_device_id.len(),
+        36,
+        "device id is a real hub-minted uuid, reserved at CLAIM (F7)"
+    );
+    let sealing = notice
+        .sealing
+        .as_ref()
+        .expect("a pairing claimed through this SDK must carry F7 sealing-key material");
+    assert_eq!(sealing.x25519_pubkey.len(), 32);
+    assert_eq!(sealing.binding_sig.len(), 64);
+    assert!(sealing.created_at_ms > 0);
 
     let approved = existing
-        .pair_approve(
-            &initiated.pair_session_id,
-            &approver_keypair,
-            &notice.new_device_pubkey,
-        )
+        .pair_approve(&initiated.pair_session_id, &approver_keypair, &notice)
         .await
         .expect("approve");
     assert_eq!(approved.new_device_name, "SDK New Device");
+    assert_eq!(approved.new_device_id, notice.new_device_id);
 
     let outcome = pending
         .wait_for_result(Duration::from_secs(5))
@@ -169,6 +181,36 @@ async fn full_pairing_flow_via_the_sdk() {
     assert_eq!(creds.device_id, approved.new_device_id);
     assert_eq!(creds.account_id, account);
     assert!(!creds.bearer_token.is_empty());
+
+    // The real proof this pairing round-tripped a usable sealing key, not
+    // just a signature the hub happened to accept: the claiming device's
+    // returned `sealing_keypair` (never sent over the wire — only its
+    // public half was) has exactly the public key that was cross-signed
+    // and relayed to the approver above.
+    assert_eq!(
+        creds.sealing_keypair.public_key_bytes().to_vec(),
+        sealing.x25519_pubkey,
+        "PairCredentials.sealing_keypair must be the same key claimed on the wire"
+    );
+
+    // And the strongest layer reachable without a working fetch_roster
+    // (blocked — see tests/live_roster.rs's module docs, fact 1): the
+    // binding signature that actually crossed the wire in this real
+    // pairing (relayed DPairClaim → this notice) verifies under the
+    // production primitive a roster reader would use, against the real
+    // claiming device's real identity key.
+    let sealing_pubkey: [u8; 32] = sealing.x25519_pubkey.as_slice().try_into().unwrap();
+    let binding_sig: [u8; 64] = sealing.binding_sig.as_slice().try_into().unwrap();
+    fabric_kit::sealing::verify_sealing_key_cross_signature(
+        &new_keypair.public_key_bytes(),
+        &sealing_pubkey,
+        sealing.created_at_ms,
+        &binding_sig,
+    )
+    .expect(
+        "the sealing-key binding signature produced by a real pair_claim_over call, \
+         relayed verbatim by the hub, and read back via DPairClaim must verify",
+    );
 
     // The real proof: the issued credential actually works for a fresh
     // connection — the whole point of pairing is a device that can now

@@ -378,7 +378,6 @@ fn verify_sealing(
     let binding_sig: [u8; 64] = entry.sealing_binding_sig.as_slice().try_into().ok()?;
     verify_sealing_key_cross_signature(
         ed25519_pubkey,
-        &entry.device_id,
         &x25519_pubkey,
         entry.sealing_created_at_ms,
         &binding_sig,
@@ -472,8 +471,7 @@ mod tests {
                 .expect("material");
         let signature = root.sign(&material);
 
-        let binding_sig =
-            cross_sign_sealing_key(&identity, device_id, &x, SIGNED_AT_MS).expect("bind");
+        let binding_sig = cross_sign_sealing_key(&identity, &x, SIGNED_AT_MS);
 
         let entry = v1::RosterEntry {
             device_id: device_id.to_string(),
@@ -585,8 +583,7 @@ mod tests {
 
         // A perfectly valid sealing-key binding, correctly signed by the
         // device's own identity key.
-        let binding_sig =
-            cross_sign_sealing_key(&identity, "dev-a", &x, SIGNED_AT_MS).expect("bind");
+        let binding_sig = cross_sign_sealing_key(&identity, &x, SIGNED_AT_MS);
 
         let entry = v1::RosterEntry {
             device_id: "dev-a".to_string(),
@@ -818,8 +815,7 @@ mod tests {
         let material =
             crate::attestation::attestation_material_v2("dev-b", &ed, &x, SIGNED_AT_MS).unwrap();
         let signature = approver_identity.sign(&material);
-        let binding_sig =
-            cross_sign_sealing_key(&child_identity, "dev-b", &x, SIGNED_AT_MS).unwrap();
+        let binding_sig = cross_sign_sealing_key(&child_identity, &x, SIGNED_AT_MS);
         let child_entry = v1::RosterEntry {
             device_id: "dev-b".to_string(),
             ed25519_pubkey: ed.to_vec(),
@@ -855,8 +851,7 @@ mod tests {
         let material =
             crate::attestation::attestation_material_v2("dev-b", &ed, &x, SIGNED_AT_MS).unwrap();
         let signature = ghost_approver.sign(&material);
-        let binding_sig =
-            cross_sign_sealing_key(&child_identity, "dev-b", &x, SIGNED_AT_MS).unwrap();
+        let binding_sig = cross_sign_sealing_key(&child_identity, &x, SIGNED_AT_MS);
         let child_entry = v1::RosterEntry {
             device_id: "dev-b".to_string(),
             ed25519_pubkey: ed.to_vec(),

@@ -2,19 +2,19 @@
 //! keypairs, Ed25519 cross-signing between a device's identity key and its
 //! sealing key, and AEAD content encryption.
 //!
-//! ## Scope: primitives, nothing wired up to a live caller yet
+//! ## Scope
 //!
-//! Nothing in `client.rs`, `topic.rs`, or anywhere on the live
-//! envelope/publish/subscribe path calls into this module (directly, or via
-//! [`crate::content_key`]/[`crate::payload`] below). The byte-exact wire
-//! formats this module's primitives serve are now built on top of it:
-//! [`crate::content_key`] implements `ContentKeyGrant` (§5.7-§5.8) and
-//! [`crate::payload`] implements the `QRE1` ciphertext frame (§6.1-§6.3),
-//! both in `docs/encryption.md` (`quickring/quickring.me`). `SealedBlob`
-//! (§7.2) has no implementation yet. None of the three is consumed by a
-//! live wire caller — that needs the `qr.view`/publish-subscribe plumbing
-//! `client.rs` doesn't have yet — but the primitive layer this module owns
-//! is no longer the only thing "built but not wired."
+//! [`cross_sign_sealing_key`]/[`verify_sealing_key_cross_signature`] are now
+//! wired to a live caller: `client.rs`'s `pair_claim_over` mints a
+//! [`SealingKeypair`] and calls [`cross_sign_sealing_key`] at `TPair(CLAIM)`
+//! time, and `roster.rs`'s verifier calls
+//! [`verify_sealing_key_cross_signature`] when reading a served roster
+//! entry. The rest of this module — [`wrap_key`]/[`unwrap_key`],
+//! [`encrypt`]/[`decrypt`] — remains primitives serving
+//! [`crate::content_key`] (`ContentKeyGrant`, §5.7-§5.8) and
+//! [`crate::payload`] (the `QRE1` ciphertext frame, §6.1-§6.3), both in
+//! `docs/encryption.md` (`quickring/quickring.me`). `SealedBlob` (§7.2) has
+//! no implementation yet.
 //!
 //! `quickring/hub`'s `pairing.rs` already reserves storage for the *result*
 //! this module's [`cross_sign_sealing_key`] produces —
@@ -143,34 +143,52 @@ impl SealingKeypair {
     }
 }
 
-/// Sign `sealing_public_key` with a device's Ed25519 identity key, binding
-/// it to that identity and to `device_id` — `docs/encryption.md` §3.2's
-/// `qr-sealing-binding-v1` construction (Appendix A). Domain-separated on
-/// purpose: the existing F6 pairing attestation signs a bare 32-byte
-/// pubkey with no context string, which the doc calls out as a
+/// Sign `sealing_public_key` with a device's own Ed25519 identity key,
+/// binding it to that identity — `docs/encryption.md` §3.2's
+/// `qr-sealing-binding-v1` construction (Appendix A), **as corrected** by
+/// the 2026-08-18 security sign-off (`vault: wiki/decisions/
+/// 2026-08-18-security-signoff-e2e-round.md` §4): the signed material is
+/// `identity_public_key ‖ sealing_public_key ‖ created_at_ms`, and
+/// deliberately does **not** include `device_id`.
+///
+/// `device_id` was removed, not merely renamed: the claiming device does
+/// not have one at `TPair(CLAIM)` time (the hub mints it in response to
+/// this very message — see `hub/src/pairing.rs`'s `SealingClaim::from_wire`
+/// docs), so a binding that covered it could never be produced at keygen.
+/// The only property this self-binding needs to provide is *co-possession*
+/// — proof that one principal holds both keys — which is a statement about
+/// the two keys alone. The `device_id` ↔ keys linkage instead lives on the
+/// *approver's* v2 pairing attestation ([`crate::attestation::
+/// attestation_material_v2`]), which does cover it.
+///
+/// Domain-separated on purpose: the existing F6 pairing attestation signs a
+/// bare 32-byte pubkey with no context string, which the doc calls out as a
 /// cross-protocol hazard the moment a second 32-byte signature material
 /// exists in the system — this is that second material, so it does not
-/// repeat the omission.
+/// repeat the omission. No length prefix is needed: both covered fields are
+/// fixed-size (32 bytes each), so no two distinct `(identity, sealing)`
+/// pairs can produce the same message.
 ///
 /// The counterpart a verifier checks with is
 /// [`verify_sealing_key_cross_signature`].
 pub fn cross_sign_sealing_key(
     identity: &DeviceKeypair,
-    device_id: &str,
     sealing_public_key: &[u8; 32],
     created_at_ms: i64,
-) -> Result<[u8; 64], FabricError> {
-    let message = sealing_binding_message(device_id, sealing_public_key, created_at_ms)?;
-    Ok(identity.sign(&message))
+) -> [u8; 64] {
+    let message = sealing_binding_message(
+        &identity.public_key_bytes(),
+        sealing_public_key,
+        created_at_ms,
+    );
+    identity.sign(&message)
 }
 
 /// Verify a cross-signature produced by [`cross_sign_sealing_key`]. Rejects
-/// a tampered `device_id`, a tampered `sealing_public_key`, a tampered
-/// `created_at_ms`, or a signature from any key other than
-/// `identity_public_key`.
+/// a tampered `sealing_public_key`, a tampered `created_at_ms`, or a
+/// signature from any key other than `identity_public_key`.
 pub fn verify_sealing_key_cross_signature(
     identity_public_key: &[u8; 32],
-    device_id: &str,
     sealing_public_key: &[u8; 32],
     created_at_ms: i64,
     signature: &[u8; 64],
@@ -178,7 +196,7 @@ pub fn verify_sealing_key_cross_signature(
     let verifying_key = VerifyingKey::from_bytes(identity_public_key)
         .map_err(|e| FabricError::Protocol(format!("invalid identity public key: {e}")))?;
     let signature = Signature::from_bytes(signature);
-    let message = sealing_binding_message(device_id, sealing_public_key, created_at_ms)?;
+    let message = sealing_binding_message(identity_public_key, sealing_public_key, created_at_ms);
     verifying_key.verify(&message, &signature).map_err(|_| {
         FabricError::Protocol(
             "sealing key cross-signature does not verify against the given identity key".into(),
@@ -187,27 +205,19 @@ pub fn verify_sealing_key_cross_signature(
 }
 
 /// Build the exact `qr-sealing-binding-v1` signed material:
-/// `context ‖ 0x00 ‖ len16(device_id) ‖ device_id_utf8 ‖ sealing_public_key ‖ be64(created_at_ms)`.
+/// `context ‖ 0x00 ‖ identity_public_key ‖ sealing_public_key ‖ be64(created_at_ms)`.
 fn sealing_binding_message(
-    device_id: &str,
+    identity_public_key: &[u8; 32],
     sealing_public_key: &[u8; 32],
     created_at_ms: i64,
-) -> Result<Vec<u8>, FabricError> {
-    let device_id = device_id.as_bytes();
-    let device_id_len: u16 = device_id
-        .len()
-        .try_into()
-        .map_err(|_| FabricError::Protocol("device_id too long to length-prefix".into()))?;
-
-    let mut message =
-        Vec::with_capacity(SEALING_BINDING_CONTEXT.len() + 1 + 2 + device_id.len() + 32 + 8);
+) -> Vec<u8> {
+    let mut message = Vec::with_capacity(SEALING_BINDING_CONTEXT.len() + 1 + 32 + 32 + 8);
     message.extend_from_slice(SEALING_BINDING_CONTEXT);
     message.push(0x00);
-    message.extend_from_slice(&device_id_len.to_be_bytes());
-    message.extend_from_slice(device_id);
+    message.extend_from_slice(identity_public_key);
     message.extend_from_slice(sealing_public_key);
     message.extend_from_slice(&created_at_ms.to_be_bytes());
-    Ok(message)
+    message
 }
 
 /// A random 256-bit symmetric key — the unit [`encrypt`]/[`decrypt`] and
@@ -457,12 +467,10 @@ mod tests {
         let sealing = SealingKeypair::generate();
         let sealing_pk = sealing.public_key_bytes();
 
-        let sig = cross_sign_sealing_key(&identity, "dev-1", &sealing_pk, 1_755_300_000_000)
-            .expect("sign");
+        let sig = cross_sign_sealing_key(&identity, &sealing_pk, 1_755_300_000_000);
 
         verify_sealing_key_cross_signature(
             &identity.public_key_bytes(),
-            "dev-1",
             &sealing_pk,
             1_755_300_000_000,
             &sig,
@@ -474,37 +482,24 @@ mod tests {
     fn cross_signature_rejects_tampered_sealing_pubkey() {
         let identity = DeviceKeypair::generate();
         let sealing = SealingKeypair::generate();
-        let sig = cross_sign_sealing_key(&identity, "dev-1", &sealing.public_key_bytes(), 1)
-            .expect("sign");
+        let sig = cross_sign_sealing_key(&identity, &sealing.public_key_bytes(), 1);
 
         let mut tampered = sealing.public_key_bytes();
         tampered[0] ^= 0xFF;
 
-        verify_sealing_key_cross_signature(
-            &identity.public_key_bytes(),
-            "dev-1",
-            &tampered,
-            1,
-            &sig,
-        )
-        .expect_err("a tampered sealing public key must not verify");
+        verify_sealing_key_cross_signature(&identity.public_key_bytes(), &tampered, 1, &sig)
+            .expect_err("a tampered sealing public key must not verify");
     }
 
     #[test]
-    fn cross_signature_rejects_tampered_device_id() {
+    fn cross_signature_rejects_tampered_created_at_ms() {
         let identity = DeviceKeypair::generate();
         let sealing = SealingKeypair::generate();
         let sealing_pk = sealing.public_key_bytes();
-        let sig = cross_sign_sealing_key(&identity, "dev-1", &sealing_pk, 1).expect("sign");
+        let sig = cross_sign_sealing_key(&identity, &sealing_pk, 1);
 
-        verify_sealing_key_cross_signature(
-            &identity.public_key_bytes(),
-            "dev-2",
-            &sealing_pk,
-            1,
-            &sig,
-        )
-        .expect_err("a signature bound to a different device_id must not verify");
+        verify_sealing_key_cross_signature(&identity.public_key_bytes(), &sealing_pk, 2, &sig)
+            .expect_err("a signature bound to a different created_at_ms must not verify");
     }
 
     #[test]
@@ -514,16 +509,10 @@ mod tests {
         let sealing = SealingKeypair::generate();
         let sealing_pk = sealing.public_key_bytes();
 
-        let sig = cross_sign_sealing_key(&identity, "dev-1", &sealing_pk, 1).expect("sign");
+        let sig = cross_sign_sealing_key(&identity, &sealing_pk, 1);
 
-        verify_sealing_key_cross_signature(
-            &impostor.public_key_bytes(),
-            "dev-1",
-            &sealing_pk,
-            1,
-            &sig,
-        )
-        .expect_err("a signature from a different identity key must not verify");
+        verify_sealing_key_cross_signature(&impostor.public_key_bytes(), &sealing_pk, 1, &sig)
+            .expect_err("a signature from a different identity key must not verify");
     }
 
     #[test]

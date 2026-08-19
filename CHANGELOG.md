@@ -10,6 +10,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **QR-137 — `pair_claim`/`pair_approve` were sending empty F7 sealing-key
+  fields and signing only v1 attestation material, so no live-paired device
+  could ever be an E0 seal target.** `pair_claim`/`pair_claim_over` now mint
+  an X25519 [`SealingKeypair`] at `TPair(CLAIM)` time and cross-sign it with
+  the device's own identity key (`sealing::cross_sign_sealing_key`,
+  §3.2's `qr-sealing-binding-v1`); `pair_approve` now signs
+  `attestation::sign_attestation_v2` whenever the claim it is approving
+  carried a sealing key — which, through this SDK, every claim now does.
+  `PairCredentials` gained a `sealing_keypair` field so the claiming device
+  can persist and later use the key it minted (breaking: `PairCredentials`
+  no longer derives `Debug`/`Clone` — it hand-implements both, redacting
+  every secret field, since `SealingKeypair` deliberately implements
+  neither). `pair_approve`'s signature changed from taking a bare
+  `claimed_pubkey: &[u8]` to the full `&PairClaimNotice`, which now also
+  carries `new_device_id` and the relayed sealing material — both needed to
+  decide and build the correct (v1 or v2) attestation.
+  Also corrects `sealing::cross_sign_sealing_key`'s signed material per the
+  2026-08-18 security sign-off §4 ruling: it now binds
+  `identity_pubkey ‖ sealing_pubkey ‖ created_at_ms` and drops `device_id`
+  (which the claiming device cannot have at `TPair(CLAIM)` time — the hub
+  mints it in response to that very message). Proven live against a real
+  hub: `tests/live_pairing.rs`'s `full_pairing_flow_via_the_sdk` pairs a
+  real device and verifies the wire-relayed binding signature under
+  `sealing::verify_sealing_key_cross_signature`.
+
 - **QR-53 — `pair_claim_over` had no heartbeat, so a claimed pairing session
   could be idle-closed by the hub before a human approved it.** Confirmed
   live 2026-08-14 against production (`dlockamy@gmail.com`'s account): the
