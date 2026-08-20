@@ -110,3 +110,28 @@ async fn unauthorized_publish_surfaces_hub_error() {
         other => panic!("expected Hub error, got {other:?}"),
     }
 }
+
+/// Version/Diagnostics debug surface (QR — DJ-requested, 2026-08-20):
+/// `RVersion.server_version` (additive field 4, not yet ratified by
+/// messaging-architect) round-trips end to end against a REAL hub — not
+/// just the in-process mock in `src/client.rs`'s unit tests. Only
+/// meaningful against a hub built from a branch that sends the field; an
+/// older/unmodified hub is expected to leave `server_version` empty, which
+/// this test cannot tell apart from "hub reachable but doesn't stamp the
+/// field yet" — see this PR's description for how it was actually verified
+/// against a hub image rebuilt from this change.
+#[tokio::test]
+async fn session_reports_negotiated_version_facts_from_a_live_hub() {
+    let a = require_hub!("sdk-version-a");
+    let session = a.session();
+
+    assert_eq!(
+        session.negotiated_protocol_version,
+        fabric_kit::PROTOCOL_VERSION
+    );
+    assert!(session.max_envelope_size > 0);
+    eprintln!(
+        "live hub server_version = {:?} (empty is expected/valid on a hub that predates field 4)",
+        session.server_version
+    );
+}
