@@ -143,6 +143,15 @@ message RVersion {
   // clients that hold no device key ignore it. No new round trip — RVersion
   // already precedes THello.
   bytes hello_challenge = 3;
+
+  // Hub build/version string (additive; QR — Version/Diagnostics debug
+  // surface, not yet ratified by messaging-architect — see PR description).
+  // Informational only: never used for negotiation or gating — only
+  // `version` (field 1) governs interoperability, and it is not covered by
+  // any authenticated/signed data. Empty on a hub that predates this field;
+  // clients MUST render that as "unknown", not treat it as malformed.
+  // Format is the hub's own choice (e.g. "0.1.0+<shortsha>").
+  string server_version = 4;
 }
 
 message THello {

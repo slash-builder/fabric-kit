@@ -30,7 +30,7 @@ pub mod transport;
 pub use client::{
     ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient, PairApproved, PairClaimNotice,
     PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome, PendingPairing, PublishReceipt,
-    SessionInfo, Subscription, WireDirection, WireEvent, WireTap,
+    SessionInfo, Subscription, WireDirection, WireEvent, WireTap, PROTOCOL_VERSION,
 };
 // E1 (`dlockamy/vault: wiki/coordination/claude.md` — content-key
 // delegation + payload encryption primitives) — `ContentKeyGrant` (§5.7,

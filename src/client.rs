@@ -37,6 +37,21 @@ pub struct SessionInfo {
     pub server_time_ms: i64,
     /// The account's other devices, from the RHello presence digest.
     pub devices: Vec<DevicePresenceInfo>,
+    /// The protocol version negotiated at `RVersion` (Version/Diagnostics
+    /// debug surface). Always equal to [`PROTOCOL_VERSION`] on a successful
+    /// connect — an unsupported hub version fails the handshake before a
+    /// `Session` exists — captured here rather than re-derived from the
+    /// constant so a future client speaking more than one dialect can't
+    /// silently diverge from what it actually negotiated.
+    pub negotiated_protocol_version: String,
+    /// The envelope-size ceiling the hub negotiated (`RVersion.
+    /// max_envelope_size`) — `min(client offer, server limit)`.
+    pub max_envelope_size: u32,
+    /// The hub's own build/version string (`RVersion.server_version`,
+    /// additive field 4 — not yet ratified by messaging-architect, see
+    /// `proto/VENDORED.md`'s 2026-08-20 deviation note). Empty on a hub
+    /// that predates this field; treat empty as "unknown", not malformed.
+    pub server_version: String,
 }
 
 #[derive(Debug, Clone)]
@@ -716,8 +731,10 @@ impl FabricClient {
                 max_envelope_size: 0,
             }))
             .await?;
-        let hello_challenge = match body {
-            v1::envelope::Body::RVersion(v) if v.version == PROTOCOL_VERSION => v.hello_challenge,
+        let (hello_challenge, negotiated_max_envelope_size, server_version) = match body {
+            v1::envelope::Body::RVersion(v) if v.version == PROTOCOL_VERSION => {
+                (v.hello_challenge, v.max_envelope_size, v.server_version)
+            }
             v1::envelope::Body::RVersion(v) => {
                 return Err(FabricError::Protocol(format!(
                     "hub speaks unsupported version {}",
@@ -777,6 +794,9 @@ impl FabricClient {
                         last_seen_ms: d.last_seen_ms,
                     })
                     .collect(),
+                negotiated_protocol_version: PROTOCOL_VERSION.to_string(),
+                max_envelope_size: negotiated_max_envelope_size,
+                server_version,
             },
             other => {
                 return Err(FabricError::Protocol(format!(
@@ -1719,6 +1739,7 @@ mod tests {
                                 version: PROTOCOL_VERSION.to_string(),
                                 max_envelope_size: 1024 * 1024,
                                 hello_challenge: Vec::new(),
+                                server_version: "mock-hub-test".to_string(),
                             }),
                         );
                         let _ = hub_out_tx.send(r).await;
@@ -1829,6 +1850,19 @@ mod tests {
             .expect("connect")
     }
 
+    /// Version/Diagnostics debug surface (QR — DJ-requested, 2026-08-20):
+    /// `SessionInfo` must surface exactly what `RVersion` sent, not the
+    /// client's own compiled-in constants — proves the client reads the
+    /// wire values rather than assuming them.
+    #[tokio::test]
+    async fn session_info_captures_negotiated_version_facts_from_rversion() {
+        let client = mock_client(false).await;
+        let session = client.session();
+        assert_eq!(session.negotiated_protocol_version, PROTOCOL_VERSION);
+        assert_eq!(session.max_envelope_size, 1024 * 1024);
+        assert_eq!(session.server_version, "mock-hub-test");
+    }
+
     /// A minimal hub that issues a `hello_challenge` in `RVersion`, then, on
     /// `THello`, reports back (over `report`) the challenge it issued and the
     /// `device_key_signature` the client sent — so a test can verify the
@@ -1851,6 +1885,7 @@ mod tests {
                                 version: PROTOCOL_VERSION.to_string(),
                                 max_envelope_size: 1024 * 1024,
                                 hello_challenge: challenge.clone(),
+                                server_version: "mock-hub-test".to_string(),
                             }),
                         );
                         let _ = hub_out_tx.send(r).await;
@@ -2037,6 +2072,7 @@ mod tests {
                                 version: PROTOCOL_VERSION.to_string(),
                                 max_envelope_size: 1024 * 1024,
                                 hello_challenge: Vec::new(),
+                                server_version: "mock-hub-test".to_string(),
                             }),
                         );
                         let _ = hub_out_tx.send(r).await;

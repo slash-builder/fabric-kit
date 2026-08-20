@@ -50,3 +50,17 @@ standard, never fork it here.
   real tag once a new `v1`-line tag is cut on `quickring.me`**; until then
   this file is ahead of the documented pin by D3 plus those two
   already-landed-but-unvendored items.
+- **Deviation, 2026-08-20:** `RVersion.server_version` (field 4) was added
+  directly to this vendored copy — NOT yet proposed to `quickring.me`,
+  and NOT brought forward from any upstream work (unlike the deviation
+  above). Added for the Courier Version/Diagnostics debugging screen
+  (DJ-requested, 2026-08-20) so a client can surface the hub's build
+  string over the existing `RVersion` handshake message — additive
+  singular string, zero envelope-shape change, default-empty on peers
+  that don't send it. **Not ratified** — messaging-architect owns the
+  `RVersion` wire contract per the QR-142 precedent (`dlockamy/vault:
+  wiki/decisions/qr-142-keys-wire-ruling.md`) and must sign off before
+  this is proposed to `quickring.me` proper. Flagged prominently in the
+  PR that introduced this; matching deviation note added to `quickring/
+  hub`'s own vendored copy so both sides of the wire agree. If not
+  ratified as written, revert this field rather than leaving it to drift.
