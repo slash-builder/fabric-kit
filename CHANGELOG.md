@@ -10,6 +10,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **QR-141 — `publish_encrypted` gated on a `qr.view/*` topic prefix that
+  `quickring/hub`'s own topic grammar (`hub/src/topic.rs`) does not
+  recognize, so every E1 publish through this SDK failed `TOPIC_INVALID`
+  against a real hub, live-confirmed.** The gate was also mislabelled as
+  "P22" — P22 is only the unconditional `qr.seal/box` `payload_type`
+  sentinel stamp, which is unchanged and correct. Per messaging-architect's
+  ruling (`dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`): E1
+  sealing is payload-layer and topic-orthogonal, so `publish_encrypted` now
+  performs no topic validation of its own — a sealed frame rides any topic
+  the hub's own grammar accepts (`account/<id>/{broadcast,feed,device/<dev>}`,
+  `dm/<a>/<b>`), and the hub remains the sole topic validator. Breaking:
+  `publish_encrypted` no longer returns `FabricError::Protocol` for a
+  non-`qr.view/*` topic (it now attempts the publish and surfaces whatever
+  the hub itself decides, same as `publish`). Proven live:
+  `tests/live_e1.rs`'s `e0_then_e1_round_trip_over_the_live_hub` now
+  exercises the real, high-level `publish_encrypted` → `decrypt_if_sealed`
+  path end to end between two independently connected devices over a real
+  hub (previously it could only prove the lower-level primitives, since the
+  high-level entry point could not reach the wire at all).
+
 - **QR-137 — `pair_claim`/`pair_approve` were sending empty F7 sealing-key
   fields and signing only v1 attestation material, so no live-paired device
   could ever be an E0 seal target.** `pair_claim`/`pair_claim_over` now mint

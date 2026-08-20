@@ -22,34 +22,35 @@
 //! than a shared `tests/common` module, so this follows the same,
 //! already-established convention rather than introducing a new one).
 //!
-//! ## Boundary finding: `publish_encrypted` cannot reach a real hub today
+//! ## History: the `qr.view/*` gate (found here, fixed by ruling)
 //!
-//! `FabricClient::publish_encrypted` (`src/client.rs`) unconditionally
-//! requires its topic to start with `qr.view/` (P22). `quickring/hub`'s own
-//! topic grammar (`src/topic.rs`, confirmed by reading it and by grepping
-//! the entire hub repo for `qr.view` — zero hits outside comments) parses
-//! **only** `account/<id>/{broadcast,feed,device/<dev>}` and `dm/<a>/<b>`;
-//! anything else, including every `qr.view/...` string, is `TOPIC_INVALID`
-//! (wire code 20). There is no topic string that satisfies both
-//! `publish_encrypted`'s own client-side gate and the hub's server-side
-//! parser at the same time — confirmed live below
-//! (`the_sdks_own_e1_publish_entry_point_cannot_reach_a_real_hub_today`),
-//! not guessed. `qr.view/*` is a fabric-kit-side naming convention that was
-//! never actually implemented hub-side; this is a real, structural
-//! SDK↔hub incompatibility in the E1 *entry point* specifically, separate
-//! from (and not fixed by) the E1 crypto itself, which works correctly —
-//! see below. Feature code is out of scope for this fix, so this is
-//! reported, not patched around: the tests that follow prove the real E1
-//! wire path using the exact same lower-level production primitives
-//! `publish_encrypted`/`decrypt_if_sealed` are built from
-//! (`payload::encode_frame`, the P22 sentinel set explicitly, the real
-//! `FabricClient::publish`/`Subscription::decrypt_if_sealed`), over a topic
-//! the hub actually accepts.
+//! This file originally found that `FabricClient::publish_encrypted`
+//! (`src/client.rs`) unconditionally required its topic to start with
+//! `qr.view/` and mislabelled that as "P22", while `quickring/hub`'s own
+//! topic grammar (`src/topic.rs`) recognizes only
+//! `account/<id>/{broadcast,feed,device/<dev>}` and `dm/<a>/<b>` — `qr.view`
+//! appears nowhere in the hub. Every `publish_encrypted` call therefore
+//! failed `TOPIC_INVALID` (wire code 20) against a real hub, live-confirmed.
+//!
+//! messaging-architect ruled on it
+//! (`dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`): E1
+//! sealing is a **payload-layer** property, orthogonal to topic — a sealed
+//! frame rides any topic the hub's own grammar accepts, identified by the
+//! `qr.seal/box` `payload_type` sentinel (the *actual* content of P22), not
+//! by a topic-name prefix. The `qr.view/*` allow-list was a namespace
+//! conflation (`qr.view/*` is a gateway op-set `payload_type` family,
+//! §5.6/§8, never a hub topic) and has been deleted from
+//! `publish_encrypted` — no replacement allow-list, no deny-list, no
+//! client-side topic validation at all; the hub is the sole topic
+//! validator, same as every other publish. What follows now proves the
+//! real, fixed, **high-level** E1 API (`publish_encrypted` →
+//! `decrypt_if_sealed`) end to end over the live hub, not a lower-level
+//! workaround around a bug in it.
 
 use std::time::Duration;
 
 use fabric_kit::sealing::SymmetricKey;
-use fabric_kit::{payload, DeviceKeypair, FabricClient, FabricError};
+use fabric_kit::{DeviceKeypair, FabricClient};
 use fabric_kit::{HouseholdContentKey, SealRequest};
 
 fn hub_url() -> String {
@@ -237,9 +238,12 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
 /// paired device's own connection (E0, already proven in
 /// `tests/live_roster.rs`, reused here to get a real content key onto two
 /// real, independently connected devices) → publish an encrypted delivery
-/// from one connection and decrypt it on the other (E1), over the real
-/// hub, with binary-unsafe plaintext. This is the last unverified claim in
-/// the E2E gate.
+/// from one connection via the real `publish_encrypted` and decrypt it on
+/// the other via the real `Subscription::decrypt_if_sealed` (E1), over the
+/// real hub, with binary-unsafe plaintext. This is the last unverified
+/// claim in the E2E gate, and — per the messaging-architect ruling (see
+/// module docs) — now exercises the actual high-level SDK API a caller
+/// would use, not a lower-level stand-in for it.
 #[tokio::test]
 async fn e0_then_e1_round_trip_over_the_live_hub() {
     require_hub!("e1-setup-probe");
@@ -308,39 +312,25 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
         .expect("reconnect as device-0");
     let account = device_a.session().account_id.clone();
 
-    // --- Boundary finding, asserted precisely (see module docs) ---
-    let doomed_topic = format!("qr.view/{account}/messages");
-    let publish_encrypted_result = device_b
-        .publish_encrypted(&doomed_topic, &key_for_device_b, key_id, b"never reaches the wire")
-        .await;
-    match publish_encrypted_result {
-        Err(FabricError::Hub { code, ref message }) => {
-            assert_eq!(
-                code, 20, // TOPIC_INVALID
-                "expected TOPIC_INVALID, got code {code} ({message})"
-            );
-        }
-        other => panic!(
-            "publish_encrypted's failure mode against the live hub changed since this \
-             was last verified — was Hub{{code: 20 (TOPIC_INVALID), message: \"topic \
-             rejected\"}}. Got {other:?}. If the hub now accepts qr.view/* topics, this \
-             file's module-doc boundary finding is stale and publish_encrypted itself \
-             (not just the lower-level primitives below) should be exercised directly."
-        ),
-    }
-
-    // --- E1, live: the same production primitives publish_encrypted/
-    // decrypt_if_sealed are built from, over a topic the hub actually
-    // accepts. ---
+    // --- E1, live, via the HIGH-LEVEL API: publish_encrypted -> decrypt_if_sealed ---
+    //
+    // Per the messaging-architect ruling (module docs): sealed frames ride
+    // any ordinary hub topic — no qr.view/* gate, no client-side topic
+    // validation of any kind. `account/<id>/broadcast` is an entirely
+    // ordinary content topic, and is exactly the kind of topic §6.5
+    // describes as carrying E1 content once it's live for a household.
     let topic = format!("account/{account}/broadcast");
-    let mut sub_a = device_a.subscribe(&topic).await.expect("subscribe (connection A)");
+    let mut sub_a = device_a
+        .subscribe(&topic)
+        .await
+        .expect("subscribe (connection A)");
 
     // Binary-unsafe plaintext: invalid UTF-8 byte sequences mixed with
     // ASCII, matching tests/e1_encrypted_messaging.rs's in-memory coverage.
     // rustc's own `invalid_from_utf8` lint already confirms statically that
     // this exact literal is not valid UTF-8 (allowed below rather than
     // relying on that lint, since the point is to assert the runtime
-    // property `payload::encode_frame`/`decode_frame` actually care about).
+    // property publish_encrypted/decrypt_if_sealed actually care about).
     let plaintext: &[u8] = &[0x00, 0x01, 0xFF, 0xFE, 0x80, 0xBF, b'h', b'i', b'!'];
     #[allow(invalid_from_utf8)]
     let plaintext_is_invalid_utf8 = std::str::from_utf8(plaintext).is_err();
@@ -349,51 +339,58 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
         "fixture must actually be invalid UTF-8 to prove the binary-unsafe claim"
     );
 
-    let frame = payload::encode_frame(
-        &key_for_device_b,
-        key_id,
-        &topic,
-        &device_b.session().device_id,
-        plaintext,
-    )
-    .expect("encode_frame (the same primitive publish_encrypted uses internally)");
-
-    // The P22 sentinel, set explicitly here (publish_encrypted sets it
-    // unconditionally and identically — see src/client.rs).
+    // Connection B publishes via the real, high-level publish_encrypted --
+    // this is the call this file originally found always failed
+    // TOPIC_INVALID against a real hub; it must now succeed.
     let receipt = device_b
-        .publish(&topic, frame.clone(), Some("qr.seal/box".to_string()))
+        .publish_encrypted(&topic, &key_for_device_b, key_id, plaintext)
         .await
-        .expect("publish the sealed frame");
+        .expect(
+            "publish_encrypted must succeed on an ordinary hub topic now that the \
+             qr.view/* gate is gone (messaging-architect ruling)",
+        );
 
     let delivery = tokio::time::timeout(Duration::from_secs(3), sub_a.next())
         .await
         .expect("delivery in time")
         .expect("stream open");
 
-    // --- Wire observations ---
+    // --- Wire observations. publish_encrypted doesn't hand the caller its
+    // internally-built frame back, so these are inferred from the received
+    // Delivery rather than compared against a locally-built copy (the QRE1
+    // nonce is fresh per call — see tests/e1_encrypted_messaging.rs's
+    // test_e1_nonce_uniqueness — so a second, independently-built frame
+    // would not be byte-identical to this one anyway; frame *size* is
+    // still exactly determined by the format). ---
     assert_eq!(delivery.message_id, receipt.message_id);
     assert_eq!(
         delivery.payload_type.as_deref(),
         Some("qr.seal/box"),
-        "P22 sentinel must be relayed verbatim by the hub"
+        "P22 sentinel must be relayed verbatim by the hub -- this is the entire, \
+         correct content of P22 (the topic gate this docstring used to misattribute \
+         to P22 is gone; see src/client.rs and the ruling)"
     );
     assert_eq!(
-        delivery.payload, frame,
-        "the hub must relay the sealed payload byte-identically (opaque relay) — \
-         frame was {} bytes (52-byte header + {}-byte plaintext + 16-byte tag)",
-        frame.len(),
+        delivery.payload.len(),
+        52 + plaintext.len() + 16,
+        "QRE1 frame size on the wire: 52-byte header + {}-byte plaintext + 16-byte \
+         Poly1305 tag",
         plaintext.len()
     );
-    assert_eq!(delivery.payload.len(), frame.len());
     assert_eq!(delivery.sender_device_id, paired.creds.device_id);
 
-    // --- Real decrypt, real key, real wire delivery ---
+    // --- The high-level receive path: Subscription::decrypt_if_sealed,
+    // over a real wire delivery produced by the real publish_encrypted. ---
     let decrypted = sub_a
         .decrypt_if_sealed(delivery.clone(), &key_for_device0)
-        .expect("decrypt with the real content key over the real wire delivery");
+        .expect(
+            "decrypt_if_sealed must recover the plaintext publish_encrypted sealed, \
+             over the live hub",
+        );
     assert_eq!(
         decrypted.payload, plaintext,
-        "byte-identical plaintext recovery, including invalid-UTF-8 bytes, over the live hub"
+        "byte-identical plaintext recovery, including invalid-UTF-8 bytes, over the live \
+         hub, through the full high-level publish_encrypted -> decrypt_if_sealed path"
     );
 
     // --- Wrong key fails cleanly ---
@@ -415,7 +412,8 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
     // decrypt_if_sealed does not check that the Delivery it's given
     // actually originated from `self` — which is exactly what makes this
     // cheaply assertable live: no second publish, no second hub round
-    // trip beyond the extra subscribe.
+    // trip beyond the extra subscribe. This binding is unaffected by the
+    // topic-gate fix above: it was, and remains, real.
     let other_topic = format!("account/{account}/feed");
     let sub_other = device_a
         .subscribe(&other_topic)
@@ -429,4 +427,53 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
          in-memory tests/e1_encrypted_messaging.rs::test_e1_topic_binding already proves \
          for the frame format itself"
     );
+}
+
+/// Regression for the messaging-architect ruling's own qa-engineer routing
+/// note (`dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`):
+/// `publish_encrypted` succeeds — and stamps the P22 sentinel — on every
+/// hub topic family reachable with a single dev-token account:
+/// `account/<id>/broadcast`, `account/<id>/feed`, and the targeted
+/// `account/<id>/device/<dev>` (any device on the account may
+/// target-publish to another, per `hub/src/topic.rs`'s `can_publish` —
+/// only the *listening* side is restricted to the named device). `dm/<a>/
+/// <b>` needs a second, distinct account id (its two components are
+/// account ids, not device ids — `hub/src/topic.rs`) and is not covered
+/// here; the dev/staging environment this suite runs against has exactly
+/// one (`acct-dev`).
+#[tokio::test]
+async fn publish_encrypted_succeeds_on_every_reachable_hub_topic_family() {
+    let a = require_hub!("e1-topics-a");
+    let b = require_hub!("e1-topics-b");
+    let account = a.session().account_id.clone();
+    assert_eq!(account, b.session().account_id);
+
+    let key = SymmetricKey([0x5Au8; 32]);
+    let key_id = [0x5Bu8; 16];
+
+    for topic in [
+        format!("account/{account}/broadcast"),
+        format!("account/{account}/feed"),
+        format!("account/{account}/device/e1-topics-b"),
+    ] {
+        let mut sub = b
+            .subscribe(&topic)
+            .await
+            .unwrap_or_else(|e| panic!("subscribe to {topic}: {e}"));
+        let receipt = a
+            .publish_encrypted(&topic, &key, key_id, b"topic family regression")
+            .await
+            .unwrap_or_else(|e| panic!("publish_encrypted on {topic} must succeed: {e}"));
+
+        let delivery = tokio::time::timeout(Duration::from_secs(3), sub.next())
+            .await
+            .unwrap_or_else(|_| panic!("delivery in time on {topic}"))
+            .unwrap_or_else(|| panic!("stream open on {topic}"));
+        assert_eq!(delivery.message_id, receipt.message_id, "topic {topic}");
+        assert_eq!(
+            delivery.payload_type.as_deref(),
+            Some("qr.seal/box"),
+            "P22 sentinel on topic {topic}"
+        );
+    }
 }

@@ -860,7 +860,8 @@ impl FabricClient {
         }
     }
 
-    /// Encrypt plaintext with household content key and publish to qr.view/* topic (E1).
+    /// Encrypt plaintext with the household content key and publish it, sealed,
+    /// to an ordinary hub topic (E1).
     ///
     /// This is the end-to-end encryption primitive: plaintext is encrypted with
     /// the household's content key, and the ciphertext is published with a constant
@@ -868,7 +869,22 @@ impl FabricClient {
     ///
     /// # Arguments
     ///
-    /// * `topic` - Must start with `qr.view/` (enforced per P22)
+    /// * `topic` - Any topic valid under the hub's own grammar
+    ///   (`account/<id>/{broadcast,feed,device/<dev>}`, `dm/<a>/<b>` —
+    ///   `hub/src/topic.rs`, `protocol.md`). E1 sealing is a payload-layer
+    ///   property, orthogonal to topic (`encryption.md` §6.4 "Zero envelope
+    ///   change", §6.5): there is no separate "sealed topic" namespace, and
+    ///   this SDK does not invent one. The hub is the sole topic validator —
+    ///   an invalid or unauthorized topic surfaces as its own
+    ///   `TOPIC_INVALID`/`TOPIC_UNAUTHORIZED` error, same as [`publish`](Self::publish).
+    ///   (messaging-architect ruling 2026-08-19,
+    ///   `dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`: a
+    ///   prior `qr.view/*` client-side allow-list here was a namespace
+    ///   conflation — `qr.view/*` is a gateway op-set `payload_type` family
+    ///   (§5.6/§8), never a hub topic — and mislabelled as "P22", which is
+    ///   actually just the sentinel stamp below. That gate made every E1
+    ///   publish through this SDK fail `TOPIC_INVALID` against a real hub;
+    ///   it has been removed, not narrowed.)
     /// * `content_key` - Household content key (unwrapped from sealed copy via E0)
     /// * `key_id` - Key identifier (16 CSPRNG bytes, same as used in seal_to_devices)
     /// * `plaintext` - Plaintext to encrypt
@@ -877,14 +893,17 @@ impl FabricClient {
     ///
     /// - **P22:** Outer `payload_type` is ALWAYS `"qr.seal/box"` (constant sentinel).
     ///   Application code cannot override this. The real type is inside ciphertext.
+    ///   This is the entire content of P22 — it is a `payload_type` invariant,
+    ///   not a topic boundary.
     /// - **P11:** Caller is responsible for checking KEY_PENDING state before calling.
     ///
     /// # Errors
     ///
     /// Returns `FabricError` if:
-    /// - Topic does not start with `qr.view/` (security boundary)
     /// - Encryption fails
-    /// - Publish fails
+    /// - The hub rejects the topic or the publish (e.g. `TOPIC_INVALID`,
+    ///   `TOPIC_UNAUTHORIZED`) — this SDK performs no topic validation of its
+    ///   own; the hub is the sole judge, per the ruling above.
     pub async fn publish_encrypted(
         &self,
         topic: &str,
@@ -892,13 +911,6 @@ impl FabricClient {
         key_id: [u8; 16],
         plaintext: &[u8],
     ) -> Result<PublishReceipt, FabricError> {
-        // P22: Enforce qr.view/* boundary
-        if !topic.starts_with("qr.view/") {
-            return Err(FabricError::Protocol(
-                "publish_encrypted requires qr.view/* topic (P22)".into(),
-            ));
-        }
-
         // E1: Encrypt plaintext using payload framing (QRE1 §6.1)
         let encrypted_frame = crate::payload::encode_frame(
             content_key,
