@@ -190,6 +190,22 @@ async fn seed_device_key(account: &str, device_id: &str, pubkey: &[u8]) {
 /// directly (`pairing::device_pubkey(.., DEVICE_ZERO_ID)`), not through
 /// roster-set membership, so no other write is needed for device-0 to
 /// resolve correctly.
+/// Serializes the tests in this binary. Every test here re-seeds the SAME
+/// `acct-dev` device-0 root key (DEL + SET) — run in parallel (cargo test's
+/// default, and what CI does), concurrent tests clobber each other's
+/// device-0 keypair mid-pairing and `pair_approve` fails hub-side with
+/// code 42 "approval signature did not verify" (observed as
+/// different-tests-fail-each-run in CI builds #21/#23). A tokio mutex is
+/// used so holding the guard across `.await` is sound.
+static SERIAL: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+async fn serial_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 async fn seed_device_zero_root(account: &str) -> DeviceKeypair {
     let client = redis::Client::open(redis_url()).expect("redis client");
     let mut conn = client
@@ -314,6 +330,7 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
 /// chain.
 #[tokio::test]
 async fn roster_read_after_v2_pairing() {
+    let _serial = serial_guard().await;
     require_hub!("roster-read-probe");
     require_redis!();
 
@@ -440,6 +457,7 @@ async fn roster_read_after_v2_pairing() {
 /// it).
 #[tokio::test]
 async fn signature_reconstruction_from_entry_fields() {
+    let _serial = serial_guard().await;
     require_hub!("roster-tamper-probe");
     require_redis!();
 
@@ -583,6 +601,7 @@ async fn signature_reconstruction_from_entry_fields() {
 /// half any more. See doc comments inline for what each assertion proves.
 #[tokio::test]
 async fn fetch_before_wrap_enforced() {
+    let _serial = serial_guard().await;
     require_hub!("roster-wrap-probe");
     require_redis!();
 
