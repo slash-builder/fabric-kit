@@ -84,6 +84,23 @@ pub use payload::{decode_frame, encode_frame};
 /// Crate version, sourced from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The short git commit sha this build was compiled from, when the build
+/// pipeline set the `GIT_SHA` environment variable at compile time
+/// (`option_env!`, not `env!` — unlike [`VERSION`], which is always present
+/// via Cargo, `GIT_SHA` is only set by CI; a local `cargo build` must not
+/// fail to compile just because it's unset). Mirrors [`VERSION`]'s
+/// "sourced from build metadata" shape. Falls back to `"unknown"` so a
+/// diagnostics surface always has a value to show rather than an empty
+/// string or a build error — GIT_SHA injection itself is wired separately
+/// (devops, CI).
+///
+/// DJ-requested, 2026-08-20 — Courier's Version/Diagnostics screen shows
+/// this as the "Hearth SDK commit" row via the FRB wrapper in
+/// `courier/rust/src/api/courier.rs`.
+pub fn fabric_kit_git_sha() -> &'static str {
+    option_env!("GIT_SHA").unwrap_or("unknown")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +108,12 @@ mod tests {
     #[test]
     fn version_is_set() {
         assert!(!VERSION.is_empty());
+    }
+
+    #[test]
+    fn git_sha_falls_back_to_unknown_when_unset() {
+        // This crate's own test build never sets GIT_SHA, so this exercises
+        // the real fallback path, not a mocked one.
+        assert_eq!(fabric_kit_git_sha(), "unknown");
     }
 }
