@@ -118,10 +118,10 @@ mod tests {
         );
 
         // Both must decrypt correctly
-        let decrypted1 = decode_frame(&frame1, &key, topic, sender_device_id)
-            .expect("first decrypt succeeded");
-        let decrypted2 = decode_frame(&frame2, &key, topic, sender_device_id)
-            .expect("second decrypt succeeded");
+        let decrypted1 =
+            decode_frame(&frame1, &key, topic, sender_device_id).expect("first decrypt succeeded");
+        let decrypted2 =
+            decode_frame(&frame2, &key, topic, sender_device_id).expect("second decrypt succeeded");
 
         assert_eq!(decrypted1, plaintext1);
         assert_eq!(decrypted2, plaintext2);
@@ -142,11 +142,14 @@ mod tests {
         let frame = encode_frame(&key, key_id, topic, sender_device_id, &binary_payload)
             .expect("encode binary succeeded");
 
-        let decrypted = decode_frame(&frame, &key, topic, sender_device_id)
-            .expect("decrypt binary succeeded");
+        let decrypted =
+            decode_frame(&frame, &key, topic, sender_device_id).expect("decrypt binary succeeded");
 
         // Must be byte-identical (not corrupted by UTF-8 handling)
-        assert_eq!(decrypted, binary_payload, "binary payload must round-trip identically");
+        assert_eq!(
+            decrypted, binary_payload,
+            "binary payload must round-trip identically"
+        );
     }
 
     /// Test header size: verify 52-byte fixed header + variable ciphertext
@@ -170,6 +173,10 @@ mod tests {
         );
 
         // For 4-byte plaintext: expected 52 + 4 + 16 = 72
-        assert_eq!(frame.len(), 72, "frame size must match header + plaintext + tag");
+        assert_eq!(
+            frame.len(),
+            72,
+            "frame size must match header + plaintext + tag"
+        );
     }
 }

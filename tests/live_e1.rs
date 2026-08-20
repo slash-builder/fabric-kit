@@ -256,7 +256,10 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
         .await
         .expect("reconnect to fetch roster");
     let fetched = reader
-        .fetch_roster(&[paired.creds.device_id.clone()], &paired.device0_pubkey)
+        .fetch_roster(
+            std::slice::from_ref(&paired.creds.device_id),
+            &paired.device0_pubkey,
+        )
         .await
         .expect("fetch_roster");
     assert_eq!(fetched.entries.len(), 1, "entries: {:?}", fetched.entries);
