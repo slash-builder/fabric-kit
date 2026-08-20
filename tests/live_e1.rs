@@ -142,6 +142,19 @@ async fn seed_device_key(account: &str, device_id: &str, pubkey: &[u8]) {
 /// `qr:devicekey:<account>:device-0` key hub's
 /// `pairing::register_device_key_if_absent` writes, to install a keypair
 /// this test generated and fully controls).
+/// Serializes the tests in this binary — same rationale as
+/// `live_roster.rs`: every test re-seeds the same `acct-dev` device-0 root
+/// (DEL + SET), so parallel execution (cargo test's default) races the
+/// seed and breaks `pair_approve` hub-side (code 42).
+static SERIAL: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+async fn serial_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 async fn seed_device_zero_root(account: &str) -> DeviceKeypair {
     let client = redis::Client::open(redis_url()).expect("redis client");
     let mut conn = client
@@ -246,6 +259,7 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
 /// would use, not a lower-level stand-in for it.
 #[tokio::test]
 async fn e0_then_e1_round_trip_over_the_live_hub() {
+    let _serial = serial_guard().await;
     require_hub!("e1-setup-probe");
     require_redis!();
 
@@ -446,6 +460,7 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
 /// one (`acct-dev`).
 #[tokio::test]
 async fn publish_encrypted_succeeds_on_every_reachable_hub_topic_family() {
+    let _serial = serial_guard().await;
     let a = require_hub!("e1-topics-a");
     let b = require_hub!("e1-topics-b");
     let account = a.session().account_id.clone();
