@@ -145,7 +145,7 @@ pub fn seal_to_devices(request: SealRequest) -> Result<SealResult, FabricError> 
             &info,
             b"", // aad: empty
         )
-            .map_err(|_| FabricError::InvalidSealing)?;
+        .map_err(|_| FabricError::InvalidSealing)?;
 
         // Combine encapsulated key + ciphertext into a single HPKE blob
         // Format: 32-byte enc || variable-length ciphertext
@@ -165,7 +165,6 @@ pub fn seal_to_devices(request: SealRequest) -> Result<SealResult, FabricError> 
         key_id,
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -195,7 +194,7 @@ mod tests {
 
     /// Create a test key_id (16 CSPRNG bytes per §3.5, mocked for testing)
     fn test_key_id() -> [u8; 16] {
-        [99u8; 16]  // Test constant; in production this is CSPRNG
+        [99u8; 16] // Test constant; in production this is CSPRNG
     }
 
     #[test]
@@ -206,8 +205,8 @@ mod tests {
             content_key,
             key_id: test_key_id(),
             roster: vec![
-                test_roster_entry("0"),    // device-0 should be skipped
-                test_roster_entry("1"),    // device-1 should be wrapped
+                test_roster_entry("0"), // device-0 should be skipped
+                test_roster_entry("1"), // device-1 should be wrapped
             ],
         };
 
@@ -215,7 +214,10 @@ mod tests {
 
         // Device-0 must not appear in results
         assert!(
-            !result.wrapped_keys.iter().any(|k| k.target_device_id == "0"),
+            !result
+                .wrapped_keys
+                .iter()
+                .any(|k| k.target_device_id == "0"),
             "device-0 must not appear in wrap targets (P12)"
         );
 
@@ -232,9 +234,9 @@ mod tests {
             content_key,
             key_id: test_key_id(),
             roster: vec![
-                test_roster_entry("1"),                // has sealing key → wrapped
-                test_roster_entry_no_sealing("2"),     // no sealing key → skipped
-                test_roster_entry("3"),                // has sealing key → wrapped
+                test_roster_entry("1"),            // has sealing key → wrapped
+                test_roster_entry_no_sealing("2"), // no sealing key → skipped
+                test_roster_entry("3"),            // has sealing key → wrapped
             ],
         };
 
@@ -247,7 +249,10 @@ mod tests {
 
         // Device 2 (no sealing key) should not appear
         assert!(
-            !result.wrapped_keys.iter().any(|k| k.target_device_id == "2"),
+            !result
+                .wrapped_keys
+                .iter()
+                .any(|k| k.target_device_id == "2"),
             "device without sealing key must be skipped"
         );
     }
@@ -291,7 +296,10 @@ mod tests {
         let result1 = seal_to_devices(request1).expect("seal succeeded");
         let result2 = seal_to_devices(request2).expect("seal succeeded");
 
-        assert_eq!(result1.key_id, result2.key_id, "key_id must be deterministic");
+        assert_eq!(
+            result1.key_id, result2.key_id,
+            "key_id must be deterministic"
+        );
     }
 
     #[test]

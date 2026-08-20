@@ -338,7 +338,7 @@ async fn roster_read_after_v2_pairing() {
     // anyway.
     let fetched = reader
         .fetch_roster(
-            &[paired.creds.device_id.clone()],
+            std::slice::from_ref(&paired.creds.device_id),
             &paired.device0_pubkey,
         )
         .await
@@ -593,7 +593,7 @@ async fn fetch_before_wrap_enforced() {
         .expect("reconnect to fetch roster");
     let fetched = reader
         .fetch_roster(
-            &[paired.creds.device_id.clone()],
+            std::slice::from_ref(&paired.creds.device_id),
             &paired.device0_pubkey,
         )
         .await
@@ -611,7 +611,10 @@ async fn fetch_before_wrap_enforced() {
     let result =
         fabric_kit::seal_to_devices(request).expect("wrap to the real, freshly fetched roster");
     assert_eq!(result.wrapped_keys.len(), 1);
-    assert_eq!(result.wrapped_keys[0].target_device_id, paired.creds.device_id);
+    assert_eq!(
+        result.wrapped_keys[0].target_device_id,
+        paired.creds.device_id
+    );
 
     // Fact, confirmed by grep across src/client.rs and the wire proto: there
     // is no `FabricClient` method or `TRoster`-family message that removes
