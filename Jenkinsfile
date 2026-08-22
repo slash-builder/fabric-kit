@@ -120,6 +120,15 @@ pipeline {
 
             set -eu
 
+            # Short git commit, exported so option_env!("GIT_SHA") in
+            # src/lib.rs's fabric_kit_git_sha() resolves to a real value
+            # during `cargo publish`'s own build/verify step below (the read
+            # side already merged 2026-08-20 — DJ-requested, Courier's
+            # Version/Diagnostics "Hearth SDK commit" row). Safe either way:
+            # if this were ever empty/unset, option_env! just falls back to
+            # "unknown" and `cargo publish` still succeeds.
+            export GIT_SHA=$(git rev-parse --short HEAD)
+
             origin=$(git config --get remote.origin.url)
             path=$(printf '%s' "$origin" | sed -E 's#(git@github.com:|https://github.com/)##; s#[.]git$##')
             remote="https://${GIT_USER}:${GIT_TOKEN}@github.com/${path}.git"
