@@ -13,6 +13,16 @@ feature requests, documentation improvements, and code patches.
 | Primary CI           | Jenkins (`jenkins.softsurve.com`) — the `Jenkinsfile` runs here |
 | Conduct              | [Contributor Covenant 2.1](CODE_OF_CONDUCT.md) — reports to `conduct@lockamystudios.com` |
 
+**Live-hub tests (QR-151).** `.github/workflows/ci.yml` is a mirror for
+fork contributors and has no hub/redis sidecar (a real hub image lives in
+a private Nexus registry the mirror can't and shouldn't reach — see the
+workflow file's header comment). `tests/live_pairing.rs`, `live_roster.rs`,
+`live_e1.rs`, and `live_hub.rs` soft-skip there by design; the job log
+lists them and posts a `::warning::` annotation so that's visible instead
+of a silent green check. **Jenkins is the only CI surface that actually
+exercises the live-hub path** — a GitHub Actions green check on a PR does
+not mean those suites ran for real.
+
 ## Before you start
 
 Open an issue first for substantial design changes — new public API
