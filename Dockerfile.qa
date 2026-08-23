@@ -1,0 +1,26 @@
+# Quickring Hub QA image — bakes fabric-kit's live_* integration suite
+# (tests/live_hub.rs, live_pairing.rs, live_roster.rs, live_e1.rs) into a
+# runnable image for Jenkinsfile.qa's scheduled health-check job.
+#
+# This is internal QA tooling, not a published/consumer-facing image — it
+# reuses the same registry (docker-nexus.softsurve.com) and
+# nexus-credentials Jenkins already uses for quickring/hub's own image,
+# under a dedicated `quickring-hub-qa` repository name so it never
+# collides with a real service tag.
+#
+# `cargo test --no-run` at BUILD time compiles all four suites' test
+# binaries now, on the Jenkins build agent (real compute headroom) — not
+# later, on ganymede (a Sol VM sized for running the dev hub, not for
+# compiling Rust) where this image actually runs twice a day. Running
+# `cargo test` again at container start re-resolves the same, unchanged
+# source/target tree baked into the image and finds nothing to rebuild —
+# it just re-executes the already-compiled binaries in well under a
+# second, so ganymede's job stays "pull + run", never "compile."
+#
+# tests/live_prod_tls.rs is deliberately excluded — that suite targets
+# real internet TLS against prod, not this internal dev target.
+FROM rust:1.94
+WORKDIR /app
+COPY . .
+RUN cargo test --no-run --test live_hub --test live_pairing --test live_roster --test live_e1
+ENTRYPOINT ["cargo", "test", "--test", "live_hub", "--test", "live_pairing", "--test", "live_roster", "--test", "live_e1", "--no-fail-fast", "--", "--test-threads=1", "--nocapture"]
