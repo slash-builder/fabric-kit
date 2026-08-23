@@ -146,7 +146,7 @@ BODY
       echo "QA suite passed against ${env.DEV_HOST}"
     }
     failure {
-      echo "QA suite FAILED against ${env.DEV_HOST} — check the stage log above, \`docker logs ${env.RUN_NAME}\` on ${env.DEV_HOST}, or Loki: {host=\"ganymede\", container=\"${env.RUN_NAME}\"}"
+      echo "QA suite FAILED against ${env.DEV_HOST} — check the stage log above, run 'docker logs ${env.RUN_NAME}' on ${env.DEV_HOST}, or query Loki: {host=\"ganymede\", container=\"${env.RUN_NAME}\"}"
     }
   }
 }
