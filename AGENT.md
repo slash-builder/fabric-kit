@@ -1,5 +1,5 @@
 # Fabric Kit — Agent Context
-# quickring/fabric-kit
+# slash-builder/fabric-kit
 #
 # Paste this file into your AI's system prompt to work on this repo.
 # ─────────────────────────────────────────────────────────────────────────────

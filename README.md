@@ -94,7 +94,7 @@ those live in their own kits.
 ## Building from source
 
 ```bash
-git clone https://github.com/quickring/fabric-kit.git
+git clone https://github.com/slash-builder/fabric-kit.git
 cd fabric-kit
 make all          # build + lint + test
 ```
@@ -125,8 +125,10 @@ competing or misrepresentative projects.
 
 ## About
 
-Fabric Kit lives in the [Quickring](https://github.com/quickring) org
-and is part of the **Lockamy Studios Kit ecosystem**. The Current
+Fabric Kit lives in the [slash-builder](https://github.com/slash-builder)
+OSS-infrastructure org and is part of the **Lockamy Studios Kit
+ecosystem** — it implements the [Quickring](https://github.com/quickring)
+fabric protocol but is not itself Quickring-org-hosted. The Current
 daemon is the fabric on the local box; this SDK talks to it.
 Downstream consumers compose this kit with Identity Kit (for the
 account / family-graph types) and, for product-specific layers, with
