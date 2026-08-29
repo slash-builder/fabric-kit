@@ -251,13 +251,100 @@ pub struct PairClaimSealing {
     /// X25519 sealing public key, 32 bytes.
     pub x25519_pubkey: Vec<u8>,
     /// Ed25519 signature over the `qr-sealing-binding-v1` material
-    /// (`crate::sealing::cross_sign_sealing_key`), 64 bytes. Not verified
-    /// by `pair_approve` itself — nothing in the pairing flow verifies the
-    /// claim-time binding; a roster reader does, later
-    /// (`crate::roster`/`encryption.md` §5.4.5).
+    /// (`crate::sealing::cross_sign_sealing_key`), 64 bytes.
+    ///
+    /// **Verified by [`FabricClient::pair_approve`] before it signs
+    /// anything** (QR-231). It used not to be — nothing in the pairing flow
+    /// verified the claim-time binding, and only a roster reader caught it
+    /// later (`crate::roster`/`encryption.md` §5.4.5) — which meant the
+    /// approver put its own signature on an attestation covering a sealing
+    /// key it had never established belonged to the claiming device.
     pub binding_sig: Vec<u8>,
     /// Covered by `binding_sig`.
     pub created_at_ms: i64,
+}
+
+impl PairClaimNotice {
+    /// The claimed device's Ed25519 identity key as a fixed array, or a
+    /// `Protocol` error if the hub relayed something that is not 32 bytes.
+    fn ed25519_pubkey(&self) -> Result<[u8; 32], FabricError> {
+        self.new_device_pubkey
+            .as_slice()
+            .try_into()
+            .map_err(|_| FabricError::Protocol("new_device_pubkey must be 32 bytes".into()))
+    }
+
+    /// Check the claim-time sealing-key binding (§3.2's
+    /// `qr-sealing-binding-v1`): does the claiming device's *own identity
+    /// key* vouch for the X25519 sealing key travelling with this claim?
+    ///
+    /// This is what makes sealing-key substitution by a relaying hub
+    /// detectable without relying on a human noticing a fingerprint
+    /// mismatch. A hub can rewrite `sealing.x25519_pubkey` in transit, but
+    /// it cannot produce a matching `binding_sig` without the claiming
+    /// device's identity private key, which never leaves that device.
+    ///
+    /// Returns `Ok(())` for a v1 (pre-F7) claim carrying no sealing
+    /// material at all: there is no binding to check, and that absence is
+    /// itself visible to the caller as `sealing == None`. It is **not**
+    /// treated as a silent pass for a claim that *does* carry sealing
+    /// material.
+    ///
+    /// [`FabricClient::pair_approve`] calls this itself and refuses to sign
+    /// on failure, so callers do not need to invoke it to be safe — only to
+    /// reject a bad claim before bothering a human with it.
+    pub fn verify_sealing_binding(&self) -> Result<(), FabricError> {
+        let Some(sealing) = &self.sealing else {
+            return Ok(());
+        };
+        let ed25519_pubkey = self.ed25519_pubkey()?;
+        let x25519_pubkey: [u8; 32] =
+            sealing.x25519_pubkey.as_slice().try_into().map_err(|_| {
+                FabricError::Protocol("sealing x25519_pubkey must be 32 bytes".into())
+            })?;
+        let binding_sig: [u8; 64] =
+            sealing.binding_sig.as_slice().try_into().map_err(|_| {
+                FabricError::Protocol("sealing binding_sig must be 64 bytes".into())
+            })?;
+        crate::sealing::verify_sealing_key_cross_signature(
+            &ed25519_pubkey,
+            &x25519_pubkey,
+            sealing.created_at_ms,
+            &binding_sig,
+        )
+    }
+
+    /// The fingerprint to show the human during APPROVE (`encryption.md`
+    /// §5.5).
+    ///
+    /// Returns the **v2** fingerprint (over identity *and* sealing key) for
+    /// a claim that carries sealing material, and the v1 identity-only
+    /// rendering for one that does not — which is the honest thing to show
+    /// for a device that genuinely has no sealing key.
+    ///
+    /// Provided so the approving UI cannot accidentally render a
+    /// fingerprint that omits the sealing key (and would therefore compare
+    /// equal even if the sealing key had been substituted). Pairs with
+    /// [`Self::verify_sealing_binding`]: the signature check is the
+    /// machine's defence, this is the human's.
+    pub fn fingerprint(&self) -> Result<String, FabricError> {
+        let ed25519_pubkey = self.ed25519_pubkey()?;
+        match &self.sealing {
+            Some(sealing) => {
+                let x25519_pubkey: [u8; 32] =
+                    sealing.x25519_pubkey.as_slice().try_into().map_err(|_| {
+                        FabricError::Protocol("sealing x25519_pubkey must be 32 bytes".into())
+                    })?;
+                Ok(crate::fingerprint::device_fingerprint(
+                    &ed25519_pubkey,
+                    &x25519_pubkey,
+                ))
+            }
+            None => Ok(crate::fingerprint::identity_only_fingerprint(
+                &ed25519_pubkey,
+            )),
+        }
+    }
 }
 
 /// Confirms the hub accepted a `TPair(APPROVE)` and has dispatched
@@ -1386,6 +1473,19 @@ impl FabricClient {
         keypair: &DeviceKeypair,
         notice: &PairClaimNotice,
     ) -> Result<PairApproved, FabricError> {
+        // QR-231. Before signing anything, establish that the sealing key
+        // travelling with this claim is actually vouched for by the
+        // claiming device's own identity key. Approving is the moment this
+        // device puts its signature on an attestation that becomes a
+        // durable credential in the household's chain — signing a binding
+        // we have not checked is exactly the thing not to do, and a
+        // relaying hub can rewrite `x25519_pubkey` in transit but cannot
+        // forge `binding_sig` without the claimant's identity private key.
+        //
+        // Fail closed: a claim whose binding does not verify is refused
+        // here, not passed through for a roster reader to reject later.
+        notice.verify_sealing_binding()?;
+
         let signed_at_ms = now_ms();
         let signature = match &notice.sealing {
             Some(sealing) => {
@@ -2418,6 +2518,184 @@ mod tests {
         assert!(
             ping_rx.try_recv().is_err(),
             "heartbeat kept sending TPing after PendingPairing dropped"
+        );
+    }
+
+    // ---- QR-231: the claim-time sealing binding ------------------------
+
+    /// A claim exactly as an honest device produces it: the claimant mints
+    /// its own sealing key and cross-signs it with its own identity key.
+    fn honest_claim(
+        claimant: &DeviceKeypair,
+        sealing: &crate::sealing::SealingKeypair,
+    ) -> PairClaimNotice {
+        let created_at_ms = 1_755_300_000_000;
+        let sealing_pubkey = sealing.public_key_bytes();
+        let binding_sig =
+            crate::sealing::cross_sign_sealing_key(claimant, &sealing_pubkey, created_at_ms);
+        PairClaimNotice {
+            new_device_pubkey: claimant.public_key_bytes().to_vec(),
+            proposed_device_name: "new-phone".to_string(),
+            new_device_id: "dev-new".to_string(),
+            sealing: Some(PairClaimSealing {
+                x25519_pubkey: sealing_pubkey.to_vec(),
+                binding_sig: binding_sig.to_vec(),
+                created_at_ms,
+            }),
+        }
+    }
+
+    #[test]
+    fn an_honest_claim_binding_verifies() {
+        let claimant = DeviceKeypair::generate();
+        let sealing = crate::sealing::SealingKeypair::generate();
+        honest_claim(&claimant, &sealing)
+            .verify_sealing_binding()
+            .expect("an honestly cross-signed claim must verify");
+    }
+
+    /// The attack QR-231 is about: a relaying hub swaps in **its own**
+    /// X25519 sealing key so that content later sealed to this device is
+    /// readable by the hub. It cannot forge `binding_sig` (that needs the
+    /// claimant's identity private key), so the substitution is detectable
+    /// — but before this fix nothing in the pairing flow looked.
+    #[test]
+    fn a_hub_substituted_sealing_key_fails_the_binding_check() {
+        let claimant = DeviceKeypair::generate();
+        let honest_sealing = crate::sealing::SealingKeypair::generate();
+        let mut notice = honest_claim(&claimant, &honest_sealing);
+
+        let hub_sealing = crate::sealing::SealingKeypair::generate();
+        notice.sealing.as_mut().expect("sealing").x25519_pubkey =
+            hub_sealing.public_key_bytes().to_vec();
+
+        assert!(
+            notice.verify_sealing_binding().is_err(),
+            "a substituted sealing key must fail the claim-time binding check"
+        );
+    }
+
+    #[test]
+    fn a_tampered_created_at_ms_fails_the_binding_check() {
+        let claimant = DeviceKeypair::generate();
+        let sealing = crate::sealing::SealingKeypair::generate();
+        let mut notice = honest_claim(&claimant, &sealing);
+        notice.sealing.as_mut().expect("sealing").created_at_ms += 1;
+        assert!(notice.verify_sealing_binding().is_err());
+    }
+
+    /// A binding signed by some *other* identity — i.e. the relayed
+    /// identity key and the key that actually signed the binding disagree.
+    #[test]
+    fn a_binding_signed_by_a_different_identity_fails() {
+        let claimant = DeviceKeypair::generate();
+        let impostor = DeviceKeypair::generate();
+        let sealing = crate::sealing::SealingKeypair::generate();
+        let mut notice = honest_claim(&claimant, &sealing);
+        notice.new_device_pubkey = impostor.public_key_bytes().to_vec();
+        assert!(notice.verify_sealing_binding().is_err());
+    }
+
+    /// Malformed relayed material denies rather than being coerced or
+    /// skipped.
+    #[test]
+    fn malformed_binding_material_denies() {
+        let claimant = DeviceKeypair::generate();
+        let sealing = crate::sealing::SealingKeypair::generate();
+
+        let mut short_sig = honest_claim(&claimant, &sealing);
+        short_sig
+            .sealing
+            .as_mut()
+            .expect("sealing")
+            .binding_sig
+            .truncate(63);
+        assert!(short_sig.verify_sealing_binding().is_err());
+
+        let mut short_key = honest_claim(&claimant, &sealing);
+        short_key
+            .sealing
+            .as_mut()
+            .expect("sealing")
+            .x25519_pubkey
+            .truncate(31);
+        assert!(short_key.verify_sealing_binding().is_err());
+    }
+
+    /// A v1 (pre-F7) claim carries no sealing material, so there is no
+    /// binding to check — and that absence is visible to the caller as
+    /// `sealing == None` rather than being papered over.
+    #[test]
+    fn a_v1_claim_with_no_sealing_material_has_no_binding_to_check() {
+        let claimant = DeviceKeypair::generate();
+        let notice = PairClaimNotice {
+            new_device_pubkey: claimant.public_key_bytes().to_vec(),
+            proposed_device_name: "old-phone".to_string(),
+            new_device_id: String::new(),
+            sealing: None,
+        };
+        assert!(notice.verify_sealing_binding().is_ok());
+        assert!(notice.sealing.is_none());
+    }
+
+    /// `pair_approve` must refuse to sign a claim whose binding does not
+    /// verify — the enforcement point, not merely an advisory helper the
+    /// caller might skip. The mock hub here would answer an APPROVE
+    /// happily, so reaching the wire at all would look like success.
+    #[tokio::test]
+    async fn pair_approve_refuses_to_sign_an_unverifiable_binding() {
+        let client = mock_client(false).await;
+        let approver = DeviceKeypair::generate();
+        let claimant = DeviceKeypair::generate();
+        let honest_sealing = crate::sealing::SealingKeypair::generate();
+
+        let mut notice = honest_claim(&claimant, &honest_sealing);
+        let hub_sealing = crate::sealing::SealingKeypair::generate();
+        notice.sealing.as_mut().expect("sealing").x25519_pubkey =
+            hub_sealing.public_key_bytes().to_vec();
+
+        // (`PairApproved` deliberately isn't `Debug`, so match rather than
+        // `expect_err`.)
+        match client.pair_approve("sess-1", &approver, &notice).await {
+            Err(FabricError::Protocol(_)) => {}
+            Err(other) => panic!("expected a Protocol denial, got {other:?}"),
+            Ok(_) => panic!("approving a substituted sealing key must be refused"),
+        }
+    }
+
+    /// The fingerprint shown to the human covers the sealing key, so a
+    /// substitution changes what the two screens display. Pairs with the
+    /// signature check above: this is the human's defence, that is the
+    /// machine's.
+    #[test]
+    fn the_approve_fingerprint_covers_the_sealing_key() {
+        let claimant = DeviceKeypair::generate();
+        let honest_sealing = crate::sealing::SealingKeypair::generate();
+        let notice = honest_claim(&claimant, &honest_sealing);
+        let honest_fp = notice.fingerprint().expect("fingerprint");
+
+        let mut substituted = honest_claim(&claimant, &honest_sealing);
+        let hub_sealing = crate::sealing::SealingKeypair::generate();
+        substituted.sealing.as_mut().expect("sealing").x25519_pubkey =
+            hub_sealing.public_key_bytes().to_vec();
+        let substituted_fp = substituted.fingerprint().expect("fingerprint");
+
+        assert_ne!(
+            honest_fp, substituted_fp,
+            "a substituted sealing key must change the fingerprint the human compares"
+        );
+
+        // And a v1 claim renders the identity-only form rather than
+        // pretending to say something about a sealing key it does not have.
+        let v1 = PairClaimNotice {
+            new_device_pubkey: claimant.public_key_bytes().to_vec(),
+            proposed_device_name: "old".to_string(),
+            new_device_id: String::new(),
+            sealing: None,
+        };
+        assert_eq!(
+            v1.fingerprint().expect("fingerprint"),
+            crate::fingerprint::identity_only_fingerprint(&claimant.public_key_bytes())
         );
     }
 
