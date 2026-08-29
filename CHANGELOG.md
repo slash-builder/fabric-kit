@@ -130,6 +130,45 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `watch_revocation_fires_on_revocation`,
   `an_unrecognized_revoke_reason_is_still_a_revocation`.
 
+- **QR-231 — `pair_approve` signed an attestation over a sealing key whose
+  claim-time binding it never verified.** `DPairClaim` relays the claiming
+  device's X25519 sealing key together with `binding_sig`, the claimant's
+  own cross-signature over it (§3.2's `qr-sealing-binding-v1`). Nothing in
+  the pairing flow checked that signature — the field's own doc comment said
+  so — so the approver put its identity signature on a v2 attestation
+  covering a sealing key it had never established belonged to the claiming
+  device. A relaying hub can rewrite `x25519_pubkey` in transit; it cannot
+  forge `binding_sig` without the claimant's identity private key, so the
+  substitution was always *detectable*, but the only thing looking was a
+  roster reader much later, and the only thing standing between the
+  substitution and a signed household credential was a human comparing
+  fingerprints.
+
+  `pair_approve` now calls the new
+  `PairClaimNotice::verify_sealing_binding()` **before it signs anything**
+  and refuses on failure — the enforcement point, not an advisory helper a
+  caller might skip. A v1 (pre-F7) claim carrying no sealing material passes
+  trivially, because there is no binding to check and that absence is
+  already visible to the caller as `sealing == None`; it is not a silent
+  pass for a claim that *does* carry sealing material.
+
+  Also adds `PairClaimNotice::fingerprint()`, which returns the §5.5 **v2**
+  fingerprint (over identity *and* sealing key) for a claim with sealing
+  material and the v1 identity-only rendering for one without. Provided so
+  an approving UI cannot accidentally render a fingerprint that omits the
+  sealing key — and would therefore compare equal on both screens even
+  after a substitution. The signature check is the machine's defence; this
+  is the human's, and they are now independent.
+
+  Regression tests: `a_hub_substituted_sealing_key_fails_the_binding_check`,
+  `pair_approve_refuses_to_sign_an_unverifiable_binding`,
+  `a_binding_signed_by_a_different_identity_fails`,
+  `a_tampered_created_at_ms_fails_the_binding_check`,
+  `malformed_binding_material_denies`,
+  `the_approve_fingerprint_covers_the_sealing_key`,
+  `a_v1_claim_with_no_sealing_material_has_no_binding_to_check`,
+  `an_honest_claim_binding_verifies`.
+
 ### Fixed
 
 - **QR-141 — `publish_encrypted` gated on a `qr.view/*` topic prefix that
