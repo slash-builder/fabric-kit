@@ -80,6 +80,56 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   caller obligation. See `tests/live_roster.rs`'s
   `fetch_before_wrap_enforced`.
 
+- **QR-230 — `DSessionRevoked` was silently dropped, so revocation never
+  propagated to the client.** The hub's revocation push is untagged (it
+  answers no request), so it fell through `dispatch`'s generic
+  tagged-reply arm, matched no pending tag, and was discarded with a
+  `tracing::debug!("reply for unknown tag (ignored)")`. A device whose
+  credentials had been revoked — by an owner explicitly removing it, or by
+  its registration being replaced — carried on publishing, subscribing, and
+  holding household content keys as though nothing had happened. Any
+  request already in flight when the push arrived sat until the 10s request
+  timeout and then reported a misleading `Timeout`.
+
+  `dispatch` now handles `DSessionRevoked` explicitly and fails closed:
+
+  - The revocation is **latched** (never cleared) in a
+    `watch::Sender<Option<SessionRevocation>>` on the connection's `Shared`
+    state, so it cannot be raced away by a later frame.
+  - Every request on the connection is refused from that moment, enforced
+    in `Core::request_tagged` — the single choke point every request-shaped
+    method passes through — rather than at each call site, so no future
+    method can forget to check. Refused requests never reach the wire.
+  - In-flight waiters (`pending`, `pending_pair_setup`,
+    `pending_pair_events`) are failed immediately with the new
+    `FabricError::SessionRevoked { reason, revoked_at_ms }` instead of
+    timing out.
+  - Open delivery streams are ended (`subs`/`pending_subs` cleared), so a
+    subscriber's `next()` resolves to `None` rather than blocking forever
+    on a session that will never deliver again.
+
+  `FabricError::SessionRevoked` is deliberately distinct from
+  `NotConnected`: a dropped connection invites a retry, a revoked session
+  must not.
+
+  New public API: `SessionRevocation`, `SessionRevokeReason`,
+  `FabricClient::revocation()` (latching snapshot) and
+  `FabricClient::watch_revocation()` (awaitable, for a supervising task that
+  drops held content keys when the session dies). An unrecognized reason
+  code maps to `SessionRevokeReason::Unknown` and is still a revocation —
+  a newer hub naming a cause this build has not heard of must never read as
+  "not revoked".
+
+  Caveat worth stating plainly: `revocation()` returning `None` means no
+  revocation has been *observed*, not that the session is definitely still
+  valid. A revocation the hub cannot deliver is unobservable by
+  construction. Regression tests:
+  `session_revoked_fails_the_in_flight_request_and_is_observable`,
+  `every_request_after_revocation_fails_closed`,
+  `revocation_ends_open_subscription_streams`,
+  `watch_revocation_fires_on_revocation`,
+  `an_unrecognized_revoke_reason_is_still_a_revocation`.
+
 ### Fixed
 
 - **QR-141 — `publish_encrypted` gated on a `qr.view/*` topic prefix that
