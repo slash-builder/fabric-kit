@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::error::FabricError;
 use crate::pairing::DeviceKeypair;
@@ -59,6 +59,75 @@ pub struct DevicePresenceInfo {
     pub device_id: String,
     pub online: bool,
     pub last_seen_ms: i64,
+}
+
+/// Why the hub revoked a session (`DSessionRevoked.reason`).
+///
+/// [`Self::Unknown`] covers both the wire's explicit
+/// `SESSION_REVOKE_REASON_UNKNOWN` and any value this build does not
+/// recognize. That collapse is deliberate and fail-closed: an unrecognized
+/// reason is still a revocation, and must never be treated as "not a
+/// revocation" merely because a newer hub named a cause this client has not
+/// heard of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRevokeReason {
+    /// Explicitly unknown, or a reason code this build does not recognize.
+    Unknown,
+    /// An account owner explicitly revoked this device.
+    RevokedByOwner,
+    /// The device's registration was replaced or removed.
+    DeviceRemoved,
+    /// Reserved; no active producer in v1.
+    SessionExpired,
+}
+
+impl SessionRevokeReason {
+    fn from_wire(code: i32) -> Self {
+        match code {
+            1 => Self::RevokedByOwner,
+            2 => Self::DeviceRemoved,
+            3 => Self::SessionExpired,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// A stable, human-readable name, used in
+    /// [`FabricError::SessionRevoked`]'s message.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::RevokedByOwner => "revoked by owner",
+            Self::DeviceRemoved => "device removed",
+            Self::SessionExpired => "session expired",
+        }
+    }
+}
+
+/// The hub told this client its session is no longer valid
+/// (`DSessionRevoked`).
+///
+/// Observing one of these is terminal for the connection that received it:
+/// see [`FabricClient::revocation`] and [`FabricClient::watch_revocation`].
+#[derive(Debug, Clone)]
+pub struct SessionRevocation {
+    /// The device whose session was revoked, as the hub named it. Advisory:
+    /// this client applies the revocation to *its own* connection
+    /// regardless, because that is the connection the push arrived on.
+    pub device_id: String,
+    /// The account the revoked device belonged to. Advisory, as above.
+    pub account_id: String,
+    pub reason: SessionRevokeReason,
+    /// Hub clock, milliseconds since epoch.
+    pub revoked_at_ms: i64,
+}
+
+impl SessionRevocation {
+    fn to_error(&self) -> FabricError {
+        FabricError::SessionRevoked {
+            reason: self.reason.as_str().to_string(),
+            revoked_at_ms: self.revoked_at_ms,
+        }
+    }
 }
 
 /// A message delivered on a subscribed topic.
@@ -478,6 +547,12 @@ struct Shared {
     wire_seq: AtomicU64,
     wire_backlog: Mutex<Vec<WireEvent>>,
     wire_tx: broadcast::Sender<WireEvent>,
+    /// QR-230: set exactly once, when `DSessionRevoked` arrives. Latching —
+    /// never cleared — so a revocation cannot be raced away by a later
+    /// frame, and every subsequent request on this connection fails closed.
+    /// A `watch` rather than a bare flag so callers can *await* revocation
+    /// instead of polling for it ([`FabricClient::watch_revocation`]).
+    revoked: watch::Sender<Option<SessionRevocation>>,
 }
 
 impl Shared {
@@ -492,7 +567,14 @@ impl Shared {
             wire_seq: AtomicU64::new(1),
             wire_backlog: Mutex::new(Vec::new()),
             wire_tx,
+            revoked: watch::channel(None).0,
         }
+    }
+
+    /// The revocation this connection has seen, if any. Latching: once
+    /// `Some`, always `Some`.
+    fn revocation(&self) -> Option<SessionRevocation> {
+        self.revoked.borrow().clone()
     }
 
     /// Record one envelope crossing the wire: into the early-events backlog
@@ -544,6 +626,14 @@ impl Core {
         tag: u32,
         body: v1::envelope::Body,
     ) -> Result<v1::envelope::Body, FabricError> {
+        // QR-230: a revoked session is closed to *everything*, enforced here
+        // — the single choke point every request on this connection passes
+        // through — rather than at each caller, so no future method can
+        // forget to check.
+        if let Some(revocation) = self.shared.revocation() {
+            return Err(revocation.to_error());
+        }
+
         let (reply_tx, reply_rx) = oneshot::channel();
         self.shared
             .pending
@@ -827,6 +917,31 @@ impl FabricClient {
     /// Facts about this session (account, other devices' presence at Hello).
     pub fn session(&self) -> &SessionInfo {
         &self.session
+    }
+
+    /// The revocation this connection has received, if the hub has pushed
+    /// `DSessionRevoked` (QR-230). `None` means no revocation has been
+    /// *observed* — which is not the same as "this session is definitely
+    /// still valid", since a revocation the hub has not (or cannot) deliver
+    /// is unobservable by construction. Treat `Some` as authoritative and
+    /// `None` as merely uncontradicted.
+    ///
+    /// Latching: once this returns `Some`, it always will. Every request on
+    /// this client already fails with [`FabricError::SessionRevoked`] from
+    /// the moment the push arrives, so callers do not need to poll this to
+    /// *enforce* revocation — only to explain it.
+    pub fn revocation(&self) -> Option<SessionRevocation> {
+        self.core.shared.revocation()
+    }
+
+    /// Await revocation instead of polling for it.
+    ///
+    /// The returned receiver yields `None` until the hub revokes this
+    /// session, then `Some(..)` forever. Typical use is
+    /// `rx.wait_for(|r| r.is_some())` in a supervising task that tears down
+    /// UI state and drops any held content keys when it fires.
+    pub fn watch_revocation(&self) -> watch::Receiver<Option<SessionRevocation>> {
+        self.core.shared.revoked.subscribe()
     }
 
     /// A diagnostics stream of every envelope in and out (type, tag, time —
@@ -1540,6 +1655,70 @@ async fn dispatch(env: v1::Envelope, shared: &Arc<Shared>) {
         }
         // v0 does not surface presence pushes.
         Some(Body::DPresence(_)) => {}
+        // QR-230: the hub is telling us this device's credentials are dead.
+        // Previously this fell through to the generic tagged-reply arm
+        // below, matched no pending tag (it is an untagged push), and was
+        // dropped with a `debug!` — so a revoked client carried on
+        // publishing, subscribing, and holding content keys as if nothing
+        // had happened. Revocation has to *propagate*, and the only
+        // fail-closed reading of "propagate" is: stop using this session,
+        // now, and tell the caller.
+        Some(Body::DSessionRevoked(r)) => {
+            let revocation = SessionRevocation {
+                device_id: r.device_id,
+                account_id: r.account_id,
+                reason: SessionRevokeReason::from_wire(r.reason),
+                revoked_at_ms: r.revoked_at_ms,
+            };
+            tracing::warn!(
+                device_id = %revocation.device_id,
+                account_id = %revocation.account_id,
+                reason = revocation.reason.as_str(),
+                revoked_at_ms = revocation.revoked_at_ms,
+                "hub revoked this session; failing all in-flight and future requests"
+            );
+
+            // Latch first, so anything racing us into `request_tagged`
+            // already sees the revocation and never reaches the wire.
+            let already_revoked = shared.revoked.borrow().is_some();
+            if !already_revoked {
+                shared.revoked.send_replace(Some(revocation.clone()));
+            }
+
+            // Fail every waiter that is already in flight. These would
+            // otherwise sit until the 10s request timeout and then report a
+            // misleading `Timeout`.
+            let err = || revocation.to_error();
+            for (_, reply) in shared.pending.lock().expect("pending lock").drain() {
+                let _ = reply.send(Err(err()));
+            }
+            for (_, reply) in shared
+                .pending_pair_setup
+                .lock()
+                .expect("pending_pair_setup lock")
+                .drain()
+            {
+                let _ = reply.send(Err(err()));
+            }
+            for (_, reply) in shared
+                .pending_pair_events
+                .lock()
+                .expect("pending_pair_events lock")
+                .drain()
+            {
+                let _ = reply.send(Err(err()));
+            }
+
+            // End every delivery stream. Dropping the senders is what makes
+            // a subscriber's `recv()` return `None` rather than block
+            // forever on a session that will never deliver again.
+            shared
+                .pending_subs
+                .lock()
+                .expect("pending_subs lock")
+                .clear();
+            shared.subs.lock().expect("subs lock").clear();
+        }
         // QR-48-50: route by pair_session_id to whichever
         // PairClaimWaiter/PendingPairing registered for it (see
         // `pending_pair_events`'s docs) — the counterpart to DDeliver's
@@ -2257,5 +2436,225 @@ mod tests {
             .expect("stream open");
         assert_eq!(delivery.payload, b"pushed");
         assert_eq!(delivery.sender_device_id, "dev-peer");
+    }
+
+    // ---- QR-230: DSessionRevoked ---------------------------------------
+
+    /// A hub that handshakes and subscribes normally, but answers a publish
+    /// to `"revoke-me"` by pushing an **untagged** `DSessionRevoked` and
+    /// never replying to the publish itself — the realistic shape, since a
+    /// hub that has just revoked the session has no reason to also answer
+    /// the request that tripped it.
+    fn spawn_revoking_hub() -> (Box<dyn TransportTx>, Box<dyn TransportRx>) {
+        let (client_out_tx, mut client_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (hub_out_tx, hub_out_rx) = mpsc::channel::<Vec<u8>>(32);
+
+        tokio::spawn(async move {
+            while let Some(frame) = client_out_rx.recv().await {
+                let env = v1::Envelope::decode(frame.as_slice()).expect("decode");
+                let tag = env.tag;
+                match env.body.expect("body") {
+                    Body::TVersion(_) => {
+                        let r = env_of(
+                            tag,
+                            Body::RVersion(v1::RVersion {
+                                version: PROTOCOL_VERSION.to_string(),
+                                max_envelope_size: 1024 * 1024,
+                                hello_challenge: Vec::new(),
+                                server_version: "mock-hub-test".to_string(),
+                            }),
+                        );
+                        let _ = hub_out_tx.send(r).await;
+                    }
+                    Body::THello(_) => {
+                        let r = env_of(
+                            tag,
+                            Body::RHello(v1::RHello {
+                                session_id: "sess-mock".to_string(),
+                                account_id: "acct-mock".to_string(),
+                                resume_token: Vec::new(),
+                                presence_digest: Vec::new(),
+                                server_time_ms: 1,
+                            }),
+                        );
+                        let _ = hub_out_tx.send(r).await;
+                    }
+                    Body::TSubscribe(ts) => {
+                        let r = env_of(
+                            tag,
+                            Body::RSubscribe(v1::RSubscribe {
+                                subscription_id: "sub-1".to_string(),
+                                topic: ts.topic.clone(),
+                                server_time_ms: 1,
+                            }),
+                        );
+                        let _ = hub_out_tx.send(r).await;
+                    }
+                    Body::TPublish(tp) => {
+                        if tp.topic == "revoke-me" {
+                            // Untagged push (tag 0), exactly as a real hub
+                            // sends it — this is what used to fall into the
+                            // generic tagged-reply arm and get dropped.
+                            let d = env_of(
+                                0,
+                                Body::DSessionRevoked(v1::DSessionRevoked {
+                                    device_id: "dev-test".to_string(),
+                                    account_id: "acct-mock".to_string(),
+                                    reason: v1::SessionRevokeReason::RevokedByOwner as i32,
+                                    revoked_at_ms: 1_755_300_000_000,
+                                }),
+                            );
+                            let _ = hub_out_tx.send(d).await;
+                            // Deliberately no RPublish for `tag`.
+                        } else {
+                            let r = env_of(
+                                tag,
+                                Body::RPublish(v1::RPublish {
+                                    message_id: "id-1".to_string(),
+                                    server_time_ms: 3,
+                                }),
+                            );
+                            let _ = hub_out_tx.send(r).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        (
+            Box::new(MockTx { tx: client_out_tx }),
+            Box::new(MockRx { rx: hub_out_rx }),
+        )
+    }
+
+    async fn revoking_client() -> FabricClient {
+        let (tx, rx) = spawn_revoking_hub();
+        FabricClient::connect_over(tx, rx, "dev-token", "dev-test")
+            .await
+            .expect("connect")
+    }
+
+    /// The core QR-230 regression. Before the fix, `DSessionRevoked` matched
+    /// no pending tag, was logged at `debug!` and dropped, and the client
+    /// carried on as if nothing had happened — the in-flight publish sat
+    /// until the 10s timeout and reported a misleading `Timeout`, and every
+    /// later request succeeded normally.
+    #[tokio::test]
+    async fn session_revoked_fails_the_in_flight_request_and_is_observable() {
+        let client = revoking_client().await;
+
+        let err = client
+            .publish("revoke-me", b"x".to_vec(), None)
+            .await
+            .expect_err("a revoked session must fail the request that tripped it");
+        match err {
+            FabricError::SessionRevoked {
+                ref reason,
+                revoked_at_ms,
+            } => {
+                assert_eq!(reason, "revoked by owner");
+                assert_eq!(revoked_at_ms, 1_755_300_000_000);
+            }
+            other => panic!("expected SessionRevoked, got {other:?}"),
+        }
+
+        let revocation = client.revocation().expect("revocation is observable");
+        assert_eq!(revocation.reason, SessionRevokeReason::RevokedByOwner);
+        assert_eq!(revocation.device_id, "dev-test");
+        assert_eq!(revocation.account_id, "acct-mock");
+    }
+
+    /// Fail closed, and keep failing. A revoked session is not a transient
+    /// error to retry through: every subsequent request must be refused at
+    /// the client, without ever reaching the wire.
+    #[tokio::test]
+    async fn every_request_after_revocation_fails_closed() {
+        let client = revoking_client().await;
+        let _ = client.publish("revoke-me", b"x".to_vec(), None).await;
+
+        // `ordinary-topic` is one the mock hub answers happily — so if this
+        // reached the wire at all, it would succeed. It must not.
+        for attempt in 0..3 {
+            let err = client
+                .publish("ordinary-topic", b"y".to_vec(), None)
+                .await
+                .expect_err("attempt {attempt} must be refused");
+            assert!(
+                matches!(err, FabricError::SessionRevoked { .. }),
+                "attempt {attempt}: expected SessionRevoked, got {err:?}"
+            );
+        }
+
+        // Not just publish: the gate is at the single request choke point,
+        // so every other request-shaped method is covered by construction.
+        // (`Subscription` deliberately isn't `Debug`, so match rather than
+        // `expect_err`.)
+        match client.subscribe("account/acct-mock/broadcast").await {
+            Err(FabricError::SessionRevoked { .. }) => {}
+            Err(other) => panic!("expected SessionRevoked, got {other:?}"),
+            Ok(_) => panic!("subscribe must be refused on a revoked session"),
+        }
+    }
+
+    /// Revocation must end delivery streams, not leave a subscriber blocked
+    /// forever on a session the hub will never deliver on again.
+    #[tokio::test]
+    async fn revocation_ends_open_subscription_streams() {
+        let client = revoking_client().await;
+        let mut sub = client
+            .subscribe("account/acct-mock/broadcast")
+            .await
+            .expect("subscribe");
+
+        let _ = client.publish("revoke-me", b"x".to_vec(), None).await;
+
+        let next = tokio::time::timeout(Duration::from_secs(2), sub.next())
+            .await
+            .expect("the stream must resolve, not hang");
+        assert!(
+            next.is_none(),
+            "a revoked session's subscription stream must end"
+        );
+    }
+
+    /// Callers can await revocation rather than polling for it — the shape a
+    /// supervising task uses to drop held content keys the moment the
+    /// session dies.
+    #[tokio::test]
+    async fn watch_revocation_fires_on_revocation() {
+        let client = revoking_client().await;
+        let mut rx = client.watch_revocation();
+        assert!(rx.borrow().is_none(), "not revoked at connect");
+
+        let _ = client.publish("revoke-me", b"x".to_vec(), None).await;
+
+        let observed = tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|r| r.is_some()))
+            .await
+            .expect("watch must fire")
+            .expect("sender outlives the client");
+        assert_eq!(
+            observed.as_ref().expect("some").reason,
+            SessionRevokeReason::RevokedByOwner
+        );
+    }
+
+    /// An unrecognized reason code is still a revocation. Fail closed: a
+    /// newer hub naming a cause this build has never heard of must not read
+    /// as "not revoked".
+    #[test]
+    fn an_unrecognized_revoke_reason_is_still_a_revocation() {
+        assert_eq!(
+            SessionRevokeReason::from_wire(9999),
+            SessionRevokeReason::Unknown
+        );
+        assert_eq!(
+            SessionRevokeReason::from_wire(0),
+            SessionRevokeReason::Unknown
+        );
+        assert_eq!(
+            SessionRevokeReason::from_wire(2),
+            SessionRevokeReason::DeviceRemoved
+        );
     }
 }

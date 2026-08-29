@@ -26,6 +26,15 @@ pub enum FabricError {
     #[error("protocol violation: {0}")]
     Protocol(String),
 
+    /// The hub pushed `DSessionRevoked` for this session: this device's
+    /// credentials are no longer valid. The connection is **not** reusable —
+    /// every request on it fails with this error from the moment the push
+    /// arrives, and the caller must re-pair or re-authenticate to obtain a
+    /// new one. Deliberately distinct from [`FabricError::NotConnected`]:
+    /// a dropped connection invites a retry, a revoked session must not.
+    #[error("session revoked by the hub ({reason}) at {revoked_at_ms}")]
+    SessionRevoked { reason: String, revoked_at_ms: i64 },
+
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
 

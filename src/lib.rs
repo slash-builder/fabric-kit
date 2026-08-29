@@ -29,7 +29,8 @@ pub mod transport;
 pub use client::{
     ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient, PairApproved, PairClaimNotice,
     PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome, PendingPairing, PublishReceipt,
-    SessionInfo, Subscription, WireDirection, WireEvent, WireTap, PROTOCOL_VERSION,
+    SessionInfo, SessionRevocation, SessionRevokeReason, Subscription, WireDirection, WireEvent,
+    WireTap, PROTOCOL_VERSION,
 };
 // E0/E1 content-key delegation — `ContentKeyGrant` (§5.7, §5.8) and the
 // byte-exact wrapping around `sealing::wrap_key`/`unwrap_key`. As of
