@@ -76,8 +76,9 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fabric_kit::sealing::SymmetricKey;
 use fabric_kit::{attestation, sealing, DeviceKeypair, FabricClient};
-use fabric_kit::{HouseholdContentKey, SealRequest, VerifiedRosterEntry, VerifiedSealingKey};
+use fabric_kit::{GrantorAuthority, VerifiedRosterEntry, VerifiedSealingKey};
 
 fn hub_url() -> String {
     std::env::var("QR_HUB_URL").unwrap_or_else(|_| "ws://127.0.0.1:8080/v1".to_string())
@@ -386,20 +387,32 @@ async fn roster_read_after_v2_pairing() {
     );
 
     // --- Stretch: the E0 live round trip ---
-    let content_key = HouseholdContentKey::from_bytes(&[0x5Eu8; 32]);
+    //
+    // The grantor is device-0 — the household entity, whose identity key is
+    // the household authority root. It signs each §5.7 record; the paired
+    // device accepts it only because that signature verifies against the
+    // root it already holds (QR-228: before the content_key.rs cutover this
+    // path emitted an unsigned blob and would have accepted a record from
+    // anyone who could read the public roster).
+    let content_key = SymmetricKey::from_bytes([0x5Eu8; 32]);
     let key_id = [0x11u8; 16];
-    let seal_request = SealRequest {
-        content_key,
-        key_id,
-        roster: fetched.entries.into_values().collect(),
-    };
-    let sealed =
-        fabric_kit::seal_to_devices(seal_request).expect("seal to the just-fetched roster");
-    let wrapped = sealed
-        .wrapped_keys
+    let authority_root = fetched.effective_authority_root_pubkey;
+    let roster_entries: Vec<_> = fetched.entries.into_values().collect();
+    let sealed = reader
+        .seal_to_devices(
+            &paired.device0_keypair,
+            &content_key,
+            key_id,
+            0,
+            &authority_root,
+            &roster_entries,
+        )
+        .expect("seal to the just-fetched roster");
+    let grant = sealed
+        .sealed
         .iter()
         .find(|w| w.target_device_id == paired.creds.device_id)
-        .expect("a wrapped key for the paired device");
+        .expect("a sealed content key for the paired device");
 
     // The paired device connects with its own issued credentials — the
     // realistic shape (see `live_pairing.rs`'s `full_pairing_flow_via_the_sdk`
@@ -415,10 +428,10 @@ async fn roster_read_after_v2_pairing() {
     .expect("the newly paired device connects with its own issued credentials");
     let unwrapped = new_device
         .unwrap_content_key(
-            wrapped,
+            &grant.grant_bytes,
             &paired.creds.sealing_keypair,
-            key_id,
-            &paired.creds.device_id,
+            Some(GrantorAuthority::AuthorityRoot(authority_root)),
+            None,
         )
         .expect("unwrap with the device's own minted sealing key");
     assert_eq!(
@@ -426,6 +439,35 @@ async fn roster_read_after_v2_pairing() {
         content_key.to_bytes(),
         "E0 round trip: seal_to_devices -> unwrap_content_key must recover \
          the original content key byte-for-byte"
+    );
+
+    // The other half of QR-228, live: the same record must be *rejected*
+    // when the signer cannot be resolved to an authority this device holds.
+    // `None` is §5.8 step 3's "unverifiable grantor", and a wrong root is a
+    // signer mismatch — both deny, and neither yields a key.
+    assert!(
+        new_device
+            .unwrap_content_key(
+                &grant.grant_bytes,
+                &paired.creds.sealing_keypair,
+                None,
+                None
+            )
+            .is_err(),
+        "an unresolvable grantor must deny (encryption.md §5.8 step 3)"
+    );
+    assert!(
+        new_device
+            .unwrap_content_key(
+                &grant.grant_bytes,
+                &paired.creds.sealing_keypair,
+                Some(GrantorAuthority::AuthorityRoot(
+                    DeviceKeypair::generate().public_key_bytes()
+                )),
+                None,
+            )
+            .is_err(),
+        "a record whose signer is not the authority root this device holds must deny"
     );
 }
 
@@ -621,19 +663,21 @@ async fn fetch_before_wrap_enforced() {
 
     // The real, provable positive path: seal to the actual freshly-fetched,
     // actually-verified roster.
-    let content_key = HouseholdContentKey::from_bytes(&[0x42u8; 32]);
-    let request = SealRequest {
-        content_key,
-        key_id: [7u8; 16],
-        roster: fetched.entries.into_values().collect(),
-    };
-    let result =
-        fabric_kit::seal_to_devices(request).expect("wrap to the real, freshly fetched roster");
-    assert_eq!(result.wrapped_keys.len(), 1);
-    assert_eq!(
-        result.wrapped_keys[0].target_device_id,
-        paired.creds.device_id
-    );
+    let content_key = SymmetricKey::from_bytes([0x42u8; 32]);
+    let authority_root = fetched.effective_authority_root_pubkey;
+    let roster_entries: Vec<_> = fetched.entries.into_values().collect();
+    let result = reader
+        .seal_to_devices(
+            &paired.device0_keypair,
+            &content_key,
+            [7u8; 16],
+            0,
+            &authority_root,
+            &roster_entries,
+        )
+        .expect("wrap to the real, freshly fetched roster");
+    assert_eq!(result.sealed.len(), 1);
+    assert_eq!(result.sealed[0].target_device_id, paired.creds.device_id);
 
     // Fact, confirmed by grep across src/client.rs and the wire proto: there
     // is no `FabricClient` method or `TRoster`-family message that removes
@@ -651,19 +695,31 @@ async fn fetch_before_wrap_enforced() {
     // through the network path, matching `roster.rs`'s module docs.
     //
     // What it does NOT prove — and this is the genuinely provable, real
-    // finding this test asserts instead — is that `seal_to_devices` (the
-    // actual wrap call, `src/seal.rs`) enforces "freshly verified" as
-    // anything more than a documented convention. `VerifiedRosterEntry` and
-    // `VerifiedSealingKey` are both public structs with all-public fields
-    // and no private invariant, so this integration test — external to the
-    // crate's own privileged code, exactly like a real caller — can
-    // construct one directly, without ever calling `fetch_roster`, and
-    // `seal_to_devices` accepts it without complaint. That is a real,
-    // assertion-backed gap between `seal.rs`'s doc comment ("the roster
-    // passed to `seal_to_devices` MUST be freshly verified…") and what the
-    // type system / runtime actually enforces at this layer. Unchanged by
-    // either fix above — this is a property of the type shape, not of
-    // whatever the hub or a live pairing currently do.
+    // finding this test asserts instead — is that `seal_to_devices` enforces
+    // "freshly verified" as anything more than a documented convention.
+    // `VerifiedRosterEntry` and `VerifiedSealingKey` are both public structs
+    // with all-public fields and no private invariant, so this integration
+    // test — external to the crate's own privileged code, exactly like a
+    // real caller — can construct one directly, without ever calling
+    // `fetch_roster`, and `seal_to_devices` wraps to it without complaint.
+    // That is a real, assertion-backed gap between the documented rule ("the
+    // roster passed to `seal_to_devices` MUST be freshly verified…") and
+    // what the type system / runtime actually enforces at this layer.
+    //
+    // QR-228 narrowed this but did not close it, and the distinction is
+    // worth stating precisely, because it is the difference between two
+    // very different bugs:
+    //
+    //   * The *recipient* side is now closed. A record's signature is
+    //     checked against an authority the recipient independently holds,
+    //     so a forged or misdirected record is rejected (asserted directly
+    //     in `roster_read_after_v2_pairing` above).
+    //   * The *grantor* side is still open. Nothing stops a caller from
+    //     wrapping a real content key to a sealing key it never verified —
+    //     which discloses that key to whoever holds the matching private
+    //     half. Fetch-before-wrap is still the caller's obligation, and it
+    //     is still unenforced by this API. That is a type-shape property,
+    //     not something either QR-228 or a live hub changes.
     let ghost_sealing = sealing::SealingKeypair::generate();
     let never_fetched_entry = VerifiedRosterEntry {
         device_id: "ghost-never-fetched".to_string(),
@@ -673,18 +729,20 @@ async fn fetch_before_wrap_enforced() {
             created_at_ms: 0,
         }),
     };
-    let ghost_request = SealRequest {
-        content_key: HouseholdContentKey::from_bytes(&[0x99u8; 32]),
-        key_id: [9u8; 16],
-        roster: vec![never_fetched_entry],
-    };
-    let ghost_result = fabric_kit::seal_to_devices(ghost_request);
+    let ghost_result = reader.seal_to_devices(
+        &paired.device0_keypair,
+        &SymmetricKey::from_bytes([0x99u8; 32]),
+        [9u8; 16],
+        0,
+        &authority_root,
+        std::slice::from_ref(&never_fetched_entry),
+    );
     assert!(
         ghost_result.is_ok(),
         "seal_to_devices does not (and structurally cannot, given \
          VerifiedRosterEntry's all-public fields) reject a roster entry \
          that never came from fetch_roster/verify_roster — \
-         \"MUST be freshly verified\" (src/seal.rs) is a caller convention \
-         here, not a type- or runtime-enforced invariant"
+         \"MUST be freshly verified\" is a caller convention on the grantor \
+         side, not a type- or runtime-enforced invariant"
     );
 }

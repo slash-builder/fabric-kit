@@ -11,24 +11,42 @@
 //! anywhere in `client.rs` yet, and is separate, larger wire-integration
 //! work. What is here is the primitive both sides of that exchange need:
 //! [`grant_content_key`] on the grantor's side, [`verify_content_key_grant`]
-//! on the recipient's — ready for a caller the moment that plumbing exists,
-//! matching `sealing.rs`'s and `roster.rs`'s own "not yet consumed" pattern.
+//! on the recipient's. As of QR-228 these are no longer "ready for a
+//! caller" — they *are* E0's live path (see "This module is E0's live
+//! path" below); only the transport that moves the bytes between two
+//! devices is still the caller's own.
 //!
-//! ## Trust model: the grantor MUST already be roster-verified
+//! ## Trust model: the grantor's authority MUST already be established
 //!
-//! [`verify_content_key_grant`] takes a `grantor: Option<&VerifiedRosterEntry>`
-//! rather than a bare public key. `VerifiedRosterEntry` values are, by this
-//! crate's construction, only ever produced by [`crate::roster::verify_roster`]
-//! after a full §5.4.5 attestation-chain check against the household
-//! authority root. Passing `None` for `grantor` is the sanctioned way to
-//! express "this grant's claimed signer never resolved to a verified roster
-//! entry" — §5.8 step 3's "unverifiable grantor → deny" — and this function
-//! denies immediately rather than silently treating a missing check as
-//! passed. This module does **not** implement a second, independent roster
-//! walk; it composes the one `roster.rs` already owns, per D3's
-//! fetch-before-wrap discipline (a caller MUST have fetched the roster
-//! fresh, not from a cache, immediately before producing or consuming a
-//! grant — same rule, same reason, as any other wrap).
+//! [`verify_content_key_grant`] takes a `grantor: Option<GrantorAuthority>`
+//! rather than a bare public key, and [`GrantorAuthority`] has exactly two
+//! variants, both carrying a locally-held value: a `VerifiedRosterEntry`
+//! (which, by this crate's construction, only [`crate::roster::verify_roster`]
+//! produces, after a full §5.4.5 attestation-chain check) or the household
+//! authority root key itself (which terminates every such chain and so can
+//! never be a roster entry — see [`GrantorAuthority::AuthorityRoot`]).
+//! Passing `None` is the sanctioned way to express "this grant's claimed
+//! signer never resolved to anything this device trusts" — §5.8 step 3's
+//! "unverifiable grantor → deny" — and this function denies immediately
+//! rather than silently treating a missing check as passed. This module
+//! does **not** implement a second, independent roster walk; it composes
+//! the one `roster.rs` already owns, per D3's fetch-before-wrap discipline
+//! (a caller MUST have fetched the roster fresh, not from a cache,
+//! immediately before producing or consuming a grant — same rule, same
+//! reason, as any other wrap).
+//!
+//! ## This module is E0's live path
+//!
+//! [`seal_content_key_to_roster`] is the fan-out a caller actually uses to
+//! seal one content key to a whole household, and
+//! [`crate::client::FabricClient::seal_to_devices`]/
+//! [`crate::client::FabricClient::unwrap_content_key`] are thin wrappers
+//! over it and [`verify_content_key_grant`]. There is deliberately no
+//! second, lighter-weight seal path: an earlier `seal.rs` shipped one that
+//! emitted a bare `enc ‖ ct` blob with no signature, no household binding,
+//! and no epoch binding, which meant anyone who could read the (public)
+//! roster could forge a content key onto any device. It was deleted rather
+//! than kept behind a flag — see this crate's `CHANGELOG.md` (QR-228).
 //!
 //! ## Byte layout (§5.7)
 //!
@@ -203,6 +221,53 @@ impl ContentKeyGrant {
     }
 }
 
+/// How a recipient established that the key which signed a grant is
+/// entitled to grant one — §5.8 step 3's "the grantor MUST resolve to a
+/// device whose pairing attestation chain verifies to the household
+/// authority root."
+///
+/// There are exactly two ways that can hold, and this enum is the only way
+/// to assert either. Both carry values the recipient obtained *locally* —
+/// never a key read off the grant being checked.
+///
+/// The second variant is not a loophole, it is a necessity: `roster.rs`'s
+/// [`crate::roster::verify_link`] treats the authority root as the value
+/// that *terminates* an approver chain, so the root key itself can never
+/// appear as a [`VerifiedRosterEntry`]. Without [`Self::AuthorityRoot`] the
+/// single most common E0 case — device-0, the household entity, sealing the
+/// content key to a device that has just paired — would be unverifiable,
+/// and callers would be pushed into hand-constructing a
+/// `VerifiedRosterEntry` (whose fields are all public) to get around it.
+/// That back door is strictly worse than naming the case explicitly: a
+/// hand-built entry asserts "some roster verified this" when nothing did,
+/// whereas this variant asserts only what is actually true.
+pub enum GrantorAuthority<'a> {
+    /// A device whose pairing attestation chain verified to the household
+    /// authority root. Only [`crate::roster::verify_roster`] produces these.
+    RosterVerified(&'a VerifiedRosterEntry),
+    /// The household authority root key itself (device-0 pre-handoff, or
+    /// whatever key a verified `TransitionAttestation` chain currently
+    /// designates — see [`crate::household`]).
+    ///
+    /// This MUST be the root the recipient device already holds and trusts:
+    /// the same value it passes to [`crate::client::FabricClient::fetch_roster`]
+    /// as `known_authority_root_pubkey`, or the
+    /// `effective_authority_root_pubkey` a fetch returned after verifying a
+    /// transition against it. Passing a root taken from the wire, or from
+    /// the grant itself, defeats the whole check.
+    AuthorityRoot([u8; 32]),
+}
+
+impl GrantorAuthority<'_> {
+    /// The Ed25519 identity key this authority signs with.
+    fn ed25519_pubkey(&self) -> [u8; 32] {
+        match self {
+            Self::RosterVerified(entry) => entry.ed25519_pubkey,
+            Self::AuthorityRoot(pubkey) => *pubkey,
+        }
+    }
+}
+
 /// Build the fixed-plus-`ct` prefix — bytes `0..92+L` in §5.7's layout,
 /// i.e. everything up to but not including `grantor_signature`. Shared by
 /// [`ContentKeyGrant::to_bytes`] (which appends the signature) and both the
@@ -365,6 +430,108 @@ pub fn grant_content_key(
     })
 }
 
+/// One device's share of a [`seal_content_key_to_roster`] fan-out: the
+/// serialized §5.7 record, addressed to exactly one device.
+#[derive(Debug, Clone)]
+pub struct SealedContentKey {
+    /// The device this record was built for. Advisory routing metadata
+    /// only: it is **not** covered by the grant's signature as a wire
+    /// field, and a recipient MUST NOT trust it. The binding that actually
+    /// matters is inside the signed material, and the recipient
+    /// reconstructs it from its *own* device id and sealing key
+    /// ([`verify_content_key_grant`]), so a record delivered to the wrong
+    /// device fails to verify regardless of what this field says.
+    pub target_device_id: String,
+    /// The §5.7 wire bytes — ship these, and nothing else, as the grant.
+    pub grant_bytes: Vec<u8>,
+    /// The content-key epoch these bytes grant (§3.6), copied out for
+    /// caller convenience; also bound inside the HPKE `info`.
+    pub epoch: u32,
+}
+
+/// Result of sealing one content key to a whole roster.
+#[derive(Debug, Clone)]
+pub struct RosterSealResult {
+    /// One signed §5.7 record per eligible device (see
+    /// [`seal_content_key_to_roster`] for who is skipped and why).
+    pub sealed: Vec<SealedContentKey>,
+    /// The key identifier these records grant, hex-encoded — the same 16
+    /// CSPRNG bytes the caller supplied (§3.5), never derived from key
+    /// material.
+    pub key_id: String,
+}
+
+/// E0 fan-out: seal one household content key to every eligible device on a
+/// freshly-verified roster, producing a signed, authenticated §5.7
+/// `ContentKeyGrant` per device.
+///
+/// This is the whole of E0's grantor side. It is a thin loop over
+/// [`grant_content_key`] — deliberately, because every property that makes
+/// a sealed key safe to accept (grantor signature, recipient binding,
+/// household binding via `aad`, key/epoch binding via `info`) lives in that
+/// function and must not be re-implemented per call site.
+///
+/// # Who is skipped
+///
+/// - **P12 — device-0 is never a wrap target.** The household entity has no
+///   human and holds no sealed copy. Enforced on *key identity*: any entry
+///   whose `ed25519_pubkey` equals `authority_root_pubkey` is skipped. (A
+///   literal `device_id == "0"` check is also kept, but it is belt-and-
+///   braces only — real hubs mint UUID device ids, so the string form on
+///   its own was very nearly vacuous.)
+/// - **Devices with no usable sealing key** (`sealing: None` — absent, or
+///   covered only by a v1 attestation). There is nothing to wrap to; the
+///   device stays `KEY_PENDING` until it re-attests.
+///
+/// # Fetch-before-wrap
+///
+/// `roster` MUST have come from a [`crate::client::FabricClient::fetch_roster`]
+/// call made immediately before this one (§5.4.4). This function cannot
+/// check that — `VerifiedRosterEntry`'s fields are public — and does not
+/// pretend to.
+pub fn seal_content_key_to_roster(
+    grantor_identity: &DeviceKeypair,
+    content_key: &SymmetricKey,
+    key_id: [u8; 16],
+    epoch: u32,
+    account_id: &str,
+    authority_root_pubkey: &[u8; 32],
+    roster: &[VerifiedRosterEntry],
+) -> Result<RosterSealResult, FabricError> {
+    let mut sealed = Vec::new();
+
+    for entry in roster {
+        // P12, on key identity rather than on a string that a real hub
+        // never produces.
+        if entry.ed25519_pubkey == *authority_root_pubkey || entry.device_id == "0" {
+            continue;
+        }
+        // Nothing to wrap to; not an error, just not a target.
+        if entry.sealing.is_none() {
+            continue;
+        }
+
+        let grant = grant_content_key(
+            grantor_identity,
+            content_key,
+            key_id,
+            epoch,
+            account_id,
+            entry,
+        )?;
+        sealed.push(SealedContentKey {
+            target_device_id: entry.device_id.clone(),
+            grant_bytes: grant.to_bytes()?,
+            epoch,
+        });
+    }
+
+    Ok(RosterSealResult {
+        sealed,
+        key_id: hex::encode(key_id),
+    })
+}
+
 /// Recipient side: verify a §5.7 grant record per §5.8's seven steps, in
 /// order, failing closed at each one, and return the recovered content key
 /// only if every step passes.
@@ -375,11 +542,10 @@ pub fn grant_content_key(
 ///   different device or household than the one actually checking it).
 /// - `recipient_sealing` is this device's own sealing keypair — the
 ///   private half of whatever key the grantor wrapped to.
-/// - `grantor` is `Some(entry)` only when `entry` is a genuinely
-///   roster-verified device (see this module's docs on why the type,
-///   `VerifiedRosterEntry`, is the enforcement mechanism here) whose
-///   identity the caller believes matches `grant_bytes`'s claimed signer.
-///   `None` denies at step 3, per §5.8: "Unverifiable grantor → deny."
+/// - `grantor` is `Some(..)` only when the caller has actually established
+///   the signer's authority — see [`GrantorAuthority`] for the two ways
+///   that can hold. `None` denies at step 3, per §5.8: "Unverifiable
+///   grantor → deny."
 /// - `already_held` is the content key this device already holds for the
 ///   grant's `(key_id, epoch)`, if any — step 7's split-brain check.
 ///
@@ -391,7 +557,7 @@ pub fn verify_content_key_grant(
     account_id: &str,
     recipient_device_id: &str,
     recipient_sealing: &SealingKeypair,
-    grantor: Option<&VerifiedRosterEntry>,
+    grantor: Option<GrantorAuthority<'_>>,
     already_held: Option<&SymmetricKey>,
 ) -> Result<SymmetricKey, FabricError> {
     // Step 1: magic/version — folded into parse(), which denies on
@@ -406,11 +572,14 @@ pub fn verify_content_key_grant(
         )));
     }
 
-    // Step 3: the grantor MUST resolve to a device whose pairing
-    // attestation chain verifies to the household authority root. This
-    // module trusts `roster.rs`'s verifier for that, via the type: a
-    // `VerifiedRosterEntry` cannot exist without having passed §5.4.5.
-    // `None` (never fetched, or never resolved) denies outright.
+    // Step 3: the grantor MUST resolve to a key the recipient has
+    // independently established as entitled to grant — either a device
+    // whose attestation chain verified to the household authority root
+    // (which this module trusts `roster.rs` for, via the type: a
+    // `VerifiedRosterEntry` cannot exist without having passed §5.4.5), or
+    // the authority root key itself, which terminates every such chain and
+    // so can never be a roster entry. `None` (never fetched, or never
+    // resolved) denies outright. See `GrantorAuthority`.
     let grantor = grantor.ok_or_else(|| {
         FabricError::Protocol(
             "content-key grant's grantor is not a roster-verified device; denying (encryption.md \
@@ -418,7 +587,7 @@ pub fn verify_content_key_grant(
                 .into(),
         )
     })?;
-    if grant.grantor_ed25519_pubkey != grantor.ed25519_pubkey {
+    if grant.grantor_ed25519_pubkey != grantor.ed25519_pubkey() {
         // The wire-claimed signer does not match the identity the caller
         // actually verified against the roster — never trust the wire
         // value on its own say-so.
@@ -555,7 +724,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         )
         .expect("verify");
@@ -612,7 +783,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             Some(&already_held),
         )
         .expect("verify");
@@ -642,7 +815,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         );
         assert!(result.is_err(), "wrong magic must deny");
@@ -669,7 +844,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         );
         assert!(result.is_err(), "unrecognized version must deny");
@@ -696,7 +873,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         );
         assert!(
@@ -726,7 +905,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         );
         assert!(result.is_err(), "an unrecognized hpke_suite must deny");
@@ -781,7 +962,7 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&impostor),
+            Some(GrantorAuthority::RosterVerified(&impostor)),
             None,
         );
         assert!(
@@ -812,7 +993,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         );
         assert!(result.is_err(), "a tampered signature must deny");
@@ -847,7 +1030,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-b",
             &dev_b_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         );
         assert!(
@@ -880,7 +1065,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &wrong_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         );
         assert!(result.is_err());
@@ -906,7 +1093,9 @@ mod tests {
             "acct-DIFFERENT",
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         );
         assert!(
@@ -939,7 +1128,9 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             None,
         );
         assert!(result.is_err());
@@ -966,13 +1157,303 @@ mod tests {
             ACCOUNT_ID,
             "dev-recipient",
             &f.recipient_sealing,
-            Some(&grantor_entry(&f.grantor_identity)),
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity,
+            ))),
             Some(&different_key_already_held),
         );
         assert!(
             result.is_err(),
             "a grant recovering a DIFFERENT key than one already held for the same (key_id, \
              epoch) must deny, not silently overwrite"
+        );
+    }
+
+    // ---- GrantorAuthority::AuthorityRoot ------------------------------
+
+    /// The device-0 case: the household authority root seals to a device
+    /// that has just paired. The root can never be a `VerifiedRosterEntry`
+    /// (it terminates approver chains rather than having one), so this is
+    /// the only way it verifies — and it must verify, because it is E0's
+    /// most common shape.
+    #[test]
+    fn a_grant_signed_by_the_authority_root_verifies_against_that_root() {
+        let f = fixture("dev-recipient");
+        let content_key = SymmetricKey::generate();
+        let grant = grant_content_key(
+            &f.grantor_identity,
+            &content_key,
+            KEY_ID,
+            0,
+            ACCOUNT_ID,
+            &f.recipient_entry,
+        )
+        .expect("grant");
+        let bytes = grant.to_bytes().expect("serialize");
+
+        let recovered = verify_content_key_grant(
+            &bytes,
+            ACCOUNT_ID,
+            "dev-recipient",
+            &f.recipient_sealing,
+            Some(GrantorAuthority::AuthorityRoot(
+                f.grantor_identity.public_key_bytes(),
+            )),
+            None,
+        )
+        .expect("verify against the authority root that actually signed it");
+        assert!(content_key.ct_eq(&recovered));
+    }
+
+    /// The variant is not a bypass: it still pins the signer to a specific
+    /// key, so a grant signed by anyone other than the root the recipient
+    /// holds is denied exactly as a roster mismatch would be.
+    #[test]
+    fn a_grant_not_signed_by_the_held_authority_root_denies() {
+        let f = fixture("dev-recipient");
+        let content_key = SymmetricKey::generate();
+        let grant = grant_content_key(
+            &f.grantor_identity,
+            &content_key,
+            KEY_ID,
+            0,
+            ACCOUNT_ID,
+            &f.recipient_entry,
+        )
+        .expect("grant");
+        let bytes = grant.to_bytes().expect("serialize");
+
+        let some_other_root = DeviceKeypair::generate().public_key_bytes();
+        let result = verify_content_key_grant(
+            &bytes,
+            ACCOUNT_ID,
+            "dev-recipient",
+            &f.recipient_sealing,
+            Some(GrantorAuthority::AuthorityRoot(some_other_root)),
+            None,
+        );
+        assert!(
+            result.is_err(),
+            "a grant signed by a key that is not the authority root this device holds must deny"
+        );
+    }
+
+    // ---- seal_content_key_to_roster (E0 fan-out) ----------------------
+
+    /// A roster entry carrying a real, usable sealing key, plus the
+    /// keypair that can open what is wrapped to it.
+    fn roster_target(device_id: &str) -> (VerifiedRosterEntry, SealingKeypair) {
+        let sealing = SealingKeypair::generate();
+        let entry = VerifiedRosterEntry {
+            device_id: device_id.to_string(),
+            ed25519_pubkey: DeviceKeypair::generate().public_key_bytes(),
+            sealing: Some(VerifiedSealingKey {
+                x25519_pubkey: sealing.public_key_bytes(),
+                created_at_ms: 1_755_300_000_000,
+            }),
+        };
+        (entry, sealing)
+    }
+
+    /// The whole E0 path, end to end and in-crate: seal to a roster, then
+    /// open the resulting record with the real verifier. Every property the
+    /// deleted `seal.rs` lacked is exercised here by construction — the
+    /// record only opens because it is signed, household-bound, and
+    /// epoch-bound.
+    #[test]
+    fn seal_to_roster_then_verify_recovers_the_content_key() {
+        let root = DeviceKeypair::generate();
+        let content_key = SymmetricKey::generate();
+        let (entry, sealing) = roster_target("dev-a");
+
+        let result = seal_content_key_to_roster(
+            &root,
+            &content_key,
+            KEY_ID,
+            7,
+            ACCOUNT_ID,
+            &root.public_key_bytes(),
+            std::slice::from_ref(&entry),
+        )
+        .expect("seal to roster");
+
+        assert_eq!(result.sealed.len(), 1);
+        assert_eq!(result.sealed[0].target_device_id, "dev-a");
+        assert_eq!(result.sealed[0].epoch, 7);
+        assert_eq!(result.key_id, hex::encode(KEY_ID));
+
+        let recovered = verify_content_key_grant(
+            &result.sealed[0].grant_bytes,
+            ACCOUNT_ID,
+            "dev-a",
+            &sealing,
+            Some(GrantorAuthority::AuthorityRoot(root.public_key_bytes())),
+            None,
+        )
+        .expect("verify");
+        assert!(content_key.ct_eq(&recovered));
+    }
+
+    /// P12, enforced on key identity rather than on a `device_id == "0"`
+    /// string that a UUID-minting hub never produces.
+    #[test]
+    fn p12_the_authority_root_is_never_a_wrap_target() {
+        let root = DeviceKeypair::generate();
+        let root_pubkey = root.public_key_bytes();
+        let content_key = SymmetricKey::generate();
+
+        // An entry whose identity key IS the authority root — i.e. device-0
+        // appearing in a served roster — carrying a usable sealing key, so
+        // the only thing that can exclude it is the P12 check itself.
+        let root_sealing = SealingKeypair::generate();
+        let root_entry = VerifiedRosterEntry {
+            device_id: "some-uuid-for-device-0".to_string(),
+            ed25519_pubkey: root_pubkey,
+            sealing: Some(VerifiedSealingKey {
+                x25519_pubkey: root_sealing.public_key_bytes(),
+                created_at_ms: 1_755_300_000_000,
+            }),
+        };
+        let (entry_a, _) = roster_target("dev-a");
+
+        let result = seal_content_key_to_roster(
+            &root,
+            &content_key,
+            KEY_ID,
+            0,
+            ACCOUNT_ID,
+            &root_pubkey,
+            &[root_entry, entry_a],
+        )
+        .expect("seal to roster");
+
+        assert_eq!(result.sealed.len(), 1, "only dev-a is a wrap target");
+        assert_eq!(result.sealed[0].target_device_id, "dev-a");
+        assert!(
+            !result
+                .sealed
+                .iter()
+                .any(|s| s.target_device_id == "some-uuid-for-device-0"),
+            "P12: no content key may be wrapped to device-0, even when it is \
+             served with a usable sealing key and a non-\"0\" device id"
+        );
+    }
+
+    #[test]
+    fn seal_to_roster_skips_devices_with_no_sealing_key() {
+        let root = DeviceKeypair::generate();
+        let content_key = SymmetricKey::generate();
+        let (entry_a, _) = roster_target("dev-a");
+        let no_sealing = VerifiedRosterEntry {
+            device_id: "dev-pending".to_string(),
+            ed25519_pubkey: DeviceKeypair::generate().public_key_bytes(),
+            sealing: None,
+        };
+        let (entry_c, _) = roster_target("dev-c");
+
+        let result = seal_content_key_to_roster(
+            &root,
+            &content_key,
+            KEY_ID,
+            0,
+            ACCOUNT_ID,
+            &root.public_key_bytes(),
+            &[entry_a, no_sealing, entry_c],
+        )
+        .expect("seal to roster");
+
+        assert_eq!(result.sealed.len(), 2);
+        assert!(
+            !result
+                .sealed
+                .iter()
+                .any(|s| s.target_device_id == "dev-pending"),
+            "a device with no usable sealing key is not a wrap target"
+        );
+    }
+
+    /// The fan-out's per-device records are genuinely per-device: device B
+    /// cannot open the record built for device A, even though both came out
+    /// of the same call. This is the property the deleted `seal.rs` did
+    /// have (via HPKE) — retained here so the regression is pinned.
+    #[test]
+    fn fan_out_records_are_not_interchangeable_between_devices() {
+        let root = DeviceKeypair::generate();
+        let content_key = SymmetricKey::generate();
+        let (entry_a, _sealing_a) = roster_target("dev-a");
+        let (entry_b, sealing_b) = roster_target("dev-b");
+
+        let result = seal_content_key_to_roster(
+            &root,
+            &content_key,
+            KEY_ID,
+            0,
+            ACCOUNT_ID,
+            &root.public_key_bytes(),
+            &[entry_a, entry_b],
+        )
+        .expect("seal to roster");
+
+        let for_a = result
+            .sealed
+            .iter()
+            .find(|s| s.target_device_id == "dev-a")
+            .expect("a record for dev-a");
+
+        let result_b_claiming_a = verify_content_key_grant(
+            &for_a.grant_bytes,
+            ACCOUNT_ID,
+            "dev-b",
+            &sealing_b,
+            Some(GrantorAuthority::AuthorityRoot(root.public_key_bytes())),
+            None,
+        );
+        assert!(
+            result_b_claiming_a.is_err(),
+            "dev-b must not be able to open the record sealed to dev-a"
+        );
+    }
+
+    /// The core QR-228 regression: a party who knows only what the *public*
+    /// roster discloses (a device's id and X25519 sealing public key) must
+    /// not be able to put a content key of their choosing onto that device.
+    /// The old `seal.rs` blob had no signature at all, so this attack
+    /// succeeded outright; here it must fail at §5.8 step 3/4.
+    #[test]
+    fn a_forger_holding_only_public_roster_data_cannot_seal_a_key() {
+        let root = DeviceKeypair::generate();
+        let (entry, sealing) = roster_target("dev-victim");
+
+        // The attacker has the victim's roster entry — that is public
+        // information — and their own identity key. Nothing else.
+        let attacker = DeviceKeypair::generate();
+        let attacker_key = SymmetricKey::generate();
+
+        let forged = seal_content_key_to_roster(
+            &attacker,
+            &attacker_key,
+            KEY_ID,
+            0,
+            ACCOUNT_ID,
+            &root.public_key_bytes(),
+            std::slice::from_ref(&entry),
+        )
+        .expect("an attacker can of course *build* a record; the question is whether it verifies");
+
+        let result = verify_content_key_grant(
+            &forged.sealed[0].grant_bytes,
+            ACCOUNT_ID,
+            "dev-victim",
+            &sealing,
+            // The victim resolves grantors against the root it actually
+            // holds — the attacker is not it.
+            Some(GrantorAuthority::AuthorityRoot(root.public_key_bytes())),
+            None,
+        );
+        assert!(
+            result.is_err(),
+            "QR-228: a content key sealed by a party with no granting authority must be \
+             rejected, not silently adopted"
         );
     }
 

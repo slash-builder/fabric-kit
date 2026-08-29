@@ -22,7 +22,6 @@ pub mod payload;
 pub mod proto;
 pub mod roster;
 pub mod scene;
-pub mod seal;
 pub mod sealing;
 pub mod topic;
 pub mod transport;
@@ -32,15 +31,22 @@ pub use client::{
     PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome, PendingPairing, PublishReceipt,
     SessionInfo, Subscription, WireDirection, WireEvent, WireTap, PROTOCOL_VERSION,
 };
-// E1 (`dlockamy/vault: wiki/coordination/claude.md` — content-key
-// delegation + payload encryption primitives) — `ContentKeyGrant` (§5.7,
-// §5.8) and the byte-exact wrapping around `sealing::wrap_key`/
-// `unwrap_key`. Not yet consumed by anything in this crate: the §5.6
-// `qr.view/invoke`/`qr.view/reply` exchange that carries a grant between
-// two devices needs client-side pub/sub plumbing that does not exist in
-// `client.rs` yet. Re-exported at the crate root now, matching `sealing`'s
-// and `roster`'s own "ready for a caller" treatment.
-pub use content_key::{grant_content_key, verify_content_key_grant, ContentKeyGrant};
+// E0/E1 content-key delegation — `ContentKeyGrant` (§5.7, §5.8) and the
+// byte-exact wrapping around `sealing::wrap_key`/`unwrap_key`. As of
+// QR-228 this is E0's **live** path: `FabricClient::seal_to_devices` and
+// `FabricClient::unwrap_content_key` are thin wrappers over
+// `seal_content_key_to_roster` and `verify_content_key_grant`. The former
+// `seal` module — which emitted an unsigned, unbound `enc ‖ ct` blob — has
+// been deleted, not deprecated; see CHANGELOG.md.
+//
+// Still not wired here: the §5.6 `qr.view/invoke`/`qr.view/reply` exchange
+// that *carries* a grant between two devices needs client-side pub/sub
+// plumbing that does not exist in `client.rs` yet. Callers move the bytes
+// themselves in the meantime.
+pub use content_key::{
+    grant_content_key, seal_content_key_to_roster, verify_content_key_grant, ContentKeyGrant,
+    GrantorAuthority, RosterSealResult, SealedContentKey,
+};
 pub use error::FabricError;
 pub use fingerprint::{device_fingerprint, identity_only_fingerprint};
 // `household` is the R8/R9 authority-root-rotation primitive
@@ -65,12 +71,6 @@ pub use pairing::DeviceKeypair;
 // it's ready the moment that wiring lands, matching `sealing`'s own
 // treatment below.
 pub use roster::{RosterFetch, VerifiedRosterEntry, VerifiedSealingKey};
-// E0 (`dlockamy/vault: wiki/meta/qr-140-e0-seal-to-device-key-design.md`) —
-// seal-to-device-key (QR-140) primitive for wrapping the household content key
-// to each device's sealing key. Not yet consumed by the wire path (that needs
-// the E1 key-distribution exchange), but the primitive is ready for a caller.
-// Re-exported at the crate root, matching the pattern of other primitives.
-pub use seal::{seal_to_devices, HouseholdContentKey, SealRequest, SealResult, WrappedContentKey};
 // `sealing` is primitives-only and not yet consumed by anything in this
 // crate (see the module's docs) — re-exported at the crate root so it's
 // available the moment a caller needs it, matching `DeviceKeypair`'s

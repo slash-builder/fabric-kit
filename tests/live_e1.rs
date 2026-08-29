@@ -50,8 +50,7 @@
 use std::time::Duration;
 
 use fabric_kit::sealing::SymmetricKey;
-use fabric_kit::{DeviceKeypair, FabricClient};
-use fabric_kit::{HouseholdContentKey, SealRequest};
+use fabric_kit::{DeviceKeypair, FabricClient, GrantorAuthority};
 
 fn hub_url() -> String {
     std::env::var("QR_HUB_URL").unwrap_or_else(|_| "ws://127.0.0.1:8080/v1".to_string())
@@ -278,19 +277,25 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
         .expect("fetch_roster");
     assert_eq!(fetched.entries.len(), 1, "entries: {:?}", fetched.entries);
 
-    let content_key = HouseholdContentKey::from_bytes(&[0x77u8; 32]);
+    let content_key = SymmetricKey::from_bytes([0x77u8; 32]);
     let key_id = [0x22u8; 16];
-    let seal_request = SealRequest {
-        content_key,
-        key_id,
-        roster: fetched.entries.into_values().collect(),
-    };
-    let sealed = fabric_kit::seal_to_devices(seal_request).expect("seal to the fetched roster");
-    let wrapped = sealed
-        .wrapped_keys
+    let authority_root = fetched.effective_authority_root_pubkey;
+    let roster_entries: Vec<_> = fetched.entries.into_values().collect();
+    let sealed = reader
+        .seal_to_devices(
+            &paired.device0_keypair,
+            &content_key,
+            key_id,
+            0,
+            &authority_root,
+            &roster_entries,
+        )
+        .expect("seal to the fetched roster");
+    let grant = sealed
+        .sealed
         .iter()
         .find(|w| w.target_device_id == paired.creds.device_id)
-        .expect("a wrapped key for the paired device");
+        .expect("a sealed content key for the paired device");
 
     // Connection B: the newly paired device, connected with its own issued
     // credentials — the realistic shape.
@@ -303,10 +308,10 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
     .expect("the newly paired device connects with its own issued credentials");
     let unwrapped = device_b
         .unwrap_content_key(
-            wrapped,
+            &grant.grant_bytes,
             &paired.creds.sealing_keypair,
-            key_id,
-            &paired.creds.device_id,
+            Some(GrantorAuthority::AuthorityRoot(authority_root)),
+            None,
         )
         .expect("unwrap with the device's own minted sealing key");
     assert_eq!(
@@ -319,8 +324,8 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
     // (never left this process in plaintext until now); device_b's is the
     // one it just unwrapped over the wire. They must be equal (asserted
     // above) but are deliberately not the same Rust value.
-    let key_for_device0 = SymmetricKey(*content_key.to_bytes());
-    let key_for_device_b = SymmetricKey(*unwrapped.to_bytes());
+    let key_for_device0 = SymmetricKey::from_bytes(content_key.to_bytes());
+    let key_for_device_b = SymmetricKey::from_bytes(unwrapped.to_bytes());
 
     // Connection A: device-0, reconnected fresh (its pairing-time
     // connection was dropped inside `pair_a_real_device`).

@@ -8,6 +8,78 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **QR-228 — E0's live seal path was unauthenticated: anyone who could read
+  a household's roster could put a content key of their choosing onto any
+  device in it.** `src/seal.rs`'s `seal_to_devices` emitted a bare
+  `enc ‖ ct` HPKE blob with **no grantor signature**, an **empty `aad`** (so
+  no household binding — a blob could be moved between accounts), and an
+  `info` of `"qr-seal-v1" ‖ hex(key_id) ‖ device_id` that **omitted the key
+  epoch** and did not match `encryption.md` §5.7. HPKE `mode_base` gives no
+  sender authentication, and a device's X25519 sealing public key is public
+  roster data, so forging an acceptable "sealed key" required nothing
+  secret. `FabricClient::unwrap_content_key` accepted such a blob after a
+  single HPKE open, with no signature check, no grantor resolution, and no
+  split-brain check — a content-key substitution attack that hands the
+  attacker the key the victim then encrypts everything under.
+
+  **`src/seal.rs` has been deleted, not deprecated and not feature-gated.**
+  A flag would have left a fail-open path compiled in and reachable by any
+  caller who picked the wrong function. E0 now routes entirely through
+  `src/content_key.rs`, which already implemented the byte-exact §5.7
+  `ContentKeyGrant` record and all seven §5.8 verification steps but had
+  zero callers (QR-229). Every sealed key is now signed by the grantor over
+  material that includes the recipient's device id and sealing public key,
+  bound to the household through the HPKE `aad`, and bound to
+  `(key_id, epoch)` through the HPKE `info`.
+
+  Breaking, with no compatibility path (deliberate — the old format is not
+  safe to accept):
+  - Removed: the `seal` module and its `seal_to_devices`,
+    `HouseholdContentKey`, `SealRequest`, `SealResult`, and
+    `WrappedContentKey` re-exports.
+  - `FabricClient::seal_to_devices` now takes
+    `(&DeviceKeypair, &SymmetricKey, key_id, epoch, &authority_root_pubkey,
+    &[VerifiedRosterEntry])` and returns `RosterSealResult`, whose
+    `sealed: Vec<SealedContentKey>` carries serialized §5.7 `grant_bytes`.
+  - `FabricClient::unwrap_content_key` now takes
+    `(&[u8], &SealingKeypair, Option<GrantorAuthority>, Option<&SymmetricKey>)`
+    and returns `SymmetricKey`. It derives `account_id` and
+    `recipient_device_id` from the client's own session rather than from
+    arguments, so a caller cannot accidentally verify against wire-supplied
+    values. Passing `None` for the grantor denies (§5.8 step 3).
+  - New `GrantorAuthority` enum names the two ways a recipient can establish
+    a signer's authority: `RosterVerified(&VerifiedRosterEntry)`, or
+    `AuthorityRoot([u8; 32])` for the household authority root itself. The
+    second variant is required, not a loophole: `roster::verify_link` treats
+    the authority root as the value that *terminates* an approver chain, so
+    the root can never appear as a `VerifiedRosterEntry` — and device-0
+    sealing to a newly paired device is E0's most common shape. Without it,
+    callers would have had to hand-construct a `VerifiedRosterEntry` (all
+    fields public) to get anything to verify, which is strictly worse.
+
+  Also strengthens **P12** ("no content key wrapped to device-0"): it is now
+  enforced on key identity (`ed25519_pubkey == authority_root_pubkey`)
+  rather than a `device_id == "0"` string comparison that a UUID-minting hub
+  never satisfies, so the old check was very nearly vacuous.
+
+  Proven by `content_key.rs`'s
+  `a_forger_holding_only_public_roster_data_cannot_seal_a_key`,
+  `p12_the_authority_root_is_never_a_wrap_target`,
+  `fan_out_records_are_not_interchangeable_between_devices`, and — live,
+  against a real hub — `tests/live_roster.rs`'s
+  `roster_read_after_v2_pairing`, which now asserts both that a correctly
+  signed record opens and that an unresolvable or wrong-root signer denies.
+
+  **Not closed by this change:** fetch-before-wrap remains unenforced on the
+  *grantor* side. `VerifiedRosterEntry`'s fields are public, so a caller can
+  still wrap a real content key to a sealing key it never verified,
+  disclosing that key to whoever holds the private half. The recipient side
+  is now closed; the grantor side is a type-shape property and is still a
+  caller obligation. See `tests/live_roster.rs`'s
+  `fetch_before_wrap_enforced`.
+
 ### Fixed
 
 - **QR-141 — `publish_encrypted` gated on a `qr.view/*` topic prefix that
