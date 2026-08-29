@@ -17,8 +17,13 @@
 
 use std::time::Duration;
 
-use fabric_kit::proto::v1;
 use fabric_kit::{DeviceKeypair, FabricClient, FabricError, PairOutcome};
+// QR-220: the wire types are message-kit's now. `fabric_kit::proto::v1`
+// still resolves via the deprecated compat shim, but new code uses the
+// canonical path — and the shim's own coverage lives in
+// tests/proto_shim_compat.rs, so this file does not need to trip the
+// deprecation lint to keep that path tested.
+use message_kit::messages as v1;
 
 fn hub_url() -> String {
     std::env::var("QR_HUB_URL").unwrap_or_else(|_| "ws://127.0.0.1:8080/v1".to_string())

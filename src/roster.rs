@@ -5,7 +5,7 @@
 //! A device learns a peer's public keys by asking the hub for the peer's
 //! roster entry, then **verifying that entry against the household
 //! authority root it already holds**. The hub is a *directory*, never an
-//! *authority*: every field in [`crate::proto::v1::RosterEntry`] is exactly
+//! *authority*: every field in [`message_kit::messages::RosterEntry`] is exactly
 //! what its signer produced, and the hub can withhold or stale an entry but
 //! cannot forge one. This module is the verifier that makes that true on
 //! the reading side — everything here is checking, not trusting.
@@ -46,7 +46,7 @@
 //! "use anyway."
 //!
 //! A root that does not match what this device already holds, and cannot
-//! be chained to it via a verified [`crate::proto::v1::TransitionAttestation`],
+//! be chained to it via a verified [`message_kit::messages::TransitionAttestation`],
 //! is a harder failure than a single bad entry: [`verify_roster`] returns
 //! `Err` rather than an empty [`RosterFetch`], because an empty roster and
 //! "this whole reply is untrusted" must not look the same to a caller.
@@ -97,8 +97,12 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
 use crate::attestation::{attestation_material_v1, verify_attestation_v2};
 use crate::error::FabricError;
-use crate::proto::v1;
 use crate::sealing::verify_sealing_key_cross_signature;
+// QR-220: canonical wire types from message-kit (see `crate::proto`).
+// Aliased to `v1` so the reader-facing `v1::RosterEntry` spellings below —
+// which the doc comments and the D3 spec references both use — are
+// unchanged by the extraction.
+use message_kit::messages as v1;
 
 /// Bound on how many approver hops [`verify_link`] will walk before
 /// refusing to trust a chain. Real households are small and pairing chains

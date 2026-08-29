@@ -15,13 +15,19 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use prost::Message as _;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::error::FabricError;
 use crate::pairing::DeviceKeypair;
-use crate::proto::v1;
 use crate::transport::{self, TransportRx, TransportTx};
+// QR-220: the wire types come from message-kit now — this crate no longer
+// generates its own copy of `quickring.v1`. `messages` is message-kit's
+// hand-curated façade over the generated payload types; it is aliased to
+// `v1` here so the ~95 `v1::TPublish`-style references below stay
+// untouched, keeping this a mechanical repoint with no semantic diff in
+// the protocol core. That façade path is also the one that survives QR-33.
+use message_kit::messages as v1;
+use message_kit::{decode, encode, Body, Envelope, MAX_ENVELOPE_BYTES};
 
 /// The protocol version this client speaks.
 pub const PROTOCOL_VERSION: &str = "quickring.v1";
@@ -441,7 +447,7 @@ struct DeviceSigner<'a> {
 /// `FabricClient` must stay alive for this to resolve, same as any other
 /// pending operation on it.
 pub struct PairClaimWaiter {
-    rx: oneshot::Receiver<Result<v1::envelope::Body, FabricError>>,
+    rx: oneshot::Receiver<Result<Body, FabricError>>,
 }
 
 impl PairClaimWaiter {
@@ -453,7 +459,7 @@ impl PairClaimWaiter {
     /// wire).
     pub async fn wait(self, timeout: Duration) -> Result<PairClaimNotice, FabricError> {
         match tokio::time::timeout(timeout, self.rx).await {
-            Ok(Ok(Ok(v1::envelope::Body::DPairClaim(c)))) => {
+            Ok(Ok(Ok(Body::DPairClaim(c)))) => {
                 // All three F7 sealing fields travel together or none of
                 // them do — the hub's own `SealingClaim::from_wire` enforces
                 // this before it ever relays a `DPairClaim`, so a non-empty
@@ -494,7 +500,7 @@ pub struct PendingPairing {
     /// connection) survive for the duration of the wait — this is not
     /// used to send anything further.
     _core: Core,
-    rx: oneshot::Receiver<Result<v1::envelope::Body, FabricError>>,
+    rx: oneshot::Receiver<Result<Body, FabricError>>,
     /// Liveness marker for the heartbeat task spawned in
     /// `pair_claim_over` (QR-53). The heartbeat holds only a `Weak`
     /// clone of this and checks it each tick; once `PendingPairing`
@@ -522,7 +528,7 @@ impl PendingPairing {
             Err(_) => return Err(FabricError::Timeout),
         };
         let r = match body {
-            v1::envelope::Body::DPairResult(r) => r,
+            Body::DPairResult(r) => r,
             other => {
                 return Err(FabricError::Protocol(format!(
                     "expected DPairResult, got {other:?}"
@@ -603,7 +609,7 @@ impl WireTap {
     }
 }
 
-type ReplyTx = oneshot::Sender<Result<v1::envelope::Body, FabricError>>;
+type ReplyTx = oneshot::Sender<Result<Body, FabricError>>;
 
 struct Shared {
     /// Outstanding request tags → reply channels.
@@ -666,7 +672,7 @@ impl Shared {
 
     /// Record one envelope crossing the wire: into the early-events backlog
     /// (bounded) and out to live taps.
-    fn emit_wire(&self, direction: WireDirection, envelope: &v1::Envelope) {
+    fn emit_wire(&self, direction: WireDirection, envelope: &Envelope) {
         let event = {
             // Seq is allocated under the backlog lock so the backlog stays
             // strictly ordered and replay-dedupe by seq is sound.
@@ -689,7 +695,7 @@ impl Shared {
 
 #[derive(Clone)]
 struct Core {
-    out_tx: mpsc::Sender<v1::Envelope>,
+    out_tx: mpsc::Sender<Envelope>,
     shared: Arc<Shared>,
     next_tag: Arc<AtomicU32>,
 }
@@ -704,15 +710,11 @@ impl Core {
         }
     }
 
-    async fn request(&self, body: v1::envelope::Body) -> Result<v1::envelope::Body, FabricError> {
+    async fn request(&self, body: Body) -> Result<Body, FabricError> {
         self.request_tagged(self.alloc_tag(), body).await
     }
 
-    async fn request_tagged(
-        &self,
-        tag: u32,
-        body: v1::envelope::Body,
-    ) -> Result<v1::envelope::Body, FabricError> {
+    async fn request_tagged(&self, tag: u32, body: Body) -> Result<Body, FabricError> {
         // QR-230: a revoked session is closed to *everything*, enforced here
         // — the single choke point every request on this connection passes
         // through — rather than at each caller, so no future method can
@@ -728,7 +730,7 @@ impl Core {
             .expect("pending lock")
             .insert(tag, reply_tx);
 
-        let env = v1::Envelope {
+        let env = Envelope {
             tag,
             body: Some(body),
         };
@@ -764,7 +766,7 @@ impl Core {
 /// call sites differ only in what they send *after* this point (`THello`
 /// vs `TPair(CLAIM)`).
 fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn TransportRx>) -> Core {
-    let (out_tx, mut out_rx) = mpsc::channel::<v1::Envelope>(32);
+    let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(32);
     let shared = Arc::new(Shared::new());
 
     // Write task — the single writer for this connection.
@@ -773,7 +775,12 @@ fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn Transpo
     tokio::spawn(async move {
         while let Some(env) = out_rx.recv().await {
             write_shared.emit_wire(WireDirection::Outbound, &env);
-            if tx_half.send(env.encode_to_vec()).await.is_err() {
+            // `encode` is infallible in practice (it is a prost
+            // `encode_to_vec` behind a Result); there is no partial-encode
+            // state to recover to, so a failure here is a panic, not a
+            // silently dropped frame.
+            let frame = encode(&env).expect("encode envelope").to_vec();
+            if tx_half.send(frame).await.is_err() {
                 break;
             }
         }
@@ -791,7 +798,12 @@ fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn Transpo
                     break;
                 }
             };
-            match v1::Envelope::decode(bytes.as_slice()) {
+            // Enforces MAX_ENVELOPE_BYTES before parsing. This crate did
+            // not check the frame ceiling before QR-220 — message-kit's
+            // `decode` does, so an oversize inbound frame is now rejected
+            // rather than parsed. No conforming peer can hit this: 1 MiB is
+            // the protocol's hard limit, not a local policy.
+            match decode(bytes.as_slice(), MAX_ENVELOPE_BYTES) {
                 Ok(env) => {
                     read_shared.emit_wire(WireDirection::Inbound, &env);
                     dispatch(env, &read_shared).await
@@ -903,16 +915,16 @@ impl FabricClient {
         // 1. Version negotiation. Capture the server's proof-of-possession
         //    challenge (empty if the hub does not issue one).
         let body = core
-            .request(v1::envelope::Body::TVersion(v1::TVersion {
+            .request(Body::TVersion(v1::TVersion {
                 version: PROTOCOL_VERSION.to_string(),
                 max_envelope_size: 0,
             }))
             .await?;
         let (hello_challenge, negotiated_max_envelope_size, server_version) = match body {
-            v1::envelope::Body::RVersion(v) if v.version == PROTOCOL_VERSION => {
+            Body::RVersion(v) if v.version == PROTOCOL_VERSION => {
                 (v.hello_challenge, v.max_envelope_size, v.server_version)
             }
-            v1::envelope::Body::RVersion(v) => {
+            Body::RVersion(v) => {
                 return Err(FabricError::Protocol(format!(
                     "hub speaks unsupported version {}",
                     v.version
@@ -943,7 +955,7 @@ impl FabricClient {
 
         // 2. Hello (authenticate + identify the device).
         let body = core
-            .request(v1::envelope::Body::THello(v1::THello {
+            .request(Body::THello(v1::THello {
                 auth: Some(v1::t_hello::Auth::BearerToken(bearer_token.to_string())),
                 device_id: device_id.to_string(),
                 resume_token: None,
@@ -957,7 +969,7 @@ impl FabricClient {
             }))
             .await?;
         let session = match body {
-            v1::envelope::Body::RHello(h) => SessionInfo {
+            Body::RHello(h) => SessionInfo {
                 session_id: h.session_id,
                 account_id: h.account_id,
                 device_id: device_id.to_string(),
@@ -989,7 +1001,7 @@ impl FabricClient {
             interval.tick().await; // the first tick fires immediately — skip it
             loop {
                 interval.tick().await;
-                let ping = v1::envelope::Body::TPing(v1::TPing {
+                let ping = Body::TPing(v1::TPing {
                     client_time_ms: now_ms(),
                 });
                 if heartbeat.request(ping).await.is_err() {
@@ -1064,7 +1076,7 @@ impl FabricClient {
     ) -> Result<PublishReceipt, FabricError> {
         let body = self
             .core
-            .request(v1::envelope::Body::TPublish(v1::TPublish {
+            .request(Body::TPublish(v1::TPublish {
                 topic: topic.to_string(),
                 payload,
                 client_message_id: None,
@@ -1072,7 +1084,7 @@ impl FabricClient {
             }))
             .await?;
         match body {
-            v1::envelope::Body::RPublish(r) => Ok(PublishReceipt {
+            Body::RPublish(r) => Ok(PublishReceipt {
                 message_id: r.message_id,
                 server_time_ms: r.server_time_ms,
             }),
@@ -1169,15 +1181,22 @@ impl FabricClient {
             .core
             .request_tagged(
                 tag,
-                v1::envelope::Body::TSubscribe(v1::TSubscribe {
+                // QR-134: a subscription is ALWAYS forward-only. `since_ms`
+                // (field 2) is `reserved` in the canonical schema — catch-up
+                // across a gap is `TCatchUp`'s job and `TCatchUp`'s alone,
+                // one catch-up path rather than two. This crate's stale
+                // vendored copy still declared the field and passed `None`
+                // here, so it was never encoded: dropping it is a zero-byte
+                // change, pinned by `t_subscribe_encodes_no_since_ms_field`
+                // in tests/golden_vectors.rs.
+                Body::TSubscribe(v1::TSubscribe {
                     topic: topic.to_string(),
-                    since_ms: None,
                 }),
             )
             .await;
 
         match result {
-            Ok(v1::envelope::Body::RSubscribe(r)) => Ok(Subscription {
+            Ok(Body::RSubscribe(r)) => Ok(Subscription {
                 subscription_id: r.subscription_id,
                 topic: r.topic,
                 rx: delivery_rx,
@@ -1244,12 +1263,12 @@ impl FabricClient {
     ) -> Result<crate::roster::RosterFetch, FabricError> {
         let body = self
             .core
-            .request(v1::envelope::Body::TRoster(v1::TRoster {
+            .request(Body::TRoster(v1::TRoster {
                 device_ids: device_ids.to_vec(),
             }))
             .await?;
         let reply = match body {
-            v1::envelope::Body::RRoster(r) => r,
+            Body::RRoster(r) => r,
             other => {
                 return Err(FabricError::Protocol(format!(
                     "expected RRoster, got {other:?}"
@@ -1407,7 +1426,7 @@ impl FabricClient {
             .core
             .request_tagged(
                 tag,
-                v1::envelope::Body::TPair(v1::TPair {
+                Body::TPair(v1::TPair {
                     step: v1::PairStep::Initiate as i32,
                     step_body: Some(v1::t_pair::StepBody::Initiate(v1::TPairInitiate {
                         label: label.to_string(),
@@ -1417,7 +1436,7 @@ impl FabricClient {
             .await;
 
         match result {
-            Ok(v1::envelope::Body::RPair(v1::RPair {
+            Ok(Body::RPair(v1::RPair {
                 step_body: Some(v1::r_pair::StepBody::Initiated(r)),
                 ..
             })) => Ok((
@@ -1528,7 +1547,7 @@ impl FabricClient {
         };
         let body = self
             .core
-            .request(v1::envelope::Body::TPair(v1::TPair {
+            .request(Body::TPair(v1::TPair {
                 step: v1::PairStep::Approve as i32,
                 step_body: Some(v1::t_pair::StepBody::Approve(v1::TPairApprove {
                     pair_session_id: pair_session_id.to_string(),
@@ -1538,7 +1557,7 @@ impl FabricClient {
             }))
             .await?;
         match body {
-            v1::envelope::Body::RPair(v1::RPair {
+            Body::RPair(v1::RPair {
                 step_body: Some(v1::r_pair::StepBody::Complete(c)),
                 ..
             }) => Ok(PairApproved {
@@ -1582,14 +1601,14 @@ impl FabricClient {
 
         // 1. Version negotiation — identical to connect_over.
         let body = core
-            .request(v1::envelope::Body::TVersion(v1::TVersion {
+            .request(Body::TVersion(v1::TVersion {
                 version: PROTOCOL_VERSION.to_string(),
                 max_envelope_size: 0,
             }))
             .await?;
         match body {
-            v1::envelope::Body::RVersion(v) if v.version == PROTOCOL_VERSION => {}
-            v1::envelope::Body::RVersion(v) => {
+            Body::RVersion(v) if v.version == PROTOCOL_VERSION => {}
+            Body::RVersion(v) => {
                 return Err(FabricError::Protocol(format!(
                     "hub speaks unsupported version {}",
                     v.version
@@ -1631,7 +1650,7 @@ impl FabricClient {
         let result = core
             .request_tagged(
                 tag,
-                v1::envelope::Body::TPair(v1::TPair {
+                Body::TPair(v1::TPair {
                     step: v1::PairStep::Claim as i32,
                     step_body: Some(v1::t_pair::StepBody::Claim(v1::TPairClaim {
                         pair_session_id: pair_session_id.to_string(),
@@ -1656,7 +1675,7 @@ impl FabricClient {
             .await;
 
         match result {
-            Ok(v1::envelope::Body::RPair(v1::RPair {
+            Ok(Body::RPair(v1::RPair {
                 step_body: Some(v1::r_pair::StepBody::Claimed(r)),
                 ..
             })) => {
@@ -1680,7 +1699,7 @@ impl FabricClient {
                         if heartbeat_alive_weak.upgrade().is_none() {
                             break; // PendingPairing dropped — outcome resolved or abandoned
                         }
-                        let ping = v1::envelope::Body::TPing(v1::TPing {
+                        let ping = Body::TPing(v1::TPing {
                             client_time_ms: now_ms(),
                         });
                         if heartbeat.request(ping).await.is_err() {
@@ -1726,8 +1745,8 @@ impl FabricClient {
 
 /// Route one inbound envelope: replies to their pending request, deliveries to
 /// their subscription stream.
-async fn dispatch(env: v1::Envelope, shared: &Arc<Shared>) {
-    use v1::envelope::Body;
+async fn dispatch(env: Envelope, shared: &Arc<Shared>) {
+    use Body;
     match env.body {
         Some(Body::DDeliver(d)) => {
             let tx = {
@@ -1959,8 +1978,8 @@ async fn dispatch(env: v1::Envelope, shared: &Arc<Shared>) {
 }
 
 /// The wire type name of an envelope body (for the QR-9 tap).
-fn body_kind(body: &Option<v1::envelope::Body>) -> &'static str {
-    use v1::envelope::Body;
+fn body_kind(body: &Option<Body>) -> &'static str {
+    use Body;
     match body {
         Some(Body::TVersion(_)) => "TVersion",
         Some(Body::RVersion(_)) => "RVersion",
@@ -2002,7 +2021,7 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use v1::envelope::Body;
+    use Body;
 
     // ---- in-memory mock transport + scripted mock hub ----------------------
 
@@ -2030,11 +2049,12 @@ mod tests {
     }
 
     fn env_of(tag: u32, body: Body) -> Vec<u8> {
-        v1::Envelope {
+        encode(&Envelope {
             tag,
             body: Some(body),
-        }
-        .encode_to_vec()
+        })
+        .expect("encode")
+        .to_vec()
     }
 
     /// Spawn a scripted hub; returns the client-side transport halves.
@@ -2046,7 +2066,7 @@ mod tests {
         tokio::spawn(async move {
             let mut held: Vec<(u32, v1::TPublish)> = Vec::new();
             while let Some(frame) = client_out_rx.recv().await {
-                let env = v1::Envelope::decode(frame.as_slice()).expect("decode");
+                let env = decode(frame.as_slice(), MAX_ENVELOPE_BYTES).expect("decode");
                 let tag = env.tag;
                 match env.body.expect("body") {
                     Body::TVersion(_) => {
@@ -2192,7 +2212,7 @@ mod tests {
         let (hub_out_tx, hub_out_rx) = mpsc::channel::<Vec<u8>>(32);
         tokio::spawn(async move {
             while let Some(frame) = client_out_rx.recv().await {
-                let env = v1::Envelope::decode(frame.as_slice()).expect("decode");
+                let env = decode(frame.as_slice(), MAX_ENVELOPE_BYTES).expect("decode");
                 let tag = env.tag;
                 match env.body.expect("body") {
                     Body::TVersion(_) => {
@@ -2379,7 +2399,7 @@ mod tests {
 
         tokio::spawn(async move {
             while let Some(frame) = client_out_rx.recv().await {
-                let env = v1::Envelope::decode(frame.as_slice()).expect("decode");
+                let env = decode(frame.as_slice(), MAX_ENVELOPE_BYTES).expect("decode");
                 let tag = env.tag;
                 match env.body.expect("body") {
                     Body::TVersion(_) => {
@@ -2729,7 +2749,7 @@ mod tests {
 
         tokio::spawn(async move {
             while let Some(frame) = client_out_rx.recv().await {
-                let env = v1::Envelope::decode(frame.as_slice()).expect("decode");
+                let env = decode(frame.as_slice(), MAX_ENVELOPE_BYTES).expect("decode");
                 let tag = env.tag;
                 match env.body.expect("body") {
                     Body::TVersion(_) => {

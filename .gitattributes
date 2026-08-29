@@ -1,0 +1,10 @@
+# The golden wire vectors are byte-exact protobuf encodings, vendored from
+# slash-builder/message-kit and compared byte-for-byte against
+# `message_kit::encode`'s output (tests/golden_vectors.rs). Any text handling
+# — EOL normalization, whitespace fixing, a merge driver — would silently
+# corrupt them and turn the wire-compat gate into a liar. Mark them binary
+# explicitly rather than trusting auto-detection; several of these files are
+# short enough that git guesses "text" on its own.
+#
+# Mirrors message-kit's own .gitattributes for the same corpus.
+tests/golden/*.bin binary

@@ -1,8 +1,24 @@
 # ADR-0001: The wire contract — not the SDK — is Quickring's portability boundary
 
-**Status:** Accepted
+**Status:** Accepted. **§1 amended 2026-08-29 by ADR-0007 (QR-220).**
 **Date:** 2026-06-05
 **Deciders:** Douglas Lockamy (Lockamy Studios); Messaging Architect; DeviceNix / message-kit owners (compat sign-off)
+
+> **Amendment (ADR-0007, 2026-08-29).** This ADR's thesis — *the wire contract,
+> not the SDK, is the portability boundary* — stands unchanged, and so do §2,
+> §3, and §4. Only §1's mechanism changed: Fabric Kit no longer vendors the
+> `.proto` and generates its own Rust types. It now takes a `message-kit` crate
+> dependency for the envelope, because a vendored second copy of the schema had
+> already drifted from canonical twice. The `.proto` remains a language-neutral
+> artifact and non-Rust clients (Roku, BrightScript, JS) still owe nothing to
+> any crate — that was never the portable part.
+>
+> §1's stated worry, that a crate dependency drags DeviceNix runtime
+> assumptions into every client, **was correct and is currently live**:
+> `message-kit` ships the wire layer and the `AF_UNIX` local-bus runtime in one
+> crate, so `tokio-seqpacket` is now in this crate's tree, unused. ADR-0007
+> records the mitigation that owes — a default-off feature split in message-kit
+> — and the messaging architect owns it.
 
 ## Context
 

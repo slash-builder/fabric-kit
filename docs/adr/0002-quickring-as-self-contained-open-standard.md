@@ -8,7 +8,21 @@ that adopts the Quickring envelope as its canonical bus format).
 message-kit owners (adoption sign-off)
 **Builds on:** ADR-0001 (the wire contract is the portability boundary)
 
-## Context
+> **Amendment (ADR-0007, 2026-08-29, QR-220).** §3's second clause — *"fabric-kit
+> generates its types from the vendored `.proto`; the `message-kit` crate
+> dependency stays out permanently"* — no longer holds. fabric-kit deleted its
+> vendored copy and now consumes message-kit's canonical generated types.
+>
+> §3's *first* clause is unaffected and is in fact the reason for the change:
+> implementations consume the spec, never each other's code — and a vendored
+> second copy of the spec was itself a drift generator, which had already
+> produced two documented deviations from canonical. Everything else in this
+> ADR stands: Quickring is still one self-contained open standard, still owned
+> and versioned by Quickring, and message-kit and fabric-kit are still
+> conforming implementations rather than owners of it. The seam moved by one
+> layer, from "re-derive the types from a copy of the schema" to "consume the
+> one set of generated types." There is still exactly one standard — now with
+> exactly one Rust generation of it.
 
 ADR-0001 established that Quickring's portability boundary is the *wire
 contract*, consumed as a shared `.proto`, not a crate. It left open how the

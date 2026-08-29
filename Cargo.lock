@@ -351,10 +351,8 @@ dependencies = [
  "futures-util",
  "hex",
  "hpke",
+ "message-kit",
  "pretty_assertions",
- "prost",
- "prost-build",
- "protox",
  "rand",
  "redis",
  "serde",
@@ -380,6 +378,15 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "filedesc"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4960c866d9cf4c48f64f11ef0020c98900d0cb32e9b019c000ed838470daa1d"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -800,6 +807,22 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "message-kit"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protox",
+ "thiserror",
+ "tokio",
+ "tokio-seqpacket",
+ "tracing",
+]
 
 [[package]]
 name = "miette"
@@ -1560,6 +1583,17 @@ checksum = "775e0c0f0adb3a2f22a00c4745d728b479985fc15ee7ca6a2608388c5569860f"
 dependencies = [
  "rustls",
  "rustls-pki-types",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-seqpacket"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5bd945d255b714161fa3e358a9b0d2d76b24d2429944e8ed4f2119984daed0ec"
+dependencies = [
+ "filedesc",
+ "libc",
  "tokio",
 ]
 
