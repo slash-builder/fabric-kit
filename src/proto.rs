@@ -1,113 +1,75 @@
-//! Generated Quickring protocol types (v1).
+//! Deprecated compatibility shim over the canonical `quickring.v1` wire
+//! types, which now live in **message-kit** (QR-220).
 //!
-//! Generated at build time by `build.rs` (protox + prost-build) from the
-//! **vendored canonical schema** `proto/quickring/v1/quickring.proto` — a pinned
-//! copy of the Quickring wire standard (see `proto/VENDORED.md` and ADR-0002).
-//! Do not edit the generated code, and do not edit the vendored `.proto` here;
-//! the source of truth is `quickring/quickring.me`.
+//! ## What changed
 //!
-//! The schema is self-describing: every message rides in a single
-//! [`v1::Envelope`] whose `body` oneof enumerates all v1 message types. The
-//! base layer (envelope, tag, T/R/D, RError, addressing) is what DeviceNix
-//! message-kit implements on-device; the fabric layer (sessions, pub/sub,
-//! pairing, presence, catch-up) is the hub's.
+//! This module used to be generated at build time by a `build.rs`
+//! (`protox` + `prost-build`) from a *vendored copy* of the `quickring.v1`
+//! schema kept in this repo. That vendored copy was a second definition of
+//! a contract that must only ever have one, and it had already drifted:
+//! it still declared `TSubscribe.since_ms` (field 2) after QR-134 retired
+//! and `reserved` it upstream.
+//!
+//! QR-220 deleted the vendored `.proto`, the `build.rs`, and the generated
+//! module. `message-kit` owns the single canonical copy of the schema and
+//! generates the types once; this crate consumes them. **One versioned wire
+//! format, never two.** A message is never transcoded — crossing the box
+//! boundary reframes the same bytes from an `AF_UNIX` datagram into a
+//! WebSocket frame and back.
+//!
+//! This is *not* the QR-33 rename: the protobuf package is still
+//! `quickring.v1`, the `WIRE_PROTOCOL` string is still `"quickring.v1"`,
+//! and not one byte on the wire moved. That was verified, not assumed —
+//! see `tests/golden_vectors.rs`, which pins all 35 canonical vectors and
+//! passed identically before and after this change.
+//!
+//! ## Why this module still exists
+//!
+//! `pub mod proto` was public API. This crate is published to the Nexus
+//! `lockamy` registry and consumed as `fabric-kit = { version = "0.1" }`,
+//! so deleting the path outright would be a silent breaking change *inside
+//! a semver-compatible range* — cargo would happily resolve the new version
+//! into `quickring/api` and the qr-glue crates and break their builds with
+//! no version signal. Soft transitions over hard ones: add, migrate, then
+//! remove.
+//!
+//! These are re-exports, not definitions — there is still exactly one
+//! generated copy of the schema, in message-kit. Nothing here can drift
+//! from it, because there is no `.proto` in this repo to drift.
+//!
+//! ## Migrating
+//!
+//! Import from `message_kit` (or this crate's root re-exports) instead:
+//!
+//! | Old | New |
+//! |---|---|
+//! | `fabric_kit::proto::v1::Envelope` | `message_kit::Envelope` |
+//! | `fabric_kit::proto::v1::envelope::Body` | `message_kit::Body` |
+//! | `fabric_kit::proto::v1::TPublish` | `message_kit::messages::TPublish` |
+//!
+//! Prefer `message_kit::messages::*` over the generated module path: that
+//! façade is hand-curated specifically so the import path survives QR-33,
+//! when the proto package and generated Rust module both rename with zero
+//! wire consequence.
+//!
+//! **Scheduled for removal at QR-33**, which is a major bump and therefore
+//! the correct place to take the break.
 
-/// `quickring.v1` — the generated protobuf module (the full canonical schema).
+/// The `quickring.v1` wire types.
+///
+/// Deprecated: re-exports of message-kit's canonical types, kept so
+/// existing `fabric_kit::proto::v1::*` paths keep resolving. See the module
+/// docs for the migration table.
+#[deprecated(
+    since = "0.2.0",
+    note = "the quickring.v1 types now live in message-kit (QR-220). Import \
+            `message_kit::messages::*`, `message_kit::Envelope`, and \
+            `message_kit::Body` instead. This shim is removed at QR-33."
+)]
 pub mod v1 {
-    // Generated code; keep lints off the include.
-    #![allow(clippy::all, clippy::pedantic, missing_docs)]
-    include!(concat!(env!("OUT_DIR"), "/quickring.v1.rs"));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::v1;
-    use pretty_assertions::assert_eq;
-    use prost::Message;
-
-    // A fabric message rides in the Envelope's `body` oneof, and the whole
-    // Envelope round-trips. This is the core wire shape (ADR-0002).
-    #[test]
-    fn envelope_carries_tpublish() {
-        let env = v1::Envelope {
-            tag: 5,
-            body: Some(v1::envelope::Body::TPublish(v1::TPublish {
-                topic: "account/acct_123/broadcast".to_string(),
-                payload: b"hello quickring".to_vec(),
-                client_message_id: None,
-                payload_type: Some("post".to_string()),
-            })),
-        };
-
-        let decoded =
-            v1::Envelope::decode(env.encode_to_vec().as_slice()).expect("decode Envelope");
-        assert_eq!(env, decoded);
-
-        match decoded.body {
-            Some(v1::envelope::Body::TPublish(p)) => {
-                assert_eq!(p.topic, "account/acct_123/broadcast");
-            }
-            other => panic!("unexpected body variant: {other:?}"),
-        }
-    }
-
-    // A D-push (tag 0) carrying RHello with a nested repeated PresenceDigest.
-    #[test]
-    fn envelope_carries_rhello_with_presence() {
-        let env = v1::Envelope {
-            tag: 1,
-            body: Some(v1::envelope::Body::RHello(v1::RHello {
-                session_id: "sess_1".to_string(),
-                account_id: "acct_123".to_string(),
-                resume_token: b"rt".to_vec(),
-                presence_digest: vec![v1::DevicePresence {
-                    device_id: "dev_a".to_string(),
-                    state: v1::PresenceState::PresenceOnline as i32,
-                    last_seen_ms: 1_730_000_000_000,
-                    client_info: None,
-                }],
-                server_time_ms: 1_730_000_000_000,
-            })),
-        };
-
-        let decoded =
-            v1::Envelope::decode(env.encode_to_vec().as_slice()).expect("decode Envelope");
-        assert_eq!(env, decoded);
-    }
-
-    // The pairing flow uses a nested oneof inside TPair; round-trip it.
-    #[test]
-    fn tpair_nested_oneof_round_trips() {
-        let tpair = v1::TPair {
-            step: v1::PairStep::Claim as i32,
-            step_body: Some(v1::t_pair::StepBody::Claim(v1::TPairClaim {
-                pair_session_id: "ps_1".to_string(),
-                new_device_pubkey: b"pubkey".to_vec(),
-                client_info: None,
-                proposed_device_name: "Doug's iPad".to_string(),
-                // F7 (encryption.md §5.3) — empty here since this test only
-                // exercises the nested-oneof round trip, not a real claim.
-                new_device_sealing_pubkey: Vec::new(),
-                new_device_sealing_binding_sig: Vec::new(),
-                sealing_created_at_ms: 0,
-            })),
-        };
-
-        let decoded = v1::TPair::decode(tpair.encode_to_vec().as_slice()).expect("decode TPair");
-        assert_eq!(tpair, decoded);
-        assert!(matches!(
-            decoded.step_body,
-            Some(v1::t_pair::StepBody::Claim(_))
-        ));
-    }
-
-    // Guards the canonical ErrorCode / PresenceState numbering against drift.
-    #[test]
-    fn enum_numbering_is_stable() {
-        assert_eq!(v1::ErrorCode::TagInUse as i32, 10);
-        assert_eq!(v1::ErrorCode::TopicUnauthorized as i32, 21);
-        assert_eq!(v1::ErrorCode::CatchupHorizonExceeded as i32, 30);
-        assert_eq!(v1::ErrorCode::PairSignatureInvalid as i32, 42);
-        assert_eq!(v1::PresenceState::PresenceOnline as i32, 2);
-    }
+    /// `Envelope`'s `body` oneof — `v1::envelope::Body`.
+    pub use message_kit::envelope;
+    /// Every `quickring.v1` payload type, via message-kit's curated façade.
+    pub use message_kit::messages::*;
+    pub use message_kit::Envelope;
 }

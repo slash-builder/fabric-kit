@@ -8,6 +8,73 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **QR-220 — this crate no longer vendors the `quickring.v1` schema or
+  generates its own envelope types.** `proto/`, `proto/VENDORED.md`,
+  `build.rs`, and the generated `proto::v1` module are deleted;
+  `message-kit` owns the one canonical copy and this crate consumes it
+  through `message_kit::messages::*`, `Envelope`, `Body`, and
+  `{encode, decode}`. There is no protobuf toolchain in the build anymore
+  (`protox`/`prost-build` are gone) and no direct `prost` dependency.
+  See ADR-0007, which amends ADR-0001 §1 and ADR-0002 §3.
+
+  **The wire did not move, and it was proven rather than argued.** A new
+  gate at `tests/golden_vectors.rs` pins 35 vectors copied byte-for-byte
+  from message-kit's canonical corpus; each must decode and re-encode
+  byte-identically. Because `prost` drops unknown fields, a byte match
+  there is a real schema-equivalence check, not a parser smoke test. The
+  suite was run against the **pre**-refactor vendored types and the
+  **post**-refactor message-kit types with only its import block differing:
+  **35/35 identical both times.** This crate previously had no wire-level
+  test at all.
+
+  This is **not** the QR-33 rename — the protobuf package is still
+  `quickring.v1` and `WIRE_PROTOCOL` is still `"quickring.v1"`.
+
+  The vendored copy had already drifted from canonical in two places, both
+  worth zero bytes on the wire and both now resolved:
+  `RVersion.server_version` (field 4), added here unratified on 2026-08-20
+  and since ratified upstream with identical number and type; and
+  `TSubscribe.since_ms` (field 2), retired and `reserved` upstream by
+  QR-134 but still declared here.
+
+- **`TSubscribe.since_ms` is gone (QR-134).** A subscription is always
+  forward-only; catch-up across a gap is `TCatchUp`'s job alone. The one
+  call site passed `since_ms: None`, so the field was never encoded —
+  removing it is a zero-byte change, pinned by
+  `t_subscribe_encodes_no_since_ms_field`.
+
+- **Inbound frames are now checked against the 1 MiB `MAX_ENVELOPE_BYTES`
+  ceiling before parsing.** This crate did not enforce the frame ceiling
+  before; `message_kit::decode` does. No conforming peer can hit it — 1 MiB
+  is the protocol's hard limit, not a local policy.
+
+### Deprecated
+
+- **`fabric_kit::proto::v1`** — kept as a re-export shim over message-kit's
+  canonical types so existing `fabric_kit::proto::v1::*` imports keep
+  resolving, and **removed at QR-33**. It was public API, and this crate
+  ships to the Nexus `lockamy` registry as `fabric-kit = { version = "0.1" }`;
+  deleting the path outright would have been a breaking change inside a
+  semver-compatible range, which cargo would have resolved into
+  `quickring/api` and the qr-glue crates with no version signal. Migrate to
+  `message_kit::messages::*` / `message_kit::{Envelope, Body}` — prefer the
+  `messages` façade, whose paths survive QR-33.
+
+### Known issue
+
+- `message-kit` currently ships the wire layer and the `AF_UNIX
+  SOCK_SEQPACKET` local-bus runtime in a single crate, so `tokio-seqpacket`
+  is now an unconditional transitive dependency here **and is entirely
+  unused** — this crate touches none of message-kit's `router`,
+  `transport`, `messenger`, or `handler`. This is the reduced form of the
+  cost ADR-0001 §1 warned about. The owed fix is a default-off feature
+  split in message-kit plus `default-features = false` here (ADR-0007).
+  QR-220 did not cross-compile for Apple targets; `tokio-seqpacket` carries
+  explicit `macos`/`ios` cfg branches so no break is expected, but that is
+  "no evidence of a break," not a verified iOS build.
+
 ### Security
 
 - **QR-228 — E0's live seal path was unauthenticated: anyone who could read

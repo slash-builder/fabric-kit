@@ -42,7 +42,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # connectivity against the newly-live production hub.
 tokio-tungstenite = { version = "0.21", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
-prost = "0.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"
@@ -113,16 +112,26 @@ subtle = "2"
 # surfaces as an inscrutable trait-bound error, not a version conflict.
 
 # Internal Kit deps — published to nexus.softsurve.com cargo-hosted.
-# Switch to `version = "..."` once first releases land; using path-style
-# dependencies during scaffold so the workspace builds even before the
-# Nexus registry has anything in it.
-# message-kit = { version = "0.1", registry = "lockamy" }
 # identity-kit = { version = "0.1", registry = "lockamy" }
+#
+# QR-220: the wire contract. This crate no longer vendors the `quickring.v1`
+# schema and no longer generates its own envelope types — message-kit owns
+# the one canonical copy and this crate consumes it. One versioned wire
+# format, never two, and it is never transcoded: crossing the box boundary
+# only reframes the same bytes.
+#
+# Registry (not path) so CI/prod resolve the published crate; uncomment the
+# path override for local dev against an unpublished message-kit — the same
+# pattern quickring/api uses for this crate.
+message-kit = { version = "0.1", registry = "lockamy" }
+# message-kit = { path = "../../slash-builder/message-kit" }
 
-[build-dependencies]
-# Pure-Rust protobuf toolchain — no system `protoc` needed (see build.rs).
-prost-build = "0.13"
-protox = "0.7"
+# No `[build-dependencies]`: `prost-build` + `protox` and `build.rs` were
+# only ever there to compile this crate's vendored copy of the schema, and
+# QR-220 deleted it. There is also no direct `prost` dependency anymore —
+# `message_kit::{encode, decode}` is the only envelope codec this crate
+# uses, so prost is an implementation detail of message-kit, not a thing
+# this crate reaches past its dependency to touch.
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }

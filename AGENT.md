@@ -65,10 +65,15 @@ DeviceNix.
 
 - Rust 2021 edition.
 - `tokio` (rt-multi-thread, macros, sync, time, net).
-- `prost` for protobuf. The Quickring fabric messages are generated from
-  `proto/` at build time (`protox` + `prost-build`, pure-Rust — no system
-  `protoc`). The envelope is consumed as a **shared wire-spec `.proto`**, not
-  as a `message-kit` crate dependency (see ADR-0001).
+- **`message-kit` for the wire types** (QR-220 / ADR-0007). This crate no
+  longer vendors the `quickring.v1` schema and no longer generates its own
+  envelope types — message-kit owns the one canonical copy and this crate
+  consumes it via `message_kit::messages::*`, `Envelope`, `Body`, and
+  `{encode, decode}`. There is no `build.rs`, no protobuf toolchain, and no
+  direct `prost` dependency. `fabric_kit::proto::v1` remains as a deprecated
+  re-export shim, removed at QR-33.
+  *Wire-compat gate:* `tests/golden_vectors.rs` — 35 vectors pinned
+  byte-for-byte against message-kit's canonical corpus.
 - `serde` + `serde_json`.
 - `tracing`.
 - `thiserror`.
@@ -114,9 +119,16 @@ Fabric Kit must stay buildable and shippable on every target platform,
 including ones that cannot run a Rust crate (Roku, arbitrary languages).
 
 - **Depends on:**
-  - The **Quickring standard's `.proto`** — vendored as a pinned copy from
-    quickring.me and consumed as a generated artifact. NOT the `message-kit`
-    crate (its Cargo entry stays commented out, permanently).
+  - **`message-kit`**, for the canonical `quickring.v1` envelope types only
+    (ADR-0007 amends ADR-0001 §1 here — the crate dependency is no longer
+    excluded, because a vendored second copy of the schema had already
+    drifted from canonical twice). Portability is unaffected: the `.proto`
+    is still language-neutral and non-Rust clients (Roku, BrightScript, JS)
+    still owe nothing to any crate.
+    *Known cost:* message-kit currently ships the wire layer and the
+    `AF_UNIX` local-bus runtime in one crate, so `tokio-seqpacket` is in
+    this tree unused. A default-off feature split is the owed mitigation —
+    see ADR-0007.
   - **Identity types** (account / family-graph shapes) as proto/types —
     NOT the Identity Kit server crate (which pulls Auth0).
 - **Depended on by:** Quickring Courier (consumer app), Refraction UI
@@ -157,12 +169,17 @@ implemented (`pub` to Nexus dart-hosted, etc.).
 
 ## Open work
 
-- [x] Canonical schema adopted: the full Quickring standard `.proto` is
-      published in `quickring/quickring.me` (tag `v0`) and **vendored here**
-      (`proto/`, see `proto/VENDORED.md`) — generated artifact, never a crate
-      dependency (ADR-0001/0002). The earlier message-kit stub is gone.
-- [x] Envelope proto/spec home: `quickring/quickring.me` (with
-      `docs/protocol.md`); fabric-kit vendors a pinned copy.
+- [x] Canonical schema adopted, then **de-vendored** (QR-220, ADR-0007):
+      this crate no longer keeps a copy of the standard `.proto` at all.
+      message-kit holds the one canonical copy and generates the types once;
+      this crate consumes them. `proto/` and `build.rs` are deleted.
+- [x] Envelope proto/spec home: canonical schema in `slash-builder/hearth`
+      (prose spec: `quickring/quickring.me` `docs/protocol.md`), generated
+      into Rust by `slash-builder/message-kit`.
+- [ ] **Owed:** a default-off feature split in message-kit so the wire layer
+      is consumable without the `AF_UNIX` local-bus runtime, then
+      `default-features = false` here (ADR-0007). Do this before relying on
+      Courier's Apple targets.
 - [x] DeviceNix signed off (2026-06-05) to adopt the Quickring envelope as
       message-kit's canonical bus format — DEV-1, DEV-2 reframed.
 - [ ] Quickring standard's versioning/compatibility policy + cross-impl
