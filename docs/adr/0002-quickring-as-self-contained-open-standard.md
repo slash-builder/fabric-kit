@@ -8,6 +8,31 @@ that adopts the Quickring envelope as its canonical bus format).
 message-kit owners (adoption sign-off)
 **Builds on:** ADR-0001 (the wire contract is the portability boundary)
 
+> **Amendment, 2026-08-29 (CLUS-53) — pointer correction, not a re-decision.**
+> This ADR was written on 2026-06-05 and repeatedly names
+> `quickring/quickring.me` as the home of the normative spec and the canonical
+> `.proto`. **That is no longer where they live.** On 2026-08-22 the spec and
+> schema were extracted to **`slash-builder/hearth`** (`quickring.me@53bf891`),
+> because a protocol meant to be independently implementable should not live
+> inside the consumer marketing site's repo; `quickring.me`'s `main` no longer
+> contains a `proto/` directory at all.
+>
+> | | Then (as written below) | Now (canonical) |
+> |---|---|---|
+> | Schema | `quickring/quickring.me` `proto/quickring/v1/quickring.proto` | `slash-builder/hearth` `proto/quickring/v1/quickring.proto` |
+> | Prose spec | `quickring/quickring.me/docs/protocol.md` | `slash-builder/hearth/docs/protocol.md` |
+> | Encryption spec | — | `slash-builder/hearth/docs/encryption.md` |
+> | This repo | `quickring/fabric-kit` | `slash-builder/fabric-kit` |
+> | message-kit | `devicenix/core` | `slash-builder/message-kit` (own repo; DeviceNix retired into BenixOS / SlashBuilder 2026-08-22) |
+>
+> The **decision** stands unchanged: one self-contained open standard, owned by
+> no implementation; every implementation vendors a pinned copy. Only the
+> addresses moved. The body below is left as written (it is the historical
+> record); read every `quickring/quickring.me` in it as `slash-builder/hearth`,
+> and see § References for the corrected pointers. The protocol's engineering
+> name is now **Hearth**; the `quickring.v1` package name and the WebSocket
+> subprotocol id are unchanged pending the coordinated rename under **QR-33**.
+
 ## Context
 
 ADR-0001 established that Quickring's portability boundary is the *wire
@@ -101,8 +126,15 @@ plan.
 
 ## Action Items
 
-1. [ ] Stand up the normative standard in `quickring/quickring.me`: the
-       envelope + fabric spec, the canonical `.proto`, and the JSON profile (QR-31).
+> Paths in items 1 and 5 are superseded — see the 2026-08-29 amendment at the
+> top. The standard's home is `slash-builder/hearth`.
+
+1. [x] Stand up the normative standard — **done, and it lives in
+       `slash-builder/hearth`** (extracted from `quickring/quickring.me`
+       2026-08-22): the envelope + fabric spec (`docs/protocol.md`), the
+       encryption spec (`docs/encryption.md`), and the canonical `.proto`
+       (`proto/quickring/v1/quickring.proto`). The JSON profile (QR-31) is
+       still outstanding.
 2. [x] **DeviceNix sign-off recorded 2026-06-05** — DEV-1 and DEV-2 reframed:
        message-kit implements the standard and adopts the Quickring envelope as
        canonical.
@@ -111,11 +143,18 @@ plan.
 4. [x] Reframed: message-kit is a *conforming implementation* of the Quickring
        standard's envelope, not its owner (DEV-1, DEV-2; noted on QR-13).
 5. [ ] fabric-kit continues to vendor a pinned copy of the canonical `.proto`
-       from quickring.me.
+       — **from `slash-builder/hearth`**, not quickring.me. (fabric-kit's
+       current pin still predates the move; re-pointing it is tracked with the
+       QR-13 re-base, at which point fabric-kit stops vendoring entirely and
+       consumes published message-kit.)
 
 ## References
 
 - ADR-0001: the wire contract is the portability boundary
 - QR-13 (Current = message-kit transport), QR-28 (mesh: same wire, diff
-  transport), QR-29 (Fabric Kit), QR-31 (JSON wire profile), QR-27 (positioning)
-- Quickring spec: `quickring/quickring.me/docs/protocol.md`
+  transport), QR-29 (Fabric Kit), QR-31 (JSON wire profile), QR-27 (positioning),
+  QR-33 (protocol publication + the coordinated Hearth rename)
+- Hearth spec: `slash-builder/hearth/docs/protocol.md`
+  (moved 2026-08-22 from `quickring/quickring.me/docs/protocol.md`)
+- Canonical schema: `slash-builder/hearth/proto/quickring/v1/quickring.proto`
+- Encryption spec: `slash-builder/hearth/docs/encryption.md`

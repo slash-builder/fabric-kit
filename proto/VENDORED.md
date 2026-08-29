@@ -1,13 +1,30 @@
 # Vendored protocol schema
 
 `quickring/v1/quickring.proto` here is a **pinned, vendored copy** of the
-canonical Quickring wire standard. It is **not** edited in this repo.
+canonical Hearth / Quickring wire standard. It is **not** edited in this repo.
 
-- **Source of truth:** `quickring/quickring.me` → `proto/quickring/v1/quickring.proto`
-  (prose spec: `quickring/quickring.me/docs/protocol.md`).
+- **Source of truth:** `slash-builder/hearth` → `proto/quickring/v1/quickring.proto`
+  (prose spec: `slash-builder/hearth/docs/protocol.md`; encryption spec:
+  `slash-builder/hearth/docs/encryption.md`).
 - **Decision:** ADR-0002 (`docs/adr/0002-quickring-as-self-contained-open-standard.md`)
-  — Quickring is a self-contained open standard; implementations vendor a pinned
-  copy and generate their own bindings rather than depending on each other.
+  — the protocol is a self-contained open standard; implementations vendor a
+  pinned copy and generate their own bindings rather than depending on each other.
+
+> **The canonical home moved on 2026-08-22 (CLUS-53).** It was
+> `quickring/quickring.me` → `proto/quickring/v1/quickring.proto`; it is now
+> `slash-builder/hearth`, extracted in `quickring.me@53bf891` because a
+> protocol meant to be independently implementable should not live inside the
+> consumer marketing site's repo. **`quickring.me`'s `main` no longer contains
+> a `proto/` directory at all** — the `cp` recipe that used to appear here
+> pointed at a path that no longer exists. ADR-0002's own body still names
+> quickring.me in places; see the amendment at the top of that file.
+>
+> The pin recorded below is unchanged by this correction — this is a
+> documentation fix, not a re-vendor. `slash-builder/message-kit` is the
+> implementation currently pinned closest to canonical; see its
+> `proto/VENDORED.md` for the up-to-date provenance table. Under **QR-13**
+> this repo stops vendoring altogether and consumes published message-kit,
+> which is the intended resolution rather than another re-vendor here.
 
 ## Refreshing the copy
 
@@ -15,10 +32,13 @@ Pull a **tagged** version of the standard (don't track `main` for releases):
 
 ```sh
 # from the fabric-kit repo root
-cp ../../quickring/quickring.me/proto/quickring/v1/quickring.proto \
-   proto/quickring/v1/quickring.proto
+curl -fsSL https://raw.githubusercontent.com/slash-builder/hearth/main/proto/quickring/v1/quickring.proto \
+  -o proto/quickring/v1/quickring.proto
 make build   # regenerates Rust bindings via build.rs (protox + prost-build)
 ```
+
+A re-vendor that moves a golden byte is **a wire change**, not a refresh —
+stop and get the messaging-architect's ruling and a coordinated bump.
 
 If the copy diverges from the canonical, that is a bug — reconcile to the
 standard, never fork it here.
@@ -47,7 +67,8 @@ standard, never fork it here.
   fields) are sent empty/zero at the one call site each, which the wire
   itself defines as a valid v1 pairing — see `src/client.rs`'s
   `pair_approve`/`pair_claim_over` for the exact comments. **Re-pin to a
-  real tag once a new `v1`-line tag is cut on `quickring.me`**; until then
+  real tag once a new `v1`-line tag is cut** — on `slash-builder/hearth`,
+  the canonical home since 2026-08-22, not on `quickring.me`; until then
   this file is ahead of the documented pin by D3 plus those two
   already-landed-but-unvendored items.
 - **Deviation, 2026-08-20:** `RVersion.server_version` (field 4) was added
@@ -64,3 +85,17 @@ standard, never fork it here.
   PR that introduced this; matching deviation note added to `quickring/
   hub`'s own vendored copy so both sides of the wire agree. If not
   ratified as written, revert this field rather than leaving it to drift.
+  - **RESOLVED 2026-08-28 (CLUS-53 doc sweep, recorded 2026-08-29).** The
+    field was **ratified by the messaging-architect** and landed in the
+    canonical schema (`quickring.me@c043871`, PR #13 — carried into
+    `slash-builder/hearth` at the 2026-08-22 extraction, canonical
+    `935712a`). It is no longer a deviation. The ratified text is
+    normative and narrower than the note above implies:
+    `server_version` is **diagnostic only** — it MUST NOT drive protocol
+    behavior (only `version`, field 1, governs negotiation), it is
+    unauthenticated so no trust decision may be taken from it, empty
+    renders as "unknown" rather than malformed, and it SHOULD stay
+    ≤ 64 bytes (RECOMMENDED `"<semver>+<shortsha>"`). This repo's copy
+    predates that ratified comment text; see
+    `slash-builder/message-kit/proto/VENDORED.md`, which is pinned to
+    canonical `935712a` and carries it.
