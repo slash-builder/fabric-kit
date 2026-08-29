@@ -150,10 +150,20 @@ pipeline {
             fi
 
             # Cargo registry auth.
+            #
+            # [registries.lockamy] is intentionally git-tracked in
+            # .cargo/config.toml (added by QR-220, since this crate now
+            # consumes message-kit from that registry) so `cargo build`/
+            # `test`/`fmt` can resolve it without publish credentials.
+            # CARGO_HOME here IS that same checked-out .cargo/ directory, so
+            # re-appending [registries.lockamy] below duplicates a key TOML
+            # already has -- cargo publish then fails outright with
+            # "duplicate key" before it ever reaches Nexus. Only append the
+            # tables that aren't already present (identical latent bug found
+            # and fixed the same way in identity-kit's and storage-kit's
+            # Jenkinsfiles, 2026-08-29 -- same copy-paste origin, three repos).
             mkdir -p "$CARGO_HOME"
             cat >> "$CARGO_HOME/config.toml" <<EOF
-[registries.lockamy]
-index = "sparse+${NEXUS_URL}/repository/cargo-group/"
 
 [registries.lockamy-hosted]
 index = "sparse+${NEXUS_URL}/repository/cargo-hosted/"
