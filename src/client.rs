@@ -1061,89 +1061,127 @@ impl FabricClient {
         )
     }
 
-    /// Wrap a household content key to all paired devices' sealing keys (E0).
+    /// Seal a household content key to every eligible device on a
+    /// freshly-verified roster (E0), producing one signed §5.7
+    /// `ContentKeyGrant` per device.
     ///
     /// This is the seal-to-device primitive that enables remote install with
-    /// secrets: after a new device pairs, it receives its wrapped content key
+    /// secrets: after a new device pairs, it receives its sealed content key
     /// and can immediately decrypt the household's content stream.
+    ///
+    /// Each record is authenticated: it carries `grantor_identity`'s
+    /// signature over the key material *and* the recipient's device id and
+    /// sealing public key, is bound to this session's `account_id` through
+    /// the HPKE `aad`, and is bound to `(key_id, epoch)` through the HPKE
+    /// `info`. A recipient checks all of that via
+    /// [`Self::unwrap_content_key`]. (Before QR-228 this method emitted a
+    /// bare `enc ‖ ct` blob with none of those properties, which meant
+    /// anyone who could read the roster — public information — could seal a
+    /// content key of their choosing onto any device. There is no
+    /// compatibility path back to that format, deliberately.)
     ///
     /// # Arguments
     ///
-    /// * `request` - Content key + key_id + freshly-verified roster
+    /// * `grantor_identity` — this device's Ed25519 identity keypair, which
+    ///   signs each record. The recipient will only accept it if this key
+    ///   resolves, on their side, to a roster-verified device or to the
+    ///   household authority root they hold.
+    /// * `content_key` — the household content key being distributed.
+    /// * `key_id` — 16 CSPRNG bytes minted with the key (§3.5). MUST NOT be
+    ///   derived from key material.
+    /// * `epoch` — the content-key epoch (§3.6).
+    /// * `authority_root_pubkey` — the household authority root, used to
+    ///   enforce P12 by key identity. Pass the
+    ///   `effective_authority_root_pubkey` from the same
+    ///   [`Self::fetch_roster`] call that produced `roster`.
+    /// * `roster` — entries from a [`Self::fetch_roster`] call made
+    ///   immediately before this one (§5.4.4 fetch-before-wrap).
     ///
     /// # Proof obligations
     ///
-    /// - **P12:** Device-0 (household entity) is never in wrap targets
-    /// - **P11:** Caller is responsible for checking KEY_PENDING before calling
+    /// - **P12:** Device-0 (household entity) is never in wrap targets —
+    ///   enforced on `ed25519_pubkey == authority_root_pubkey`.
+    /// - **P11:** Caller is responsible for checking KEY_PENDING before calling.
     ///
     /// # Errors
     ///
-    /// Returns `FabricError` if wrapping fails (should not happen; indicates
-    /// an internal bug in the sealing layer).
+    /// Returns `FabricError` if a record cannot be built (e.g. a recipient
+    /// with no usable sealing key is passed through in a way the fan-out
+    /// cannot skip) or if signing fails.
     pub fn seal_to_devices(
         &self,
-        request: crate::seal::SealRequest,
-    ) -> Result<crate::seal::SealResult, FabricError> {
-        // E0 is a synchronous local operation: no wire interaction.
-        // The roster has already been verified (§5.4.5); this just wraps to it.
-        crate::seal::seal_to_devices(request)
+        grantor_identity: &crate::pairing::DeviceKeypair,
+        content_key: &crate::sealing::SymmetricKey,
+        key_id: [u8; 16],
+        epoch: u32,
+        authority_root_pubkey: &[u8; 32],
+        roster: &[crate::roster::VerifiedRosterEntry],
+    ) -> Result<crate::content_key::RosterSealResult, FabricError> {
+        // E0 is a synchronous local operation: no wire interaction. The
+        // roster has already been verified (§5.4.5); this signs and wraps to
+        // it. `account_id` comes from this device's own session, never from
+        // anything wire-supplied — that is what binds each record to this
+        // household.
+        crate::content_key::seal_content_key_to_roster(
+            grantor_identity,
+            content_key,
+            key_id,
+            epoch,
+            &self.session.account_id,
+            authority_root_pubkey,
+            roster,
+        )
     }
 
-    /// Unwrap a sealed content key using this device's sealing key (E0).
+    /// Verify and open a sealed content key addressed to this device (E0),
+    /// running every one of `encryption.md` §5.8's seven checks and failing
+    /// closed on any of them.
     ///
-    /// After pairing, a device receives a wrapped content key and must unwrap
-    /// it using its own sealing keypair before it can decrypt household content.
+    /// After pairing, a device receives a §5.7 `ContentKeyGrant` and must
+    /// open it before it can decrypt household content. Opening it is not
+    /// merely a decrypt: the record must be signed by a grantor this device
+    /// has independently established as entitled to grant, must be bound to
+    /// this device's own id and sealing key, and must be bound to this
+    /// device's own `account_id`. None of those come from `grant_bytes` —
+    /// they are supplied from this session and this device's own state,
+    /// which is exactly what makes replay to a different device, household,
+    /// key, or epoch fail rather than merely go unnoticed.
     ///
     /// # Arguments
     ///
-    /// * `wrapped_key` - HPKE-wrapped key (from QRK1 grant or E0 seal operation)
-    /// * `device_keypair` - This device's sealing keypair (from pairing)
-    /// * `key_id` - The key identifier this wrap was for (needed to reconstruct info/aad)
-    /// * `device_id` - This device's ID (needed to reconstruct info/aad)
-    ///
-    /// # Returns
-    ///
-    /// The unwrapped household content key
+    /// * `grant_bytes` — the §5.7 record as received.
+    /// * `recipient_sealing` — this device's own sealing keypair, minted at
+    ///   pairing time ([`PairCredentials::sealing_keypair`]).
+    /// * `grantor` — how this device established the signer's authority; see
+    ///   [`crate::content_key::GrantorAuthority`]. `None` denies (§5.8 step
+    ///   3), and is the correct value to pass when the claimed signer could
+    ///   not be resolved.
+    /// * `already_held` — the content key this device already holds for the
+    ///   record's `(key_id, epoch)`, if any. Supplying it enables §5.8 step
+    ///   7's split-brain check, which denies rather than overwriting.
     ///
     /// # Errors
     ///
-    /// Returns `FabricError` if unwrapping fails (wrong keypair, tampered
-    /// ciphertext, or other HPKE errors).
+    /// Returns `FabricError` on any §5.8 failure: unrecognized magic,
+    /// version or suite; unresolvable or mismatched grantor; bad signature;
+    /// HPKE open failure (wrong sealing key, wrong household, wrong device,
+    /// tampered ciphertext); or a split-brain key mismatch. The caller MUST
+    /// treat any error as "no key" and remain `KEY_PENDING`.
     pub fn unwrap_content_key(
         &self,
-        wrapped_key: &crate::seal::WrappedContentKey,
-        device_keypair: &crate::sealing::SealingKeypair,
-        key_id: [u8; 16],
-        device_id: &str,
-    ) -> Result<crate::seal::HouseholdContentKey, FabricError> {
-        // Extract the encapsulated key and ciphertext from the HPKE blob
-        // Format (per E0 implementation): 32-byte enc ‖ variable-length ciphertext
-        if wrapped_key.hpke_ciphertext.len() < 32 {
-            return Err(FabricError::Protocol(
-                "wrapped key ciphertext too short (minimum 32 bytes)".into(),
-            ));
-        }
-
-        let mut enc = [0u8; 32];
-        enc.copy_from_slice(&wrapped_key.hpke_ciphertext[0..32]);
-
-        let ciphertext = wrapped_key.hpke_ciphertext[32..].to_vec();
-
-        // Construct the wrapped key struct for the sealing::unwrap_key function
-        let wrapped = crate::sealing::WrappedKey { enc, ciphertext };
-
-        // Rebuild info/aad using the same pattern as seal_to_devices
-        // info: "qr-seal-v1" ‖ hex(key_id) ‖ device_id
-        let mut info = Vec::new();
-        info.extend_from_slice(b"qr-seal-v1");
-        info.extend_from_slice(hex::encode(key_id).as_bytes());
-        info.extend_from_slice(device_id.as_bytes());
-
-        // HPKE unwrap (mode_base: DH-only, no sender auth)
-        let symmetric_key = crate::sealing::unwrap_key(device_keypair, &wrapped, &info, b"")?;
-
-        // Convert SymmetricKey to HouseholdContentKey
-        Ok(crate::seal::HouseholdContentKey(symmetric_key.0))
+        grant_bytes: &[u8],
+        recipient_sealing: &crate::sealing::SealingKeypair,
+        grantor: Option<crate::content_key::GrantorAuthority<'_>>,
+        already_held: Option<&crate::sealing::SymmetricKey>,
+    ) -> Result<crate::sealing::SymmetricKey, FabricError> {
+        crate::content_key::verify_content_key_grant(
+            grant_bytes,
+            &self.session.account_id,
+            &self.session.device_id,
+            recipient_sealing,
+            grantor,
+            already_held,
+        )
     }
 
     /// Existing-device side: start a pairing session. Returns immediately;
