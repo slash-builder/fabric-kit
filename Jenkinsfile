@@ -79,6 +79,21 @@ pipeline {
 
         stage('linux-amd64 (yocto)') {
           agent { label 'yocto' }
+          // CARGO_HOME must be resolved against THIS branch's own
+          // ${WORKSPACE}, not inherited from the top-level environment{}
+          // block. The top-level CARGO_HOME is bound to the workspace of
+          // whichever node the outer `pipeline { agent { label 'yocto' } }`
+          // itself first lands on (used by Pre-flight/Publish, which never
+          // change node); a parallel branch that declares its own agent
+          // gets a distinct node/workspace (e.g. a `@2`-suffixed path, or a
+          // different yocto-labeled host entirely) and inheriting the
+          // stale path fails with "Permission denied" trying to write
+          // outside the actual mounted workspace. Found live 2026-08-30
+          // build #16: the top-level workspace was allocated on `earth`,
+          // this branch ran on `europa`, and cargo tried to write registry
+          // cache files under `earth`'s path from inside `europa`'s
+          // container.
+          environment { CARGO_HOME = "${WORKSPACE}/.cargo" }
           steps {
             script {
               // redis → hub → rust(test), linked. Mirrors the hub repo's own
@@ -131,9 +146,26 @@ pipeline {
           // existing Docker-capable yocto agent produces a real arm64
           // artifact today instead of waiting on a dedicated node.
           agent { label 'yocto' }
+          // Same CARGO_HOME fix as the linux-amd64 branch above — this
+          // branch's ${WORKSPACE} is its own, not the top-level one.
+          environment { CARGO_HOME = "${WORKSPACE}/.cargo" }
           steps {
             script {
-              docker.image(RUST_IMAGE).inside() {
+              // '-u root': Jenkins' Docker Pipeline plugin otherwise runs
+              // the container as the host agent's own uid (matches
+              // Jenkins' default, to keep workspace files owned by the
+              // agent user) -- found live 2026-08-30 build #16: that left
+              // `apt-get update` unable to write /var/lib/apt/lists
+              // ("Permission denied"), which the original leg never hit
+              // because it only ever used user-level `rustup component
+              // add`, never apt. Root is needed here for the
+              // gcc-aarch64-linux-gnu/qemu-user-static installs below;
+              // traded off against cargo's build output (under
+              // $CARGO_HOME/target in the workspace mount) ending up
+              // root-owned on the host, which cleanWs() may not be able to
+              // remove -- acceptable for a leaf parallel branch, not
+              // pursued further here.
+              docker.image(RUST_IMAGE).inside('-u root') {
                 sh '''
                   set -eu
                   rustup target add aarch64-unknown-linux-gnu
@@ -187,6 +219,13 @@ pipeline {
           // bare-metal on Windows); flag as a follow-up if the studio wants
           // strict toolchain-version parity across platforms.
           agent { label 'win32' }
+          // Don't inherit the top-level CARGO_HOME: that value is bound to
+          // the outer pipeline's own node/workspace (see the linux-amd64
+          // branch's comment on this exact bug class) -- wrong even before
+          // considering it's a foreign path on a Windows agent. Rebind it
+          // against THIS branch's own ${WORKSPACE}; cargo/rustup on
+          // Windows accept the forward-slash path fine.
+          environment { CARGO_HOME = "${WORKSPACE}/.cargo" }
           steps {
             bat 'cargo build --release'
             bat 'cargo test'
@@ -202,6 +241,10 @@ pipeline {
           // that's the known issue — cancel the stuck queue item via
           // /queue/cancelItem?id=<id> rather than debugging it further.
           agent { label 'saturn' }
+          // Same CARGO_HOME rebind as the other three branches -- don't
+          // inherit the top-level value, which is bound to a different
+          // node's workspace.
+          environment { CARGO_HOME = "${WORKSPACE}/.cargo" }
           steps {
             sh 'cargo build --release'
             sh 'cargo test'
