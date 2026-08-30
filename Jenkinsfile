@@ -55,46 +55,159 @@ pipeline {
       }
     }
 
+    // Cross-platform matrix. The amd64/yocto leg below is byte-for-byte the
+    // same steps this stage always ran — it stays the one authoritative
+    // leg with the live-hub sidecar (redis + a real quickring-hub) and the
+    // fmt/clippy gate. The other legs are additive: same crate, same
+    // tests, run where the platform actually differs (linker, syscalls,
+    // TLS backend), not a second source of truth for correctness.
+    //
+    // No native `linux-build-arm64`-labeled agent exists in Sol yet, and
+    // there's no Docker-sidecar story for win32/saturn today, so:
+    //   - windows/macOS legs run `cargo build`+`cargo test` bare, same as
+    //     this repo's own GitHub Actions mirror (.github/workflows/ci.yml)
+    //     — the live_* suites soft-skip without QR_REQUIRE_HUB, same
+    //     documented gap that mirror already calls out (QR-151). Jenkins'
+    //     yocto leg stays the only gate that actually proves the live-hub
+    //     path.
+    //   - arm64 is produced via cross-compilation on the existing
+    //     Docker-capable yocto agent (see that branch's own comment) rather
+    //     than waiting on a dedicated agent that doesn't exist.
+    // `parallel` so all four legs run concurrently, not one after another.
     stage('Build & Test') {
-      steps {
-        script {
-          // redis → hub → rust(test), linked. Mirrors the hub repo's own
-          // redis-sidecar pattern, plus the hub container so live_hub.rs runs
-          // the SDK↔hub two-instance flow. QR_REQUIRE_HUB=1 turns an
-          // unreachable hub into a hard failure instead of a silent skip.
-          docker.image('redis:7').withRun() { redis ->
-            docker.withRegistry("https://${DOCKER_REGISTRY}", 'nexus-credentials') {
-              def hubImg = docker.image("${DOCKER_REGISTRY}/${HUB_IMAGE}")
-              hubImg.pull()
-              hubImg.withRun("--link ${redis.id}:redis -e QR_HUB_ADDR=0.0.0.0:8080 -e QR_REDIS_URL=redis://redis:6379") { hub ->
-                // QR_REDIS_URL added alongside QR_HUB_URL: tests/live_pairing.rs
-                // (QR-48-50) seeds an "existing" device's key directly in Redis
-                // (device-0 simulation — see that file's own docs), which
-                // needs a real connection, not just the hub. Without this the
-                // test's own QR_REDIS_URL default (redis://127.0.0.1:6379) is
-                // wrong inside this container — Redis is reachable only via
-                // the --link alias `redis`, matching the hub sidecar's own
-                // QR_REDIS_URL=redis://redis:6379 above.
-                docker.image(RUST_IMAGE).inside("--link ${redis.id}:redis --link ${hub.id}:hub -e QR_HUB_URL=ws://hub:8080/v1 -e QR_REDIS_URL=redis://redis:6379 -e QR_REQUIRE_HUB=1") {
-                  sh '''
-                    set -eu
-                    rustup component add rustfmt clippy
-                    cargo fmt --check
-                    cargo clippy --all-targets -- -D warnings
-                    # Wait for the hub to accept connections so the live tests
-                    # run (the hub's v0 liveness is a bare TCP accept on 8080).
-                    for i in $(seq 1 30); do
-                      bash -c 'exec 3<>/dev/tcp/hub/8080' 2>/dev/null && break
-                      echo "waiting for hub... ($i)"; sleep 1
-                    done
-                    cargo test
-                    cargo build --release
-                  '''
+      parallel {
+
+        stage('linux-amd64 (yocto)') {
+          agent { label 'yocto' }
+          steps {
+            script {
+              // redis → hub → rust(test), linked. Mirrors the hub repo's own
+              // redis-sidecar pattern, plus the hub container so live_hub.rs runs
+              // the SDK↔hub two-instance flow. QR_REQUIRE_HUB=1 turns an
+              // unreachable hub into a hard failure instead of a silent skip.
+              docker.image('redis:7').withRun() { redis ->
+                docker.withRegistry("https://${DOCKER_REGISTRY}", 'nexus-credentials') {
+                  def hubImg = docker.image("${DOCKER_REGISTRY}/${HUB_IMAGE}")
+                  hubImg.pull()
+                  hubImg.withRun("--link ${redis.id}:redis -e QR_HUB_ADDR=0.0.0.0:8080 -e QR_REDIS_URL=redis://redis:6379") { hub ->
+                    // QR_REDIS_URL added alongside QR_HUB_URL: tests/live_pairing.rs
+                    // (QR-48-50) seeds an "existing" device's key directly in Redis
+                    // (device-0 simulation — see that file's own docs), which
+                    // needs a real connection, not just the hub. Without this the
+                    // test's own QR_REDIS_URL default (redis://127.0.0.1:6379) is
+                    // wrong inside this container — Redis is reachable only via
+                    // the --link alias `redis`, matching the hub sidecar's own
+                    // QR_REDIS_URL=redis://redis:6379 above.
+                    docker.image(RUST_IMAGE).inside("--link ${redis.id}:redis --link ${hub.id}:hub -e QR_HUB_URL=ws://hub:8080/v1 -e QR_REDIS_URL=redis://redis:6379 -e QR_REQUIRE_HUB=1") {
+                      sh '''
+                        set -eu
+                        rustup component add rustfmt clippy
+                        cargo fmt --check
+                        cargo clippy --all-targets -- -D warnings
+                        # Wait for the hub to accept connections so the live tests
+                        # run (the hub's v0 liveness is a bare TCP accept on 8080).
+                        for i in $(seq 1 30); do
+                          bash -c 'exec 3<>/dev/tcp/hub/8080' 2>/dev/null && break
+                          echo "waiting for hub... ($i)"; sleep 1
+                        done
+                        cargo test
+                        cargo build --release
+                      '''
+                    }
+                  }
                 }
               }
             }
           }
         }
+
+        stage('linux-arm64 (cross-compile on yocto)') {
+          // No native arm64 Linux agent exists yet. fabric-kit has no
+          // build.rs/protoc codegen step left (QR-220 removed the last
+          // one) and every crypto dep in its tree (hpke, chacha20poly1305,
+          // ed25519-dalek/curve25519-dalek, rustls-tls-webpki-roots) is
+          // pure Rust — no OpenSSL/libpq/etc — so this only needs a
+          // cross-linker, not a full sysroot. Cross-compiling on the
+          // existing Docker-capable yocto agent produces a real arm64
+          // artifact today instead of waiting on a dedicated node.
+          agent { label 'yocto' }
+          steps {
+            script {
+              docker.image(RUST_IMAGE).inside() {
+                sh '''
+                  set -eu
+                  rustup target add aarch64-unknown-linux-gnu
+                  apt-get update -qq
+                  apt-get install -y -qq gcc-aarch64-linux-gnu
+                  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+
+                  # The real gate for this leg: proves the crate actually
+                  # cross-compiles for arm64.
+                  cargo build --release --target aarch64-unknown-linux-gnu
+
+                  # Compiling the test binaries for the target is a useful
+                  # check on its own (catches target-specific breakage
+                  # `cargo build` alone wouldn't), independent of whether we
+                  # can execute them on this amd64 host.
+                  cargo test --target aarch64-unknown-linux-gnu --no-run
+
+                  # Actually *running* an aarch64 test binary here needs
+                  # userspace QEMU with binfmt_misc registered for the
+                  # aarch64 interpreter on the underlying host kernel — not
+                  # set up on the yocto agent today, and registering it is
+                  # host/kernel-level, out of scope for a repo-only change
+                  # (arguably server config). Best-effort only: try it, and
+                  # say plainly whether it actually ran rather than
+                  # reporting green either way. This does not fail the
+                  # build either way — the build+compile checks above are
+                  # the hard gate for this leg.
+                  set +e
+                  apt-get install -y -qq qemu-user-static >/dev/null 2>&1
+                  if command -v qemu-aarch64-static >/dev/null 2>&1; then
+                    cargo test --target aarch64-unknown-linux-gnu
+                    if [ $? -eq 0 ]; then
+                      echo "arm64 tests executed under QEMU user emulation."
+                    else
+                      echo "WARNING: arm64 cross-compiled, but running the test binary under QEMU failed above -- likely missing binfmt_misc registration on this agent's host kernel, not necessarily a code failure."
+                    fi
+                  else
+                    echo "WARNING: qemu-user-static unavailable in this container -- arm64 test binaries compiled but were NOT executed. This leg only proves the crate cross-compiles for aarch64, not that its tests pass there. Follow-up: register aarch64 binfmt_misc on the yocto host (or set up 'cross'/buildx) to close this gap."
+                  fi
+                  set -e
+                '''
+              }
+            }
+          }
+        }
+
+        stage('windows (win32)') {
+          // Bare cargo build/test on the win32 agent (agent `char`) —
+          // whatever stable toolchain rustup already has installed there.
+          // Not pinned to RUST_IMAGE (a Linux container image, not usable
+          // bare-metal on Windows); flag as a follow-up if the studio wants
+          // strict toolchain-version parity across platforms.
+          agent { label 'win32' }
+          steps {
+            bat 'cargo build --release'
+            bat 'cargo test'
+          }
+        }
+
+        stage('macos-arm64 (saturn)') {
+          // saturn has a documented history of flakiness/going offline —
+          // this repo's own history includes a build that once landed on
+          // this Docker-less darwin agent and failed before Publish ever
+          // ran (see this file's header comment on why `agent any` was
+          // dropped). If this stage hangs waiting on agent allocation,
+          // that's the known issue — cancel the stuck queue item via
+          // /queue/cancelItem?id=<id> rather than debugging it further.
+          agent { label 'saturn' }
+          steps {
+            sh 'cargo build --release'
+            sh 'cargo test'
+          }
+        }
+
       }
     }
 
