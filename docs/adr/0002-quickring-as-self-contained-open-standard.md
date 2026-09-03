@@ -24,6 +24,15 @@ message-kit owners (adoption sign-off)
 > one set of generated types." There is still exactly one standard — now with
 > exactly one Rust generation of it.
 
+> **Amendment (CLUS-53, 2026-08-29).** Every `quickring/quickring.me` mention
+> below is a *location*, not a decision — read it as historical record of
+> where the spec lived when this ADR was written (2026-06-05), not current
+> fact. The canonical `quickring.v1` schema moved to `slash-builder/hearth`
+> on 2026-08-22; `quickring/quickring.me` no longer carries a `proto/`
+> directory at all. Nothing about *who owns* the standard changed — same
+> correction as ADR-0007's above, one layer up (repo location, not
+> vendoring strategy).
+
 ADR-0001 established that Quickring's portability boundary is the *wire
 contract*, consumed as a shared `.proto`, not a crate. It left open how the
 contract is *owned*. Two framings were weighed:
