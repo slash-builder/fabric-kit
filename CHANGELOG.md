@@ -8,6 +8,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **§5.6 key-admission exchange — new `key_admission` module, plus
+  `FabricClient::request_content_key_admission`/`reply_to_key_request`.**
+  The `qr.view/invoke /keys/request` ↔ `qr.view/reply` wire exchange
+  (`quickring.me: docs/encryption.md` §5.6) that carries a §5.7
+  `ContentKeyGrant` between two real devices is now live end to end,
+  verified against a real hub and real Redis
+  (`tests/live_key_admission.rs`): device B publishes a request to the
+  account broadcast topic, device A parses it, fetches and verifies B's
+  roster entry (§5.4.4 fetch-before-wrap), and replies with a real signed
+  grant to B's device topic; B parses the reply and unwraps it, recovering
+  the exact content key A held. No envelope or payload-family change — this
+  rides the existing `qr.view/*` `payload_type` convention already live in
+  `slash-builder/gateway`'s remote-invoke path.
+
+  **§5.6's "not automatic" rule is enforced structurally, not just in
+  prose:** `reply_to_key_request` takes a `key_admission::GrantAuthorization`
+  (`RecentSelfApproval { approved_at_ms }`, checked against this device's
+  own clock and rejected outright if the bounded window — 5 minutes,
+  `SELF_APPROVAL_WINDOW_MS` — has lapsed; or `HumanConfirmed`, a unit
+  variant whose construction IS the confirmation act, loudly documented as
+  such) — there is no boolean bypass and no third variant.
+
+  **Named, not silently assumed, caller responsibilities:** idempotency
+  (§5.6's "a replayed key request resolves to the original grant instead of
+  producing a second wrap") has no server-side dedup here — this is
+  client-side SDK code with no state to check a `request_id` against — so
+  it is the grantor's own caller's job, matching this crate's existing
+  "state ownership is the caller's job" convention
+  (`sealing.rs`/`roster.rs`). Fetch-before-wrap (§5.4.4) is likewise the
+  caller's job, unchanged from `seal_to_devices`'s existing contract.
+
+  `content_key.rs`'s module doc updated: it previously said the §5.6
+  exchange "does not exist anywhere in `client.rs` yet"; it now points at
+  `key_admission` and states plainly what is real (the end-to-end wire
+  path) versus what remains the caller's (idempotency).
+
 ### Changed
 
 - **QR-220 — this crate no longer vendors the `quickring.v1` schema or
