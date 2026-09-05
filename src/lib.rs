@@ -17,6 +17,7 @@ pub mod error;
 pub mod family;
 pub mod fingerprint;
 pub mod household;
+pub mod key_admission;
 pub mod pairing;
 pub mod payload;
 pub mod proto;
@@ -40,16 +41,26 @@ pub use client::{
 // `seal` module — which emitted an unsigned, unbound `enc ‖ ct` blob — has
 // been deleted, not deprecated; see CHANGELOG.md.
 //
-// Still not wired here: the §5.6 `qr.view/invoke`/`qr.view/reply` exchange
-// that *carries* a grant between two devices needs client-side pub/sub
-// plumbing that does not exist in `client.rs` yet. Callers move the bytes
-// themselves in the meantime.
+// The §5.6 `qr.view/invoke`/`qr.view/reply` exchange that *carries* a
+// grant between two devices now has its own module —
+// `FabricClient::request_content_key_admission`/`reply_to_key_request`
+// are the live wire-integration callers; see `key_admission`'s module
+// docs for the authorization-proof shape (§5.6's "not automatic" rule)
+// and what remains a caller responsibility (idempotency,
+// fetch-before-wrap).
 pub use content_key::{
     grant_content_key, seal_content_key_to_roster, verify_content_key_grant, ContentKeyGrant,
     GrantorAuthority, RosterSealResult, SealedContentKey,
 };
 pub use error::FabricError;
+// §5.6 wire types/parsers — see the module's own docs for the full
+// picture. `GrantAuthorization` is the enforcement point for "the reply
+// MUST NOT be automatic."
 pub use fingerprint::{device_fingerprint, identity_only_fingerprint};
+pub use key_admission::{
+    parse_key_grant_reply, parse_key_request, GrantAuthorization, KeyRequestArgs, KeyRequestSent,
+    ParsedKeyGrantReply,
+};
 // `household` is the R8/R9 authority-root-rotation primitive
 // (`dlockamy/vault: wiki/decisions/household-roles-and-creation.md`).
 // Not yet called from `client.rs`'s wire path — there is no wire change;

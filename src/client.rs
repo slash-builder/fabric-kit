@@ -1405,6 +1405,159 @@ impl FabricClient {
         )
     }
 
+    /// Requester side of `encryption.md` §5.6, step 1: publish a
+    /// `qr.view/invoke /keys/request` frame to this account's broadcast
+    /// topic, asking any online key-holder to admit this device to the
+    /// content-key set. See [`crate::key_admission`] for the wire shape and
+    /// what this exchange does and doesn't guarantee.
+    ///
+    /// `account_id`/`requester_device_id` come from this session, not a
+    /// caller-supplied parameter — the same rule every other method here
+    /// that touches identity follows.
+    ///
+    /// # Arguments
+    ///
+    /// * `key_id` — which content key is being requested (§3.5's 16 CSPRNG
+    ///   bytes), or `None` to ask for whatever key(s) the answering device
+    ///   holds.
+    /// * `requester_sealing_pubkey` — this device's own X25519 sealing
+    ///   public key ([`crate::sealing::SealingKeypair::public_key_bytes`]),
+    ///   the key any resulting grant will be wrapped to.
+    /// * `sealing_binding_sig` — the `qr-sealing-binding-v1` cross-signature
+    ///   over that sealing key ([`crate::sealing::cross_sign_sealing_key`]),
+    ///   produced when it was minted. See [`crate::key_admission`]'s module
+    ///   docs for why this crate does not recompute it here: the
+    ///   `created_at_ms` it covers is state the caller already owns.
+    ///
+    /// # Returns
+    ///
+    /// The generated `request_id` and the real `message_id` the hub
+    /// assigned this publish — a later `qr.view/reply`'s `in_reply_to`
+    /// will equal it. Correlating a reply against these is the caller's
+    /// job; see [`crate::key_admission::parse_key_grant_reply`].
+    pub async fn request_content_key_admission(
+        &self,
+        key_id: Option<[u8; 16]>,
+        requester_sealing_pubkey: [u8; 32],
+        sealing_binding_sig: [u8; 64],
+    ) -> Result<crate::key_admission::KeyRequestSent, FabricError> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let args = crate::key_admission::KeyRequestArgs {
+            request_id: request_id.clone(),
+            key_id: key_id.map(hex::encode),
+            requester_device_id: self.session.device_id.clone(),
+            requester_sealing_pubkey: hex::encode(requester_sealing_pubkey),
+            sealing_binding_sig: hex::encode(sealing_binding_sig),
+        };
+        let payload = crate::key_admission::encode_key_request(&args)?;
+        let topic = format!("account/{}/broadcast", self.session.account_id);
+        let receipt = self
+            .publish(
+                &topic,
+                payload,
+                Some(crate::key_admission::KEY_REQUEST_PAYLOAD_TYPE.to_string()),
+            )
+            .await?;
+        Ok(crate::key_admission::KeyRequestSent {
+            request_id,
+            message_id: receipt.message_id,
+        })
+    }
+
+    /// Grantor side of `encryption.md` §5.6, step 2: given a step-1 request
+    /// this device has decided to answer, build the §5.7 `ContentKeyGrant`
+    /// and publish it to the requester's device topic.
+    ///
+    /// # Preconditions this function does not, and cannot, enforce itself
+    ///
+    /// * `requester` MUST be a **freshly fetched, roster-verified** entry
+    ///   for `request.requester_device_id` (§5.4.4 fetch-before-wrap — call
+    ///   [`Self::fetch_roster`] immediately before this, same "one act"
+    ///   rule as [`Self::seal_to_devices`]). This function does not fetch
+    ///   or re-verify a roster; that would violate the one-act rule this
+    ///   crate already enforces everywhere else a wrap happens.
+    /// * **Idempotency is the caller's job.** If this device has already
+    ///   answered `request.request_id`, the caller must not call this
+    ///   again for it — see [`crate::key_admission`]'s module docs for why
+    ///   this crate has no state to check that against itself.
+    ///
+    /// What this function DOES enforce, itself, before building anything:
+    ///
+    /// * `authorization` — §5.6's "not automatic" rule. A
+    ///   [`crate::key_admission::GrantAuthorization::RecentSelfApproval`]
+    ///   outside its bounded window is rejected here, against this
+    ///   device's own clock, rather than trusting the caller to have
+    ///   checked. See that type's docs for why
+    ///   [`crate::key_admission::GrantAuthorization::HumanConfirmed`] has
+    ///   no field to check and must never be constructed except as the
+    ///   confirmation act itself.
+    /// * `requester.device_id == request.requester_device_id` — refuses to
+    ///   build a grant for a roster entry that does not match the request
+    ///   it is supposedly answering.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` — the parsed step-1 args
+    ///   ([`crate::key_admission::parse_key_request`]).
+    /// * `request_message_id` — the `message_id` of the [`Delivery`] that
+    ///   carried `request`; becomes the reply's `in_reply_to`.
+    /// * `grantor_identity`, `content_key`, `key_id`, `epoch` — as
+    ///   [`Self::seal_to_devices`]; this is the same [`crate::content_key::grant_content_key`]
+    ///   primitive, addressed to one device instead of fanned out to a
+    ///   whole roster.
+    // Nine parameters, each independently meaningful and each coming from
+    // a genuinely different source (this device's own identity, the
+    // wire-parsed request, a freshly-fetched roster entry, the content key
+    // being granted, and the authorization proof) — bundling them into a
+    // struct would add ceremony without a natural grouping. Same call as
+    // this repo's existing `qr-cap/src/pop.rs` precedent for a
+    // security-sign-off-shaped parameter list.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reply_to_key_request(
+        &self,
+        request: &crate::key_admission::KeyRequestArgs,
+        request_message_id: &str,
+        grantor_identity: &DeviceKeypair,
+        content_key: &crate::sealing::SymmetricKey,
+        key_id: [u8; 16],
+        epoch: u32,
+        requester: &crate::roster::VerifiedRosterEntry,
+        authorization: crate::key_admission::GrantAuthorization,
+    ) -> Result<PublishReceipt, FabricError> {
+        // §5.6's load-bearing rule, checked here rather than trusted from
+        // the caller: a stale RecentSelfApproval must not produce a grant.
+        authorization.validate(now_ms())?;
+
+        if requester.device_id != request.requester_device_id {
+            return Err(FabricError::Protocol(
+                "requester roster entry device_id does not match the key request's \
+                 requester_device_id"
+                    .into(),
+            ));
+        }
+
+        let grant = crate::content_key::grant_content_key(
+            grantor_identity,
+            content_key,
+            key_id,
+            epoch,
+            &self.session.account_id,
+            requester,
+        )?;
+        let payload =
+            crate::key_admission::encode_key_reply(request_message_id, &grant.to_bytes()?)?;
+        let topic = format!(
+            "account/{}/device/{}",
+            self.session.account_id, requester.device_id
+        );
+        self.publish(
+            &topic,
+            payload,
+            Some(crate::key_admission::KEY_REPLY_PAYLOAD_TYPE.to_string()),
+        )
+        .await
+    }
+
     /// Existing-device side: start a pairing session. Returns immediately;
     /// the caller renders `qr_payload` (in the returned [`PairInitiated`])
     /// as a QR code and awaits the returned [`PairClaimWaiter`] for someone

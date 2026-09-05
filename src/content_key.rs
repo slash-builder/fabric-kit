@@ -5,16 +5,27 @@
 //! ## What this is, and isn't
 //!
 //! This module builds and verifies the byte-exact §5.7 record. It does
-//! **not** implement the §5.6 `qr.view/invoke`/`qr.view/reply` exchange
-//! that carries a grant between two devices — that requires client-side
-//! pub/sub plumbing (`qr.view`, `in_reply_to` handling) that does not exist
-//! anywhere in `client.rs` yet, and is separate, larger wire-integration
-//! work. What is here is the primitive both sides of that exchange need:
-//! [`grant_content_key`] on the grantor's side, [`verify_content_key_grant`]
-//! on the recipient's. As of QR-228 these are no longer "ready for a
-//! caller" — they *are* E0's live path (see "This module is E0's live
-//! path" below); only the transport that moves the bytes between two
-//! devices is still the caller's own.
+//! **not** itself carry a grant across the wire — [`crate::key_admission`]
+//! now does that: it defines the §5.6 `qr.view/invoke`/`qr.view/reply` JSON
+//! shapes and, via [`crate::client::FabricClient::request_content_key_admission`]/
+//! [`crate::client::FabricClient::reply_to_key_request`], publishes and
+//! parses them. What is here is the primitive both sides of that exchange
+//! need: [`grant_content_key`] on the grantor's side,
+//! [`verify_content_key_grant`] on the recipient's. As of QR-228 these are
+//! no longer "ready for a caller" — they *are* E0's live path (see "This
+//! module is E0's live path" below), and as of the §5.6 wire-integration
+//! work they are reachable end to end between two real devices, not just
+//! locally within one process.
+//!
+//! **What is still real but not this crate's to close:** idempotency
+//! (§5.6's "a replayed key request resolves to the original grant instead
+//! of producing a second wrap") is the grantor's own caller's
+//! responsibility — this is client-side SDK code with no server-side dedup
+//! state to check `request_id`s against. See [`crate::key_admission`]'s
+//! module docs for the full statement of that boundary, matching the same
+//! "state ownership is the caller's job" convention this crate already
+//! applies to [`crate::sealing`]'s key custody and [`crate::roster`]'s
+//! fetch-before-wrap rule.
 //!
 //! ## Trust model: the grantor's authority MUST already be established
 //!
