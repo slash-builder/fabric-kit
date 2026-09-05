@@ -24,13 +24,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rides the existing `qr.view/*` `payload_type` convention already live in
   `slash-builder/gateway`'s remote-invoke path.
 
-  **§5.6's "not automatic" rule is enforced structurally, not just in
-  prose:** `reply_to_key_request` takes a `key_admission::GrantAuthorization`
-  (`RecentSelfApproval { approved_at_ms }`, checked against this device's
-  own clock and rejected outright if the bounded window — 5 minutes,
-  `SELF_APPROVAL_WINDOW_MS` — has lapsed; or `HumanConfirmed`, a unit
-  variant whose construction IS the confirmation act, loudly documented as
-  such) — there is no boolean bypass and no third variant.
+  **§5.6's "not automatic" rule: the type closes the easy failure modes,
+  corrected 2026-09-05 to stop overclaiming the rest.** An earlier version
+  of this entry said the rule is "enforced structurally, not just in
+  prose" — a security review correctly called that out as overstated.
+  What's actually true: `reply_to_key_request` takes a
+  `key_admission::GrantAuthorization` with no bare `bool` and no
+  convenience third variant — `RecentSelfApproval { approved_at_ms }` is
+  checked against this device's own clock and rejected outright if the
+  bounded window (5 minutes, `SELF_APPROVAL_WINDOW_MS`) has lapsed, real
+  code enforcement. `HumanConfirmed` is a unit variant whose `validate()`
+  is unconditionally `Ok(())` — **nothing in this crate verifies a human
+  confirmation actually happened**; constructing that variant is the
+  caller's unchecked assertion that it did. The type prevents an
+  *accidental* bypass, not a caller that deliberately skips the real
+  confirmation UI. See `key_admission.rs`'s own doc comment for the exact
+  boundary.
 
   **Named, not silently assumed, caller responsibilities:** idempotency
   (§5.6's "a replayed key request resolves to the original grant instead of

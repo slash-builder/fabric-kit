@@ -31,12 +31,26 @@
 //! new dependency for a purely cosmetic choice — either encoding is a
 //! content-neutral judgment call, and this repo's own precedent decided it.
 //!
-//! ## Authorization: structurally impossible to auto-grant for free
+//! ## Authorization: the type closes the easy failure modes, not the whole rule
 //!
 //! §5.6 is explicit that an automatic reply defeats admission-by-pairing
-//! being distinct from admission-to-the-content-key-set — see
-//! [`GrantAuthorization`]'s own docs for how that rule is enforced in the
-//! type, not just in prose.
+//! being distinct from admission-to-the-content-key-set. [`GrantAuthorization`]
+//! closes the failure modes code *can* close: there is no bare `bool`, no
+//! "just send it" third variant, and [`GrantAuthorization::RecentSelfApproval`]'s
+//! window is checked against the wall clock unconditionally, not left to the
+//! caller to remember.
+//!
+//! **Corrected 2026-09-05, per security review**: an earlier version of this
+//! doc (and the CHANGELOG entry) claimed §5.6's "not automatic" rule is
+//! "enforced structurally, not just in prose" — that overstates what the
+//! type actually guarantees. [`GrantAuthorization::HumanConfirmed`] carries
+//! no fields and its `validate()` is unconditionally `Ok(())`: **nothing in
+//! this crate verifies a human confirmation ever happened.** Constructing
+//! that variant *is* the caller's assertion that it did, checked by no one.
+//! The type prevents an *accidental* bypass (a stray `true`, a convenience
+//! third variant); it does not and cannot prevent a caller who chooses to
+//! construct `HumanConfirmed` without a real confirmation behind it — see
+//! [`GrantAuthorization`]'s own doc comment for the exact, honest boundary.
 //!
 //! ## Idempotency is the grantor's caller's job, not this crate's
 //!
