@@ -10,6 +10,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`FabricClient::publish_no_retain` (QR-211).** Additive sibling of
+  `publish` that sets `TPublish.no_retain = true` (QR-210) — the hub still
+  delivers the frame live but must not retain it in the 7-day catch-up
+  store. Motivated by `slash-builder/gateway`'s stream-relay: WebRTC
+  signaling frames (`"signal"`-typed publishes) embed LAN topology and
+  public IP and must never sit in catch-up per security-engineer's QR-206
+  ruling. `publish`'s own signature and behavior are unchanged (`no_retain`
+  stays unset/`false` for it). Needs `message-kit`'s `no_retain` field,
+  currently git-pinned to `feat/qr-210-revendor-no-retain` (PR #13,
+  unmerged) — see this crate's `Cargo.toml` comment; swap back to the
+  `lockamy` registry once that lands.
+
 - **§5.6 key-admission exchange — new `key_admission` module, plus
   `FabricClient::request_content_key_admission`/`reply_to_key_request`.**
   The `qr.view/invoke /keys/request` ↔ `qr.view/reply` wire exchange

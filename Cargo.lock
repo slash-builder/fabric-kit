@@ -1354,9 +1354,8 @@ dependencies = [
 
 [[package]]
 name = "message-kit"
-version = "0.1.13"
-source = "sparse+https://nexus.softsurve.com/repository/cargo-group/"
-checksum = "79901d9ecf32b05f00892e0f0f24512dc7303ba52f7a2b790d743e5c741cebc1"
+version = "0.1.0"
+source = "git+https://github.com/slash-builder/message-kit?rev=b61eab73c5dbca56863eb590ef1483b023d8737d#b61eab73c5dbca56863eb590ef1483b023d8737d"
 dependencies = [
  "async-trait",
  "bytes",

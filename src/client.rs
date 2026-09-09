@@ -1067,12 +1067,57 @@ impl FabricClient {
         }
     }
 
-    /// Publish opaque payload bytes to a topic.
+    /// Publish opaque payload bytes to a topic. Retained on the hub's 7-day
+    /// catch-up store like any other publish — see [`publish_no_retain`]
+    /// (Self::publish_no_retain) for traffic that must NOT be.
     pub async fn publish(
         &self,
         topic: &str,
         payload: Vec<u8>,
         payload_type: Option<String>,
+    ) -> Result<PublishReceipt, FabricError> {
+        self.publish_inner(topic, payload, payload_type, None).await
+    }
+
+    /// `publish`, but with `TPublish.no_retain = true` (QR-210, field 5):
+    /// the hub still delivers this LIVE to current subscribers exactly as
+    /// normal, but MUST NOT write it to the 7-day catch-up store — see
+    /// `message-kit`'s `quickring.proto` doc on that field for the full
+    /// contract.
+    ///
+    /// **This is a hard security gate, not a convenience**
+    /// (security-engineer's QR-206 ruling): any "signal"-typed publish
+    /// (WebRTC SDP offers/answers/ICE candidates — `slash-builder/gateway`'s
+    /// stream-relay is the motivating caller) MUST use this method, never
+    /// [`publish`](Self::publish). SDP embeds LAN topology (host ICE
+    /// candidates, Docker bridge subnets) and the public IP of both peers;
+    /// retaining that for 7 days is a needless standing disclosure of
+    /// household network shape that a signaling frame has zero catch-up
+    /// value for the instant its negotiation window closes.
+    ///
+    /// Needs `message-kit`'s `no_retain` field (QR-210, currently
+    /// git-pinned — see this crate's `Cargo.toml`, not yet on the
+    /// `lockamy` registry). An old hub that predates this field ignores it
+    /// and retains regardless — a caller that needs the guarantee enforced
+    /// must confirm the hub's negotiated protocol version, exactly as with
+    /// any additive field; this SDK cannot itself detect a silently
+    /// non-conforming hub.
+    pub async fn publish_no_retain(
+        &self,
+        topic: &str,
+        payload: Vec<u8>,
+        payload_type: Option<String>,
+    ) -> Result<PublishReceipt, FabricError> {
+        self.publish_inner(topic, payload, payload_type, Some(true))
+            .await
+    }
+
+    async fn publish_inner(
+        &self,
+        topic: &str,
+        payload: Vec<u8>,
+        payload_type: Option<String>,
+        no_retain: Option<bool>,
     ) -> Result<PublishReceipt, FabricError> {
         let body = self
             .core
@@ -1081,6 +1126,7 @@ impl FabricClient {
                 payload,
                 client_message_id: None,
                 payload_type,
+                no_retain,
             }))
             .await?;
         match body {

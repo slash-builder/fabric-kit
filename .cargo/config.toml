@@ -23,3 +23,16 @@
 [registries.lockamy]
 # Nexus cargo-group: resolves both crates.io passthrough and lockamy-hosted.
 index = "sparse+https://nexus.softsurve.com/repository/cargo-group/"
+
+[net]
+# QR-211: `Cargo.toml`'s temporary git pin of `message-kit`'s unmerged
+# `feat/qr-210-revendor-no-retain` branch (PR #13) against a *private*
+# repo. Cargo's built-in git backend (libgit2) only tries SSH-agent auth
+# and fails outright without a loaded key, even when the shell's own `git`
+# fetches fine — same root cause, same fix, as
+# `slash-builder/gateway`'s `qr-stream-bridge/.cargo/config.toml` (which
+# hit this first for this crate's own `webrtc` git dependency) and
+# `quickring/courier`'s `feat/mold-kit-extraction` branch before it.
+# Remove once `message-kit` publishes a real `no_retain`-bearing version
+# to the `lockamy` registry and `Cargo.toml` drops the git dependency.
+git-fetch-with-cli = true
