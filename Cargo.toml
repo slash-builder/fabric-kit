@@ -123,7 +123,18 @@ subtle = "2"
 # Registry (not path) so CI/prod resolve the published crate; uncomment the
 # path override for local dev against an unpublished message-kit — the same
 # pattern quickring/api uses for this crate.
-message-kit = { version = "0.1", registry = "lockamy" }
+# QR-211/QR-210: git-pinned to `slash-builder/message-kit`'s
+# `feat/qr-210-revendor-no-retain` branch (PR #13, open/unmerged) instead of
+# the `lockamy` registry — that branch adds the additive `optional bool
+# no_retain = 5` field on `TPublish`, which `publish_no_retain` (client.rs)
+# needs to set. Not yet published to Nexus, same situation this crate's own
+# `webrtc` feature branch is in relative to ITS consumers (see
+# `slash-builder/gateway`'s `qr-stream-bridge/Cargo.toml` for that side of
+# the identical pattern). Rev-pinned, not just branch-pinned, so a
+# force-push can't silently change what this branch builds against. Swap
+# back to `message-kit = { version = "0.1", registry = "lockamy" }` once
+# QR-210 merges and publishes.
+message-kit = { git = "https://github.com/slash-builder/message-kit", rev = "b61eab73c5dbca56863eb590ef1483b023d8737d" }
 # message-kit = { path = "../../slash-builder/message-kit" }
 
 # No `[build-dependencies]`: `prost-build` + `protox` and `build.rs` were
