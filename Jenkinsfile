@@ -38,7 +38,15 @@ pipeline {
 
   environment {
     NEXUS_URL  = 'https://nexus.softsurve.com'
-    CARGO_HOME = "${WORKSPACE}/.cargo"
+    // RELATIVE on purpose -- do not restore `"${WORKSPACE}/.cargo"`.
+    // That interpolates ONCE against the top-level agent's workspace, but
+    // docker stages bind-mount only their own workspace, and under
+    // concurrency Jenkins allocates `<job>@2`. The baked path then names a
+    // directory not mounted in the container, and cargo dies with
+    // "Read-only file system (os error 30)". Root-caused on message-kit
+    // PR-14 builds 3/4, 2026-09-12. Cargo resolves a relative CARGO_HOME
+    // against cwd, and no step here uses `cd`. (CI hardening 2026-09-13)
+    CARGO_HOME = '.cargo'
   }
 
   stages {
@@ -93,7 +101,7 @@ pipeline {
           // this branch ran on `europa`, and cargo tried to write registry
           // cache files under `earth`'s path from inside `europa`'s
           // container.
-          environment { CARGO_HOME = "${WORKSPACE}/.cargo" }
+          environment { CARGO_HOME = '.cargo' }
           steps {
             script {
               // redis → hub → rust(test), linked. Mirrors the hub repo's own
@@ -148,7 +156,7 @@ pipeline {
           agent { label 'yocto' }
           // Same CARGO_HOME fix as the linux-amd64 branch above — this
           // branch's ${WORKSPACE} is its own, not the top-level one.
-          environment { CARGO_HOME = "${WORKSPACE}/.cargo" }
+          environment { CARGO_HOME = '.cargo' }
           steps {
             script {
               // '-u root': Jenkins' Docker Pipeline plugin otherwise runs
@@ -225,7 +233,7 @@ pipeline {
           // considering it's a foreign path on a Windows agent. Rebind it
           // against THIS branch's own ${WORKSPACE}; cargo/rustup on
           // Windows accept the forward-slash path fine.
-          environment { CARGO_HOME = "${WORKSPACE}/.cargo" }
+          environment { CARGO_HOME = '.cargo' }
           steps {
             bat 'cargo build --release'
             bat 'cargo test'
@@ -244,7 +252,7 @@ pipeline {
           // Same CARGO_HOME rebind as the other three branches -- don't
           // inherit the top-level value, which is bound to a different
           // node's workspace.
-          environment { CARGO_HOME = "${WORKSPACE}/.cargo" }
+          environment { CARGO_HOME = '.cargo' }
           steps {
             sh 'cargo build --release'
             sh 'cargo test'
