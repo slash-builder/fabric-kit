@@ -26,6 +26,8 @@ pub mod scene;
 pub mod sealing;
 pub mod topic;
 pub mod transport;
+#[cfg(feature = "webrtc")]
+pub mod webrtc;
 
 pub use client::{
     ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient, PairApproved, PairClaimNotice,

@@ -133,6 +133,20 @@ message-kit = { version = "0.1", registry = "lockamy" }
 # uses, so prost is an implementation detail of message-kit, not a thing
 # this crate reaches past its dependency to touch.
 
+# QR-206 addendum (dlockamy/vault: wiki/decisions/qr-206-media-kit-ruling-
+# 2026-08-27.md, second half): the WebRTC peer-connection lifecycle for
+# Courier<->household-terminator data-channel streaming (Jellyfin over
+# Courier). `webrtc` (webrtc-rs), not `str0m` — str0m is sans-I/O and would
+# push connection-lifecycle work this feature needs onto the caller; webrtc
+# is pure-Rust with no system deps, matching this crate's existing
+# `rustls-tls-webpki-roots`/`protox`/`hpke` no-system-deps posture. Off by
+# default: only Courier and the gateway terminator crate need this, not
+# every fabric-kit consumer.
+webrtc = { version = "0.8", optional = true }
+
+[features]
+webrtc = ["dep:webrtc"]
+
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 pretty_assertions = "1.4"
