@@ -123,6 +123,13 @@ subtle = "2"
 # Registry (not path) so CI/prod resolve the published crate; uncomment the
 # path override for local dev against an unpublished message-kit — the same
 # pattern quickring/api uses for this crate.
+# QR-211/QR-210: git-pinned to `slash-builder/message-kit`'s
+# `feat/qr-210-revendor-no-retain` branch (PR #13, open/unmerged) instead of
+# the `lockamy` registry — that branch adds the additive `optional bool
+# no_retain = 5` field on `TPublish`, which `publish_no_retain` (client.rs)
+# needs to set. Not yet published to Nexus, same situation this crate's own
+# QR-210 landed as the canonical `retention_class` on field 5 (CLUS-87);
+# back on the registry, no git pin.
 message-kit = { version = "0.1", registry = "lockamy" }
 # message-kit = { path = "../../slash-builder/message-kit" }
 
@@ -154,3 +161,39 @@ pretty_assertions = "1.4"
 # the hub's own Redis store (device-0 simulation until that service
 # exists). Not used by any published/production code path.
 redis = { version = "0.27", features = ["tokio-comp"] }
+
+# ---------------------------------------------------------------------------
+# TEMPORARY, OFF-UPSTREAM VENDOR PATCH — QUEUE_BYTES_LIMIT stopgap (2026-09-09)
+# ---------------------------------------------------------------------------
+# Works around a real upstream limitation, not a bug in this crate: every
+# `webrtc-sctp` release from 0.8.0 through 0.17.2 (confirmed identical
+# across all of them, scoping pass tonight) hardcodes its outgoing SCTP
+# pending-queue cap at a private `QUEUE_BYTES_LIMIT: usize = 128 * 1024`
+# (128 KiB) constant in `src/queue/pending_queue.rs`, with no feature flag,
+# env var, or builder method to raise it. A bulk transfer over the `webrtc`
+# feature's data channel (Jellyfin video, tunneled through
+# `slash-builder/gateway`'s `qr-stream-bridge` terminator) reproducibly
+# stalls the instant 131072 bytes are outstanding — live-confirmed against
+# venus with a real 64.6 MB file.
+#
+# `vendor/webrtc-sctp-0.8.0-patched/` is the real, byte-identical 0.8.0
+# crate source (crates.io checksum
+# 7df742d91cfbd982f6ab2bfd45a7c3ddfce5b2f55913b2f63877404d1b3259db) with
+# exactly that one constant raised to 4 MiB — see that directory's
+# `VENDOR-PATCH.md` for the full reasoning and the exact diff. This is
+# deliberately narrow and temporary: the real fix is a multi-session
+# `webrtc-rs` 0.20+ architectural migration (tracked separately — see
+# `dlockamy/vault: context/projects/gateway-pm.md`, QR-206 addendum). Drop
+# this whole `[patch]` table and the `vendor/` directory once that
+# migration lands and pins whatever `webrtc`/`webrtc-sctp` version it
+# resolves to.
+#
+# Only takes effect for builds where *this* Cargo.toml is the workspace
+# root (i.e. building/testing fabric-kit directly) — Cargo does not honor
+# `[patch]` tables from a dependency's own manifest. `slash-builder/gateway`
+# carries an identical, independently-committed `[patch.crates-io.webrtc-sctp]`
+# pointing at its own copy of this same vendored source for exactly that
+# reason; see that repo's root `Cargo.toml` and its own copy's
+# `VENDOR-PATCH.md` for why the duplication is deliberate, not an oversight.
+[patch.crates-io]
+webrtc-sctp = { path = "vendor/webrtc-sctp-0.8.0-patched" }

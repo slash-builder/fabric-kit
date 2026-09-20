@@ -30,7 +30,8 @@
 //!
 //! Whatever carries a [`SignalMessage`] across the wire — a real
 //! `fabric-kit` publish, or the terminator's own channel to the gateway's
-//! signaling relay — MUST set `TPublish.no_retain = true` (QR-210). SDP
+//! signaling relay — MUST publish with
+//! `TPublish.retention_class = RETENTION_CLASS_EPHEMERAL` (QR-210). SDP
 //! leaks LAN topology, Docker bridge subnets, and public IP; the hub's
 //! catch-up store otherwise retains it for 7 days unconditionally. **This
 //! module cannot set that field itself** — it has no publish call to set it
@@ -43,19 +44,29 @@
 //! back to the offer it responds to — the caller's job, since this module
 //! doesn't see the envelope, only the [`SignalMessage`] payload.
 //!
-//! ## `no_retain` — not yet published
+//! ## EPHEMERAL is real now — it was not always
 //!
-//! As of this module landing, `message-kit`'s `TPublish.no_retain` (field
-//! 5, QR-210) exists on `slash-builder/message-kit`'s
-//! `feat/qr-210-revendor-no-retain` branch but is **not yet merged to
-//! `main` or published to Nexus** — the version this crate's `Cargo.toml`
-//! pins (`message-kit = "0.1"`, resolving to `0.1.13` in `Cargo.lock`)
-//! predates it. Flagged here, not silently assumed shipped: whoever wires
-//! a real publish call for a `SignalMessage` needs `message-kit` bumped
-//! past that merge first, or the gate this module's docs describe above is
-//! unenforceable in practice, not just undocumented.
+//! This obligation was unenforceable when this module landed, twice over,
+//! and both halves are fixed as of 2026-09-20:
 //!
-//! ## Data channel only — no media tracks
+//! 1. **The field was colliding.** `message-kit` vendored its schema from an
+//!    unmerged hearth branch that put `optional bool no_retain` on field 5,
+//!    while canonical had already assigned that number to
+//!    `RetentionClass retention_class`. Both sides decoded without error and
+//!    inverted for values 2 and 3 (CLUS-87). Re-vendored from canonical
+//!    `037a81b8`; `message-kit` 0.1.16 carries the correct field.
+//! 2. **The hub ignored it.** `catchup::record` ran unconditionally — there
+//!    was no retention branch in the delivery path at all, so EPHEMERAL was
+//!    declared-but-inert and every frame was retained for 7 days regardless
+//!    (CLUS-88). The hub now branches on it.
+//!
+//! So [`FabricClient::publish_no_retain`] now genuinely delivers the
+//! guarantee its name claims. Before those two fixes it did not, and the
+//! gateway's `/stream/mint-ticket` reply — which carries a **bearer
+//! credential** — was being written to a replayable store while its own
+//! comment asserted otherwise.
+//!
+//! ## Data channels only — no media tracks
 //!
 //! Per the addendum and
 //! `wiki/decisions/host-peripheral-resource-sharing-scouting.md`'s SCTP
@@ -65,10 +76,28 @@
 //! accepts a media track — the underlying `RTCPeerConnection` has no codec
 //! registered to do so anyway (see [`build_api`]).
 //!
-//! Partial reliability: the data channel this module creates sets
-//! `max_retransmits: 0` (`maxRetransmits: 0`-style SCTP config) — drop a
-//! stale frame rather than retransmit it, matching the scouting doc's
-//! stated semantic for this class of traffic.
+//! **Two data channels, two reliability profiles, opened in the same
+//! offer/answer** (no renegotiation either way):
+//!
+//! - [`DATA_CHANNEL_LABEL`] (`"hearth-media"`) — partial reliability,
+//!   `max_retransmits: 0` (`maxRetransmits: 0`-style SCTP config): drop a
+//!   stale frame rather than retransmit it. Correct for low-latency
+//!   signaling-class traffic that's fine to lose (a superseded offer/ICE
+//!   candidate), wrong for anything that needs every byte.
+//! - [`TUNNEL_DATA_CHANNEL_LABEL`] (`"tunnel-data"`) — fully reliable,
+//!   ordered, no `max_retransmits`/`max_packet_life_time` limit. Added for
+//!   QR-211's tunneled-HTTP-response-body traffic
+//!   (`slash-builder/gateway`'s `qr-stream-bridge::tunnel`): a dropped SCTP
+//!   chunk under partial reliability is lost *by design, permanently* —
+//!   fine for a stale ICE candidate, silent corruption for an HTTP
+//!   response body. A live test against a real terminator (venus,
+//!   2026-09-08/09) reproduced exactly this: sustained bulk transfer over
+//!   the single `max_retransmits: 0` channel stalled at 64KiB-multiple
+//!   boundaries every run, never reaching the stream's end sentinel, while
+//!   a control fetch over plain HTTP (same ticket, same bytes, no WebRTC)
+//!   streamed the full 71.7MB with zero issues. This is the standard
+//!   multi-data-channel WebRTC pattern (independent reliability config per
+//!   channel on one peer connection), not a novel design.
 //!
 //! ## TURN credentials
 //!
@@ -97,10 +126,18 @@ use webrtc::peer_connection::RTCPeerConnection;
 
 use crate::error::FabricError;
 
-/// The label of the one data channel a [`PeerSession`] ever creates or
-/// accepts. Not caller-configurable — data-channel-only, single channel,
-/// per this module's docs.
+/// The label of the partially-reliable (`max_retransmits: 0`)
+/// signaling-class data channel a [`PeerSession`] creates or accepts. Not
+/// caller-configurable. See this module's docs for which traffic belongs
+/// here vs. [`TUNNEL_DATA_CHANNEL_LABEL`].
 pub const DATA_CHANNEL_LABEL: &str = "hearth-media";
+
+/// The label of the fully-reliable, ordered data channel a [`PeerSession`]
+/// creates or accepts, dedicated to tunneled HTTP response bytes
+/// (QR-211/`qr-stream-bridge::tunnel`). Not caller-configurable. See this
+/// module's docs for why this needs different reliability semantics than
+/// [`DATA_CHANNEL_LABEL`].
+pub const TUNNEL_DATA_CHANNEL_LABEL: &str = "tunnel-data";
 
 /// A signal frame [`PeerSession`] produces or consumes. This is the entire
 /// wire vocabulary WebRTC negotiation needs — the caller is responsible
@@ -208,16 +245,32 @@ fn data_channel_init() -> RTCDataChannelInit {
     }
 }
 
+/// Full reliability for [`TUNNEL_DATA_CHANNEL_LABEL`]: ordered, and no
+/// `max_retransmits`/`max_packet_life_time` limit set at all (leaving both
+/// `None` is what `webrtc-rs`/SCTP treats as "retransmit until delivered or
+/// the connection dies" — the reliable default), matching a browser's
+/// default `RTCDataChannelInit` when neither field is set. Every byte of a
+/// tunneled HTTP response has to arrive, in order, for `tunnel.rs`'s
+/// framing (head, then body chunks, then the `"end"` sentinel) to mean
+/// anything.
+fn reliable_data_channel_init() -> RTCDataChannelInit {
+    RTCDataChannelInit {
+        ordered: Some(true),
+        ..Default::default()
+    }
+}
+
 /// One WebRTC peer connection's offer/answer lifecycle and trickle-ICE
 /// handling. See this module's docs for what it does and does not own.
 pub struct PeerSession {
     pc: Arc<RTCPeerConnection>,
     data_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    tunnel_data_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
 }
 
 // Manual, not `#[derive(Debug)]`: `RTCDataChannel` (`webrtc-rs`) doesn't
 // implement `Debug`, only `RTCPeerConnection` does. Delegates to it and
-// shows only whether a data channel currently exists, which is all a
+// shows only whether each data channel currently exists, which is all a
 // caller debugging this type actually needs.
 impl std::fmt::Debug for PeerSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -227,16 +280,22 @@ impl std::fmt::Debug for PeerSession {
                 "data_channel_present",
                 &self.data_channel.try_lock().map(|g| g.is_some()),
             )
+            .field(
+                "tunnel_data_channel_present",
+                &self.tunnel_data_channel.try_lock().map(|g| g.is_some()),
+            )
             .finish()
     }
 }
 
 impl PeerSession {
-    /// Create a session as the **offerer**: opens the one data channel this
-    /// module ever creates, produces the initial SDP offer, and sets it as
-    /// the local description. Returns the session and the
-    /// [`SignalMessage::Offer`] for the caller to carry to the remote peer
-    /// over whatever transport it owns.
+    /// Create a session as the **offerer**: opens both data channels this
+    /// module ever creates (see this module's docs — [`DATA_CHANNEL_LABEL`]
+    /// partially-reliable, [`TUNNEL_DATA_CHANNEL_LABEL`] fully reliable),
+    /// produces the initial SDP offer, and sets it as the local
+    /// description. Returns the session and the [`SignalMessage::Offer`]
+    /// for the caller to carry to the remote peer over whatever transport
+    /// it owns.
     ///
     /// `local_ice_tx` receives every [`SignalMessage::IceCandidate`] this
     /// session gathers locally, as they trickle in — asynchronously, after
@@ -251,6 +310,7 @@ impl PeerSession {
         let session = Self {
             pc: Arc::clone(&pc),
             data_channel: Arc::new(Mutex::new(None)),
+            tunnel_data_channel: Arc::new(Mutex::new(None)),
         };
         wire_local_ice_candidates(&pc, local_ice_tx);
 
@@ -259,6 +319,15 @@ impl PeerSession {
             .await
             .map_err(|e| FabricError::Protocol(format!("webrtc: create_data_channel: {e}")))?;
         *session.data_channel.lock().await = Some(dc);
+
+        let tunnel_dc = pc
+            .create_data_channel(
+                TUNNEL_DATA_CHANNEL_LABEL,
+                Some(reliable_data_channel_init()),
+            )
+            .await
+            .map_err(|e| FabricError::Protocol(format!("webrtc: create_data_channel: {e}")))?;
+        *session.tunnel_data_channel.lock().await = Some(tunnel_dc);
 
         let offer = pc
             .create_offer(None)
@@ -272,10 +341,11 @@ impl PeerSession {
     }
 
     /// Create a session as the **answerer**, from the remote's
-    /// [`SignalMessage::Offer`]. Accepts the offerer's data channel via
-    /// `on_data_channel` (never creates its own — data-channel-only, one
-    /// channel per session, per this module's docs). Returns the session
-    /// and the [`SignalMessage::Answer`] for the caller to carry back.
+    /// [`SignalMessage::Offer`]. Accepts both of the offerer's data
+    /// channels via `on_data_channel`, routed to the matching slot by
+    /// label (never creates its own — data-channel-only, per this module's
+    /// docs). Returns the session and the [`SignalMessage::Answer`] for the
+    /// caller to carry back.
     ///
     /// `local_ice_tx` is the same trickle-ICE-out channel as
     /// [`new_offerer`](Self::new_offerer).
@@ -293,14 +363,24 @@ impl PeerSession {
         let session = Self {
             pc: Arc::clone(&pc),
             data_channel: Arc::new(Mutex::new(None)),
+            tunnel_data_channel: Arc::new(Mutex::new(None)),
         };
         wire_local_ice_candidates(&pc, local_ice_tx);
 
         let dc_slot = Arc::clone(&session.data_channel);
+        let tunnel_dc_slot = Arc::clone(&session.tunnel_data_channel);
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let dc_slot = Arc::clone(&dc_slot);
+            let tunnel_dc_slot = Arc::clone(&tunnel_dc_slot);
             Box::pin(async move {
-                *dc_slot.lock().await = Some(dc);
+                match dc.label() {
+                    TUNNEL_DATA_CHANNEL_LABEL => *tunnel_dc_slot.lock().await = Some(dc),
+                    // Also the fallback for any future/unexpected label —
+                    // this module only ever negotiates these two, so
+                    // anything else lands here rather than being silently
+                    // dropped.
+                    _ => *dc_slot.lock().await = Some(dc),
+                }
             })
         }));
 
@@ -354,14 +434,23 @@ impl PeerSession {
             .map_err(|e| FabricError::Protocol(format!("webrtc: add_ice_candidate: {e}")))
     }
 
-    /// The negotiated data channel, once it exists. `None` before
+    /// The negotiated [`DATA_CHANNEL_LABEL`] (partially-reliable) data
+    /// channel, once it exists. `None` before
     /// [`new_offerer`](Self::new_offerer)'s data channel is created, or
     /// before [`new_answerer`](Self::new_answerer)'s `on_data_channel`
-    /// callback has fired (i.e. before the offerer's channel has actually
-    /// reached this side — asynchronous relative to `new_answerer`
-    /// returning).
+    /// callback has fired for it (i.e. before the offerer's channel has
+    /// actually reached this side — asynchronous relative to
+    /// `new_answerer` returning).
     pub async fn data_channel(&self) -> Option<Arc<RTCDataChannel>> {
         self.data_channel.lock().await.clone()
+    }
+
+    /// The negotiated [`TUNNEL_DATA_CHANNEL_LABEL`] (fully reliable) data
+    /// channel, once it exists. Same asynchronous-relative-to-construction
+    /// caveat as [`data_channel`](Self::data_channel). This is the channel
+    /// `qr-stream-bridge::tunnel::drive` should be handed.
+    pub async fn tunnel_data_channel(&self) -> Option<Arc<RTCDataChannel>> {
+        self.tunnel_data_channel.lock().await.clone()
     }
 
     /// Tear down the underlying peer connection. Idempotent per
@@ -478,6 +567,38 @@ mod tests {
         .await
         .expect("answerer data channel did not appear in time");
         assert_eq!(remote_dc.label(), DATA_CHANNEL_LABEL);
+
+        // The second, fully-reliable channel must also appear on both
+        // sides, with the reliability semantics QR-211's tunnel traffic
+        // needs (ordered, no retransmit cap) rather than the first
+        // channel's partial-reliability config.
+        let tunnel_dc = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(dc) = offerer.tunnel_data_channel().await {
+                    return dc;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("offerer tunnel data channel did not appear in time");
+        assert_eq!(tunnel_dc.label(), TUNNEL_DATA_CHANNEL_LABEL);
+        assert!(tunnel_dc.ordered());
+        assert_eq!(tunnel_dc.max_retransmits(), 0);
+        assert_eq!(tunnel_dc.max_packet_lifetime(), 0);
+
+        let remote_tunnel_dc = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(dc) = answerer.tunnel_data_channel().await {
+                    return dc;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("answerer tunnel data channel did not appear in time");
+        assert_eq!(remote_tunnel_dc.label(), TUNNEL_DATA_CHANNEL_LABEL);
+        assert!(remote_tunnel_dc.ordered());
 
         offerer.close().await.expect("close offerer");
         answerer.close().await.expect("close answerer");

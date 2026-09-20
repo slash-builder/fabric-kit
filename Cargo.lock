@@ -1354,9 +1354,9 @@ dependencies = [
 
 [[package]]
 name = "message-kit"
-version = "0.1.13"
+version = "0.1.16"
 source = "sparse+https://nexus.softsurve.com/repository/cargo-group/"
-checksum = "79901d9ecf32b05f00892e0f0f24512dc7303ba52f7a2b790d743e5c741cebc1"
+checksum = "6b6c149f6a6803b4560ca010c2351c29b186e4819be3d3345c9a74e4e1985f32"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2958,8 +2958,6 @@ dependencies = [
 [[package]]
 name = "webrtc-sctp"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7df742d91cfbd982f6ab2bfd45a7c3ddfce5b2f55913b2f63877404d1b3259db"
 dependencies = [
  "arc-swap",
  "async-trait",
