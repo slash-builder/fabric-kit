@@ -30,7 +30,8 @@
 //!
 //! Whatever carries a [`SignalMessage`] across the wire — a real
 //! `fabric-kit` publish, or the terminator's own channel to the gateway's
-//! signaling relay — MUST set `TPublish.no_retain = true` (QR-210). SDP
+//! signaling relay — MUST publish with
+//! `TPublish.retention_class = RETENTION_CLASS_EPHEMERAL` (QR-210). SDP
 //! leaks LAN topology, Docker bridge subnets, and public IP; the hub's
 //! catch-up store otherwise retains it for 7 days unconditionally. **This
 //! module cannot set that field itself** — it has no publish call to set it
@@ -43,17 +44,27 @@
 //! back to the offer it responds to — the caller's job, since this module
 //! doesn't see the envelope, only the [`SignalMessage`] payload.
 //!
-//! ## `no_retain` — not yet published
+//! ## EPHEMERAL is real now — it was not always
 //!
-//! As of this module landing, `message-kit`'s `TPublish.no_retain` (field
-//! 5, QR-210) exists on `slash-builder/message-kit`'s
-//! `feat/qr-210-revendor-no-retain` branch but is **not yet merged to
-//! `main` or published to Nexus** — the version this crate's `Cargo.toml`
-//! pins (`message-kit = "0.1"`, resolving to `0.1.13` in `Cargo.lock`)
-//! predates it. Flagged here, not silently assumed shipped: whoever wires
-//! a real publish call for a `SignalMessage` needs `message-kit` bumped
-//! past that merge first, or the gate this module's docs describe above is
-//! unenforceable in practice, not just undocumented.
+//! This obligation was unenforceable when this module landed, twice over,
+//! and both halves are fixed as of 2026-09-20:
+//!
+//! 1. **The field was colliding.** `message-kit` vendored its schema from an
+//!    unmerged hearth branch that put `optional bool no_retain` on field 5,
+//!    while canonical had already assigned that number to
+//!    `RetentionClass retention_class`. Both sides decoded without error and
+//!    inverted for values 2 and 3 (CLUS-87). Re-vendored from canonical
+//!    `037a81b8`; `message-kit` 0.1.16 carries the correct field.
+//! 2. **The hub ignored it.** `catchup::record` ran unconditionally — there
+//!    was no retention branch in the delivery path at all, so EPHEMERAL was
+//!    declared-but-inert and every frame was retained for 7 days regardless
+//!    (CLUS-88). The hub now branches on it.
+//!
+//! So [`FabricClient::publish_no_retain`] now genuinely delivers the
+//! guarantee its name claims. Before those two fixes it did not, and the
+//! gateway's `/stream/mint-ticket` reply — which carries a **bearer
+//! credential** — was being written to a replayable store while its own
+//! comment asserted otherwise.
 //!
 //! ## Data channels only — no media tracks
 //!

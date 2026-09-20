@@ -1070,16 +1070,23 @@ impl FabricClient {
     /// Publish opaque payload bytes to a topic. Retained on the hub's 7-day
     /// catch-up store like any other publish — see [`publish_no_retain`]
     /// (Self::publish_no_retain) for traffic that must NOT be.
+    ///
+    /// Sends `RETENTION_CLASS_UNKNOWN` (0), which the schema defines as
+    /// HISTORY permanently — the backward-compat contract with every
+    /// already-deployed publisher.
     pub async fn publish(
         &self,
         topic: &str,
         payload: Vec<u8>,
         payload_type: Option<String>,
     ) -> Result<PublishReceipt, FabricError> {
-        self.publish_inner(topic, payload, payload_type, None).await
+        self.publish_inner(topic, payload, payload_type, v1::RetentionClass::Unknown)
+            .await
     }
 
-    /// `publish`, but with `TPublish.no_retain = true` (QR-210, field 5):
+    /// `publish`, but with
+    /// `TPublish.retention_class = RETENTION_CLASS_EPHEMERAL` (QR-210,
+    /// field 5):
     /// the hub still delivers this LIVE to current subscribers exactly as
     /// normal, but MUST NOT write it to the 7-day catch-up store — see
     /// `message-kit`'s `quickring.proto` doc on that field for the full
@@ -1108,7 +1115,7 @@ impl FabricClient {
         payload: Vec<u8>,
         payload_type: Option<String>,
     ) -> Result<PublishReceipt, FabricError> {
-        self.publish_inner(topic, payload, payload_type, Some(true))
+        self.publish_inner(topic, payload, payload_type, v1::RetentionClass::Ephemeral)
             .await
     }
 
@@ -1117,7 +1124,7 @@ impl FabricClient {
         topic: &str,
         payload: Vec<u8>,
         payload_type: Option<String>,
-        no_retain: Option<bool>,
+        retention_class: v1::RetentionClass,
     ) -> Result<PublishReceipt, FabricError> {
         let body = self
             .core
@@ -1126,7 +1133,9 @@ impl FabricClient {
                 payload,
                 client_message_id: None,
                 payload_type,
-                no_retain,
+                retention_class: retention_class as i32,
+                // Only meaningful for LAST_VALUE, which nothing sets yet.
+                retention_key: None,
             }))
             .await?;
         match body {
@@ -2323,6 +2332,7 @@ mod tests {
                                 message_id: "m-1".to_string(),
                                 sender_device_id: "dev-peer".to_string(),
                                 sender_account_id: "acct-mock".to_string(),
+                                retained: false,
                                 server_time_ms: 2,
                                 payload: b"pushed".to_vec(),
                                 payload_type: None,

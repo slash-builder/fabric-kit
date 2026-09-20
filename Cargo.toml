@@ -128,13 +128,9 @@ subtle = "2"
 # the `lockamy` registry — that branch adds the additive `optional bool
 # no_retain = 5` field on `TPublish`, which `publish_no_retain` (client.rs)
 # needs to set. Not yet published to Nexus, same situation this crate's own
-# `webrtc` feature branch is in relative to ITS consumers (see
-# `slash-builder/gateway`'s `qr-stream-bridge/Cargo.toml` for that side of
-# the identical pattern). Rev-pinned, not just branch-pinned, so a
-# force-push can't silently change what this branch builds against. Swap
-# back to `message-kit = { version = "0.1", registry = "lockamy" }` once
-# QR-210 merges and publishes.
-message-kit = { git = "https://github.com/slash-builder/message-kit", rev = "b61eab73c5dbca56863eb590ef1483b023d8737d" }
+# QR-210 landed as the canonical `retention_class` on field 5 (CLUS-87);
+# back on the registry, no git pin.
+message-kit = { version = "0.1", registry = "lockamy" }
 # message-kit = { path = "../../slash-builder/message-kit" }
 
 # No `[build-dependencies]`: `prost-build` + `protox` and `build.rs` were
