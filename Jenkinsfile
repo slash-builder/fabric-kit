@@ -264,21 +264,36 @@ pipeline {
 
     stage('Publish') {
       when { branch 'main' }
-      agent { docker { image RUST_IMAGE; reuseNode true } }
+      // Was `agent { docker { image RUST_IMAGE; reuseNode true } }` --
+      // the declarative shorthand triggers the `quickring-github` org
+      // folder's FolderConfig default-registry injection (silently
+      // prefixes the image with that folder's default registry) before
+      // any registry override on our side is consulted; that folder's
+      // default is the decommissioned `build.softsurve.com` host, not a
+      // real registry (see wiki/reports/ci-signal-gaps-2026-09-24.md).
+      // The scripted `docker.image(...).inside(...)` call below does not
+      // trigger that injection -- same fix already applied to this
+      // file's linux-amd64/linux-arm64 legs above. No stage-level `agent`
+      // is declared here: that reproduces `reuseNode: true`'s effect (run
+      // on the SAME node/workspace already allocated by the pipeline's
+      // top-level `agent { label 'yocto' }`, not a fresh allocation)
+      // simply by not overriding it.
       steps {
-        withCredentials([
-          usernamePassword(
-            credentialsId: 'nexus-credentials',
-            usernameVariable: 'NEXUS_USER',
-            passwordVariable: 'NEXUS_PASS'
-          ),
-          usernamePassword(
-            credentialsId: 'github-token',
-            usernameVariable: 'GIT_USER',
-            passwordVariable: 'GIT_TOKEN'
-          )
-        ]) {
-          sh '''
+        script {
+          docker.image(RUST_IMAGE).inside {
+            withCredentials([
+              usernamePassword(
+                credentialsId: 'nexus-credentials',
+                usernameVariable: 'NEXUS_USER',
+                passwordVariable: 'NEXUS_PASS'
+              ),
+              usernamePassword(
+                credentialsId: 'github-token',
+                usernameVariable: 'GIT_USER',
+                passwordVariable: 'GIT_TOKEN'
+              )
+            ]) {
+              sh '''
             git config user.email "ci@softsurve.com"
             git config user.name  "Sol CI"
 
@@ -365,7 +380,9 @@ EOF
               git tag "v${next}"
               git push "$remote" "v${next}" || echo "Tag push skipped (already on origin)."
             fi
-          '''
+              '''
+            }
+          }
         }
       }
     }
