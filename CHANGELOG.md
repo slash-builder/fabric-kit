@@ -10,6 +10,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **§6.5 inner `payload_type` marker for sealed frames (Q3/D4,
+  messaging-architect ruling, 2026-09-06) —
+  `encode_frame_with_payload_type`/`decode_frame_with_payload_type` in
+  `payload.rs`, plus `FabricClient::publish_encrypted` taking a
+  `payload_type` parameter and `Subscription::decrypt_if_sealed` surfacing
+  the REAL inner type on the returned `Delivery` instead of echoing the
+  `qr.seal/box` sentinel through unchanged.** Every encrypted frame's outer
+  `payload_type` stays the `qr.seal/box` sentinel (P22, unchanged — still
+  denies the hub traffic-class analysis); the new functions carry a
+  length-prefixed inner marker (`payload_type_len (u8) ‖ payload_type_utf8
+  ‖ inner payload bytes`) *inside* the AEAD ciphertext, using the
+  previously-reserved `flags` bit 0 (`FLAG_INNER_PAYLOAD_TYPE`) this crate
+  already validated as reserved-but-unmasked. `encode_frame`/`decode_frame`
+  are both unchanged and remain the legacy (bit-0-clear) path — this is a
+  purely additive sibling, not a breaking change to either. Golden vectors
+  cover both directions with the flag set and clear
+  (`payload::tests::inner_payload_type_round_trips_when_flag_bit_is_set`,
+  `payload::tests::legacy_frame_decodes_with_no_inner_type_exactly_as_today`).
+
 - **`FabricClient::publish_no_retain` (QR-211).** Additive sibling of
   `publish` that sets `TPublish.no_retain = true` (QR-210) — the hub still
   delivers the frame live but must not retain it in the 7-day catch-up

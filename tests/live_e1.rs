@@ -365,7 +365,7 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
     // this is the call this file originally found always failed
     // TOPIC_INVALID against a real hub; it must now succeed.
     let receipt = device_b
-        .publish_encrypted(&topic, &key_for_device_b, key_id, plaintext)
+        .publish_encrypted(&topic, &key_for_device_b, key_id, "qr.msg/text", plaintext)
         .await
         .expect(
             "publish_encrypted must succeed on an ordinary hub topic now that the \
@@ -392,11 +392,16 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
          correct content of P22 (the topic gate this docstring used to misattribute \
          to P22 is gone; see src/client.rs and the ruling)"
     );
+    // §6.5 inner header: payload_type_len(1) ‖ "qr.msg/text"(11 bytes) is
+    // sealed alongside `plaintext` now that publish_encrypted carries a
+    // real inner payload_type -- accounted for in the expected frame size.
+    let inner_header_len = 1 + "qr.msg/text".len();
     assert_eq!(
         delivery.payload.len(),
-        52 + plaintext.len() + 16,
-        "QRE1 frame size on the wire: 52-byte header + {}-byte plaintext + 16-byte \
-         Poly1305 tag",
+        52 + inner_header_len + plaintext.len() + 16,
+        "QRE1 frame size on the wire: 52-byte header + {}-byte inner header + \
+         {}-byte plaintext + 16-byte Poly1305 tag",
+        inner_header_len,
         plaintext.len()
     );
     assert_eq!(delivery.sender_device_id, paired.creds.device_id);
@@ -413,6 +418,12 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
         decrypted.payload, plaintext,
         "byte-identical plaintext recovery, including invalid-UTF-8 bytes, over the live \
          hub, through the full high-level publish_encrypted -> decrypt_if_sealed path"
+    );
+    assert_eq!(
+        decrypted.payload_type.as_deref(),
+        Some("qr.msg/text"),
+        "decrypt_if_sealed must surface the REAL inner payload_type (§6.5) publish_encrypted \
+         sealed, not the outer qr.seal/box sentinel"
     );
 
     // --- Wrong key fails cleanly ---
@@ -484,7 +495,13 @@ async fn publish_encrypted_succeeds_on_every_reachable_hub_topic_family() {
             .await
             .unwrap_or_else(|e| panic!("subscribe to {topic}: {e}"));
         let receipt = a
-            .publish_encrypted(&topic, &key, key_id, b"topic family regression")
+            .publish_encrypted(
+                &topic,
+                &key,
+                key_id,
+                "qr.msg/text",
+                b"topic family regression",
+            )
             .await
             .unwrap_or_else(|e| panic!("publish_encrypted on {topic} must succeed: {e}"));
 

@@ -91,9 +91,14 @@ pub use roster::{RosterFetch, VerifiedRosterEntry, VerifiedSealingKey};
 // treatment above.
 pub use sealing::{encrypt_with_nonce, SealedContent, SealingKeypair, SymmetricKey, WrappedKey};
 // `payload` is the §6.1-§6.3 `QRE1` content-encryption framing built on
-// `sealing`'s primitives — same "ready for a caller, not yet consumed"
-// status as `content_key` above (see that module's docs).
-pub use payload::{decode_frame, encode_frame};
+// `sealing`'s primitives, wired into `client.rs`'s `publish_encrypted`/
+// `decrypt_if_sealed`. `encode_frame_with_payload_type`/
+// `decode_frame_with_payload_type`/`DecodedPayload` are the §6.5 inner
+// `payload_type` marker (messaging-architect ruling, Q3/D4).
+pub use payload::{
+    decode_frame, decode_frame_with_payload_type, encode_frame, encode_frame_with_payload_type,
+    DecodedPayload,
+};
 
 /// Crate version, sourced from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
