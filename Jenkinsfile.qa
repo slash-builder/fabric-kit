@@ -75,13 +75,42 @@ pipeline {
       }
     }
 
+    // 2026-10-27 (CLUS-166): the QA target host can be ABSENT. `ganymede` has
+    // had no Proxmox guest since the 2026-08-30 audit (SOF-44, ruled
+    // "recreate, not retire", blocked on SOF-27) while its DNS record still
+    // resolves, so from 2026-08-29 every main run failed in the SSH step and
+    // the job sat red for two months with no code change: the suite itself
+    // passes (same live_* tests, same env, against both the 2026-08-22 hub
+    // and current hub main). This probe makes that state say what it is:
+    // the run is marked UNSTABLE (yellow, still visible, never green) with
+    // the reason, and the image build/push (a ~440MB Nexus push twice a day)
+    // is skipped, instead of a red "QA failed" that reads like a hub
+    // regression. When ganymede is back the probe passes and nothing else
+    // changes. Not a switch-off: delete the stage if the QA job is retired.
+    stage('Dev host reachable?') {
+      when { branch 'main' }
+      steps {
+        script {
+          def rc = sh(
+            script: "timeout 10 bash -c 'exec 3<>/dev/tcp/${DEV_HOST}/22'",
+            returnStatus: true)
+          env.DEV_HOST_UP = (rc == 0) ? 'true' : 'false'
+          if (rc != 0) {
+            unstable("QA target ${DEV_HOST} is unreachable on :22 (probe rc=${rc}). " +
+              "Dev hub host absent or down (SOF-44 / CLUS-166); QA suite NOT run. " +
+              "This is not a test failure.")
+          }
+        }
+      }
+    }
+
     // Only ever meaningful on main — PR/branch jobs still get scanned and
     // cron-registered (harmless, same as every other Jenkinsfile.<variant>
     // discovered across a non-main branch in this studio's org folders),
     // but skip real work rather than hammering ganymede from a feature
     // branch's own scheduled tick.
     stage('Build & push QA image') {
-      when { branch 'main' }
+      when { allOf { branch 'main'; expression { env.DEV_HOST_UP == 'true' } } }
       steps {
         script {
           def image = docker.build("${PUSH_REGISTRY}/${IMAGE_NAME}:latest", "-f Dockerfile.qa .")
@@ -93,7 +122,7 @@ pipeline {
     }
 
     stage('Run QA suite vs dev hub') {
-      when { branch 'main' }
+      when { allOf { branch 'main'; expression { env.DEV_HOST_UP == 'true' } } }
       steps {
         withCredentials([
           sshUserPrivateKey(credentialsId: 'io-ssh-key',

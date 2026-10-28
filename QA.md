@@ -99,6 +99,22 @@ section for the `/configuration-as-code/reload` step actually required
 to make new JCasC-declared org folders/seed jobs appear on the live
 controller.
 
+## When the dev host is absent (CLUS-166)
+
+The QA target is `ganymede`. That VM has had no Proxmox guest since the
+2026-08-30 audit (SOF-44, "recreate, not retire", blocked on SOF-27), but its
+DNS record still resolves, so from 2026-08-29 every main run failed in the SSH
+step. The suite itself was fine: the same four `live_*` targets pass against
+the 2026-08-22 hub and against current hub main, with a persistent Redis, run
+three times in a row.
+
+`Jenkinsfile.qa` now probes `ganymede:22` first. If it does not answer, the run
+is marked **UNSTABLE** with the reason and the image build/push and the SSH run
+are skipped, so the job stops reading as a hub regression. It does not go
+green: an unreachable target is a state somebody has to fix (recreate the VM,
+or retire this job). When `ganymede` is back the probe passes and the job runs
+exactly as before.
+
 ## Manual run / troubleshooting
 
 - Force a scan + build without waiting for cron or a push:
