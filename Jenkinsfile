@@ -180,10 +180,19 @@ pipeline {
               // subsequent checkout with "Error cloning remote repo
               // 'origin'" and blocked the publish that the whole QR-211
               // WebRTC chain was waiting on. The stage now hands the
-              // workspace back; see the chown at the end of this script.
+              // workspace back; see the EXIT trap at the top of this script.
               docker.image(RUST_IMAGE).inside('-u root') {
                 sh '''
                   set -eu
+                  # Hand the workspace back on EVERY exit path, success or
+                  # failure -- see the `-u root` note above. Registered first,
+                  # before anything can fail, so a failed build or test
+                  # compile still returns ownership (an inline chown at the
+                  # end of the script is skipped by `set -e` on any earlier
+                  # failure, leaving root-owned files for cleanWs() to trip on).
+                  # `--reference` takes the uid from the workspace root rather
+                  # than hardcoding one. Never fail the build on cleanup.
+                  trap 'chown -R --reference="$WORKSPACE" "$WORKSPACE" 2>/dev/null || true' EXIT
                   rustup target add aarch64-unknown-linux-gnu
                   apt-get update -qq
                   apt-get install -y -qq gcc-aarch64-linux-gnu
@@ -199,11 +208,7 @@ pipeline {
                   # can execute them on this amd64 host.
                   cargo test --target aarch64-unknown-linux-gnu --no-run
 
-                  # Hand the workspace back before leaving the root
-                  # container -- see the `-u root` note above. `--reference`
-                  # takes the uid from the workspace root rather than
-                  # hardcoding one. Never fail the build on cleanup.
-                  chown -R --reference="$WORKSPACE" "$WORKSPACE" 2>/dev/null || true
+                  # (The workspace is handed back by the EXIT trap above.)
 
                   # Actually *running* an aarch64 test binary here needs
                   # userspace QEMU with binfmt_misc registered for the
