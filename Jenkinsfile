@@ -168,14 +168,31 @@ pipeline {
               // because it only ever used user-level `rustup component
               // add`, never apt. Root is needed here for the
               // gcc-aarch64-linux-gnu/qemu-user-static installs below;
-              // traded off against cargo's build output (under
-              // $CARGO_HOME/target in the workspace mount) ending up
-              // root-owned on the host, which cleanWs() may not be able to
-              // remove -- acceptable for a leaf parallel branch, not
-              // pursued further here.
+              // The cost is cargo's build output (under the workspace
+              // mount) ending up root-owned on the host. This was
+              // originally called "acceptable for a leaf parallel branch,
+              // not pursued further" -- it was not acceptable. On
+              // 2026-09-19 it wedged this repo's CI completely: 4,261
+              // root-owned files under `target/debug/build/` on earth's
+              // `..._main@2` workspace made `cleanWs()` fail with
+              //   java.nio.file.FileSystemException: ...: Operation not permitted
+              // (jbot cannot chmod a root-owned file), which failed every
+              // subsequent checkout with "Error cloning remote repo
+              // 'origin'" and blocked the publish that the whole QR-211
+              // WebRTC chain was waiting on. The stage now hands the
+              // workspace back; see the EXIT trap at the top of this script.
               docker.image(RUST_IMAGE).inside('-u root') {
                 sh '''
                   set -eu
+                  # Hand the workspace back on EVERY exit path, success or
+                  # failure -- see the `-u root` note above. Registered first,
+                  # before anything can fail, so a failed build or test
+                  # compile still returns ownership (an inline chown at the
+                  # end of the script is skipped by `set -e` on any earlier
+                  # failure, leaving root-owned files for cleanWs() to trip on).
+                  # `--reference` takes the uid from the workspace root rather
+                  # than hardcoding one. Never fail the build on cleanup.
+                  trap 'chown -R --reference="$WORKSPACE" "$WORKSPACE" 2>/dev/null || true' EXIT
                   rustup target add aarch64-unknown-linux-gnu
                   apt-get update -qq
                   apt-get install -y -qq gcc-aarch64-linux-gnu
@@ -190,6 +207,8 @@ pipeline {
                   # `cargo build` alone wouldn't), independent of whether we
                   # can execute them on this amd64 host.
                   cargo test --target aarch64-unknown-linux-gnu --no-run
+
+                  # (The workspace is handed back by the EXIT trap above.)
 
                   # Actually *running* an aarch64 test binary here needs
                   # userspace QEMU with binfmt_misc registered for the
