@@ -13,8 +13,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **§6.5 inner `payload_type` marker for sealed frames (Q3/D4,
   messaging-architect ruling, 2026-09-06) —
   `encode_frame_with_payload_type`/`decode_frame_with_payload_type` in
-  `payload.rs`, plus `FabricClient::publish_encrypted` taking a
-  `payload_type` parameter and `Subscription::decrypt_if_sealed` surfacing
+  `payload.rs`, plus the new `FabricClient::publish_encrypted_typed` (takes a
+  `payload_type`) and `Subscription::decrypt_if_sealed` surfacing
   the REAL inner type on the returned `Delivery` instead of echoing the
   `qr.seal/box` sentinel through unchanged.** Every encrypted frame's outer
   `payload_type` stays the `qr.seal/box` sentinel (P22, unchanged — still
@@ -23,11 +23,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ‖ inner payload bytes`) *inside* the AEAD ciphertext, using the
   previously-reserved `flags` bit 0 (`FLAG_INNER_PAYLOAD_TYPE`) this crate
   already validated as reserved-but-unmasked. `encode_frame`/`decode_frame`
-  are both unchanged and remain the legacy (bit-0-clear) path — this is a
-  purely additive sibling, not a breaking change to either. Golden vectors
+  are both unchanged and remain the legacy (bit-0-clear) path, and
+  `FabricClient::publish_encrypted` keeps its existing signature and its
+  legacy (bit-0-clear) frames — everything here is an additive sibling, not a
+  breaking change to any of them. Golden vectors
   cover both directions with the flag set and clear
   (`payload::tests::inner_payload_type_round_trips_when_flag_bit_is_set`,
   `payload::tests::legacy_frame_decodes_with_no_inner_type_exactly_as_today`).
+
+  **Mixed-version hazard (read before using `publish_encrypted_typed`).**
+  Published fabric-kit up to 0.1.30 passes `flags` bit 0 through without
+  stripping the new inner header: an older reader that calls plain
+  `decode_frame` (or `decrypt_if_sealed`) on a typed frame gets the plaintext
+  with the inner header (`payload_type_len ‖ payload_type`) still prefixed,
+  with no error. The hub's 7-day catch-up replays retained frames, so such a
+  reader shows the garbage on catch-up too. Receive-side support (this
+  release's `decrypt_if_sealed`) must reach every reader first; Courier
+  should switch to `publish_encrypted_typed` one release later. Until then,
+  `publish_encrypted` (legacy, bit-0-clear frames) is safe for all readers.
 
 - **`FabricClient::publish_no_retain` (QR-211).** Additive sibling of
   `publish` that sets `TPublish.no_retain = true` (QR-210) — the hub still

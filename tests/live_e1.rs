@@ -365,7 +365,7 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
     // this is the call this file originally found always failed
     // TOPIC_INVALID against a real hub; it must now succeed.
     let receipt = device_b
-        .publish_encrypted(&topic, &key_for_device_b, key_id, "qr.msg/text", plaintext)
+        .publish_encrypted_typed(&topic, &key_for_device_b, key_id, "qr.msg/text", plaintext)
         .await
         .expect(
             "publish_encrypted must succeed on an ordinary hub topic now that the \
@@ -495,13 +495,7 @@ async fn publish_encrypted_succeeds_on_every_reachable_hub_topic_family() {
             .await
             .unwrap_or_else(|e| panic!("subscribe to {topic}: {e}"));
         let receipt = a
-            .publish_encrypted(
-                &topic,
-                &key,
-                key_id,
-                "qr.msg/text",
-                b"topic family regression",
-            )
+            .publish_encrypted(&topic, &key, key_id, b"topic family regression")
             .await
             .unwrap_or_else(|e| panic!("publish_encrypted on {topic} must succeed: {e}"));
 

@@ -261,6 +261,13 @@ fn seal_frame(
 /// inner header, unparsed, if the frame happens to have one (`flags` bit 0
 /// set). This function has no opinion about that convention; use
 /// [`decode_frame_with_payload_type`] when the caller wants it split out.
+///
+/// **Mixed-version hazard:** a reader that calls this (or an older
+/// fabric-kit, up to 0.1.30) on a frame sent with
+/// `FabricClient::publish_encrypted_typed` returns the plaintext with the
+/// inner header still prefixed, silently. Senders must not use the typed
+/// form until every reader has moved to
+/// [`decode_frame_with_payload_type`] (see the CHANGELOG).
 pub fn decode_frame(
     frame: &[u8],
     content_key: &SymmetricKey,
