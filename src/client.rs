@@ -182,7 +182,13 @@ impl Subscription {
     ///
     /// # Returns
     ///
-    /// Decrypted Delivery (if was encrypted) or original Delivery (if not)
+    /// Decrypted Delivery (if was encrypted) or original Delivery (if not).
+    /// The returned `Delivery.payload_type` is the REAL inner `payload_type`
+    /// (§6.5) when the frame carried one — set by the sender via
+    /// [`FabricClient::publish_encrypted_typed`] — and falls back to the
+    /// `qr.seal/box` sentinel unchanged for a legacy frame that carries
+    /// none (`flags` bit 0 clear), same as before this method understood
+    /// §6.5.
     ///
     /// # Errors
     ///
@@ -198,20 +204,25 @@ impl Subscription {
             return Ok(delivery);
         }
 
-        // E1: Decrypt using payload framing
-        let plaintext = crate::payload::decode_frame(
+        // E1: Decrypt using payload framing, recovering the §6.5 inner
+        // payload_type when the sender set one.
+        let decoded = crate::payload::decode_frame_with_payload_type(
             &delivery.payload,
             content_key,
             &self.topic,
             &delivery.sender_device_id,
         )?;
 
-        // Return a new Delivery with plaintext payload
-        // Note: inner_type from §6.5 is not yet implemented; payload_type
-        // remains "qr.seal/box" to indicate this was decrypted
+        // Return a new Delivery with the plaintext payload and the REAL
+        // inner payload_type, if any -- falling back to the outer
+        // "qr.seal/box" sentinel for a legacy frame that set none, so a
+        // caller can still tell "this was sealed" even without an inner
+        // marker.
         Ok(Delivery {
-            payload: plaintext,
-            payload_type: Some("qr.seal/box".to_string()),
+            payload: decoded.plaintext,
+            payload_type: decoded
+                .payload_type
+                .or_else(|| Some("qr.seal/box".to_string())),
             ..delivery
         })
     }
@@ -1156,6 +1167,12 @@ impl FabricClient {
     /// the household's content key, and the ciphertext is published with a constant
     /// sentinel `payload_type` to prevent hub-side traffic analysis.
     ///
+    /// The frame carries no inner `payload_type` (`flags` bit 0 clear): every
+    /// reader, old or new, decodes it identically. This signature is unchanged
+    /// from before §6.5; use
+    /// [`publish_encrypted_typed`](Self::publish_encrypted_typed) to also seal
+    /// the real inner type (read its mixed-version note first).
+    ///
     /// # Arguments
     ///
     /// * `topic` - Any topic valid under the hub's own grammar
@@ -1200,7 +1217,7 @@ impl FabricClient {
         key_id: [u8; 16],
         plaintext: &[u8],
     ) -> Result<PublishReceipt, FabricError> {
-        // E1: Encrypt plaintext using payload framing (QRE1 §6.1)
+        // E1: Encrypt plaintext using payload framing (QRE1 §6.1).
         let encrypted_frame = crate::payload::encode_frame(
             content_key,
             key_id,
@@ -1211,6 +1228,101 @@ impl FabricClient {
 
         // P22: UNCONDITIONALLY set payload_type to sentinel.
         // This is load-bearing: no application code override possible.
+        let sentinel_type = Some("qr.seal/box".to_string());
+
+        // Publish the encrypted frame with sentinel type
+        self.publish(topic, encrypted_frame, sentinel_type).await
+    }
+
+    /// Like [`publish_encrypted`](Self::publish_encrypted), but also seals the
+    /// REAL inner `payload_type` (§6.5, Q3/D4) inside the ciphertext, so the
+    /// receiver ([`Subscription::decrypt_if_sealed`]) can tell what kind of
+    /// thing was sent. Sets frame `flags` bit 0 and prefixes the plaintext with
+    /// the §6.5 inner header.
+    ///
+    /// **Mixed-version hazard: do not switch a sender to this method until
+    /// every reader understands §6.5.** A reader that predates this change
+    /// (published fabric-kit up to 0.1.30) passes the `flags` bit through
+    /// without stripping the inner header, so a plain `decode_frame` /
+    /// `decrypt_if_sealed` on such a frame returns the plaintext with the
+    /// inner header (`len ‖ payload_type`) still prefixed. Because the hub's
+    /// 7-day catch-up replays retained frames, such a reader would also show
+    /// the garbled prefix on catch-up of frames sent this way. Roll readers
+    /// out first; move senders (for example Courier) to this method one
+    /// release later.
+    ///
+    /// Everything below describes the shared encrypt-and-publish behaviour.
+    ///
+    /// This is the end-to-end encryption primitive: plaintext is encrypted with
+    /// the household's content key, and the ciphertext is published with a constant
+    /// sentinel `payload_type` to prevent hub-side traffic analysis.
+    ///
+    /// # Arguments
+    ///
+    /// * `topic` - Any topic valid under the hub's own grammar
+    ///   (`account/<id>/{broadcast,feed,device/<dev>}`, `dm/<a>/<b>` —
+    ///   `hub/src/topic.rs`, `protocol.md`). E1 sealing is a payload-layer
+    ///   property, orthogonal to topic (`encryption.md` §6.4 "Zero envelope
+    ///   change", §6.5): there is no separate "sealed topic" namespace, and
+    ///   this SDK does not invent one. The hub is the sole topic validator —
+    ///   an invalid or unauthorized topic surfaces as its own
+    ///   `TOPIC_INVALID`/`TOPIC_UNAUTHORIZED` error, same as [`publish`](Self::publish).
+    ///   (messaging-architect ruling 2026-08-19,
+    ///   `dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`: a
+    ///   prior `qr.view/*` client-side allow-list here was a namespace
+    ///   conflation — `qr.view/*` is a gateway op-set `payload_type` family
+    ///   (§5.6/§8), never a hub topic — and mislabelled as "P22", which is
+    ///   actually just the sentinel stamp below. That gate made every E1
+    ///   publish through this SDK fail `TOPIC_INVALID` against a real hub;
+    ///   it has been removed, not narrowed.)
+    /// * `content_key` - Household content key (unwrapped from sealed copy via E0)
+    /// * `key_id` - Key identifier (16 CSPRNG bytes, same as used in seal_to_devices)
+    /// * `payload_type` - The REAL inner `payload_type` (§6.5) naming what
+    ///   kind of thing `plaintext` is (e.g. `qr.msg/text`, `qr.view/invoke`),
+    ///   per the `qr.<family>/<verb>` grammar. Sealed inside the ciphertext
+    ///   via [`crate::payload::encode_frame_with_payload_type`] — never
+    ///   visible to the hub, which only ever sees the outer sentinel below.
+    /// * `plaintext` - Plaintext to encrypt
+    ///
+    /// # Proof obligations
+    ///
+    /// - **P22:** Outer `payload_type` is ALWAYS `"qr.seal/box"` (constant sentinel).
+    ///   Application code cannot override this. The real type is inside ciphertext.
+    ///   This is the entire content of P22 — it is a `payload_type` invariant,
+    ///   not a topic boundary.
+    /// - **P11:** Caller is responsible for checking KEY_PENDING state before calling.
+    ///
+    /// # Errors
+    ///
+    /// Returns `FabricError` if:
+    /// - Encryption fails (including `payload_type` too long to fit the
+    ///   §6.5 inner header's single-byte length prefix — see
+    ///   [`crate::payload::encode_frame_with_payload_type`])
+    /// - The hub rejects the topic or the publish (e.g. `TOPIC_INVALID`,
+    ///   `TOPIC_UNAUTHORIZED`) — this SDK performs no topic validation of its
+    ///   own; the hub is the sole judge, per the ruling above.
+    pub async fn publish_encrypted_typed(
+        &self,
+        topic: &str,
+        content_key: &crate::sealing::SymmetricKey,
+        key_id: [u8; 16],
+        payload_type: &str,
+        plaintext: &[u8],
+    ) -> Result<PublishReceipt, FabricError> {
+        // E1: Encrypt plaintext using payload framing (QRE1 §6.1), sealing
+        // the REAL payload_type inside the ciphertext per §6.5.
+        let encrypted_frame = crate::payload::encode_frame_with_payload_type(
+            content_key,
+            key_id,
+            topic,
+            &self.session.device_id,
+            payload_type,
+            plaintext,
+        )?;
+
+        // P22: UNCONDITIONALLY set the OUTER payload_type to the sentinel.
+        // This is load-bearing: no application code override possible. The
+        // real payload_type traveled inside the ciphertext above instead.
         let sentinel_type = Some("qr.seal/box".to_string());
 
         // Publish the encrypted frame with sentinel type

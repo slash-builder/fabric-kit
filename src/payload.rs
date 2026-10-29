@@ -68,19 +68,36 @@
 //!   cannot lie about who sent a frame (e.g. on `DDeliver`) without
 //!   breaking decryption for every recipient.
 //!
-//! ## `flags` and §6.5 — deliberately not implemented here
+//! ## `flags` bit 0 and §6.5 — the inner `payload_type` marker
 //!
-//! §6.5's inner `payload_type` wrapping convention ("my default is (b),
-//! wrapped... this is messaging-architect's call, not mine") has not been
-//! ruled yet. [`encode_frame`] therefore always emits `flags = 0` — bit 0
-//! unset, no inner-type wrapping — so this module ships only what is
-//! actually specified today. The `flags` field itself, and bit 0's
-//! reservation, are still part of the wire format ([`decode_frame`]
-//! enforces bits 1-15 stay zero on every frame it reads, per §6.1's "a set
-//! bit denies"), so nothing here blocks that convention landing later as a
-//! purely additive change: a future `encode_frame_with_payload_type`-style
-//! function can set bit 0 and prepend the §6.5 inner header without
-//! touching this module's existing wire-compatible behavior.
+//! §6.5's inner `payload_type` wrapping convention is now ruled
+//! (messaging-architect, 2026-09-06, `context/projects/quickring.md`
+//! "Q3/D4"): a sealed frame's outer `payload_type` on the wire stays the
+//! `qr.seal/box` sentinel (P22 — denies the hub traffic-class analysis),
+//! but the plaintext the AEAD protects can itself carry a length-prefixed
+//! inner marker naming what kind of thing was encrypted. [`encode_frame`]
+//! is unchanged and still always emits `flags = 0` — bit 0 unset, no
+//! inner-type wrapping — for callers that don't need this.
+//! [`encode_frame_with_payload_type`] is the additive sibling anticipated
+//! by the previous revision of this comment: it sets bit 0
+//! ([`FLAG_INNER_PAYLOAD_TYPE`]) and prepends the inner header
+//! (`payload_type_len (u8) ‖ payload_type_utf8 ‖ inner payload bytes`) to
+//! the plaintext before sealing, so the marker rides *inside* the
+//! ciphertext, not on the wire header the hub can see.
+//!
+//! [`decode_frame`] is unchanged: it returns the decrypted bytes as-is,
+//! whatever they contain — including the raw inner header bytes if the
+//! frame happens to carry one, since `decode_frame` itself has no opinion
+//! about §6.5. [`decode_frame_with_payload_type`] is the paired decode
+//! side: it inspects the same bit 0 this module has enforced as
+//! reserved-but-unmasked since before this convention was ruled (see
+//! [`tests::bit_zero_alone_does_not_trip_the_reserved_bit_check`]), and
+//! when set, splits the decrypted bytes back into `(payload_type,
+//! plaintext)`; when clear, it returns `(None, plaintext)` — byte-for-byte
+//! the same plaintext [`decode_frame`] would have returned, which is what
+//! makes a legacy (bit-0-clear) frame decode identically either way.
+//! Nothing about bits 1-15 staying reserved (§6.1's "a set bit denies")
+//! changes — that validation is common to both decode paths.
 //!
 //! ## `key_id` and `epoch` — a judgment call on the function signature
 //!
@@ -108,8 +125,9 @@ pub const VERSION: u8 = 0x01;
 /// §6.1's `suite_id = 0x01` (XChaCha20-Poly1305) — the only suite this
 /// module implements.
 pub const SUITE_XCHACHA20POLY1305: u8 = 0x01;
-/// Bit 0 of `flags`: inner `payload_type` present (§6.5, not implemented by
-/// [`encode_frame`] — see module docs).
+/// Bit 0 of `flags`: inner `payload_type` present (§6.5). Set by
+/// [`encode_frame_with_payload_type`], never by [`encode_frame`] — see
+/// module docs.
 pub const FLAG_INNER_PAYLOAD_TYPE: u16 = 0x0001;
 /// Bits 1-15 of `flags`, which §6.1 requires to be zero. Any of these set
 /// on a decoded frame is a deny, not an ignore.
@@ -131,7 +149,9 @@ const NONCE_LEN: usize = 24;
 /// are the only workable scheme when multiple uncoordinated writers share
 /// one content key.
 ///
-/// `flags` is always `0` — see module docs on §6.5.
+/// `flags` is always `0` — see module docs on §6.5. Use
+/// [`encode_frame_with_payload_type`] when the caller has a real inner
+/// `payload_type` to carry.
 pub fn encode_frame(
     content_key: &SymmetricKey,
     key_id: [u8; 16],
@@ -139,8 +159,66 @@ pub fn encode_frame(
     sender_device_id: &str,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, FabricError> {
-    let flags: u16 = 0;
+    seal_frame(content_key, key_id, topic, sender_device_id, 0, plaintext)
+}
 
+/// Encode `plaintext` as a `QRE1` frame exactly like [`encode_frame`], but
+/// additionally sets `flags` bit 0 ([`FLAG_INNER_PAYLOAD_TYPE`]) and
+/// prepends the §6.5 inner header — `payload_type_len (u8) ‖
+/// payload_type_utf8 ‖ inner payload bytes` — to `plaintext` before it is
+/// sealed. The marker therefore rides *inside* the AEAD ciphertext: the
+/// wire's outer `payload_type` (a caller's separate concern, e.g.
+/// `FabricClient::publish_encrypted`'s `qr.seal/box` sentinel) never
+/// changes because of this.
+///
+/// `payload_type` must encode to at most 255 UTF-8 bytes (the inner header
+/// length-prefixes it with a single `u8`); longer values are rejected
+/// rather than silently truncated.
+///
+/// Pair with [`decode_frame_with_payload_type`] to recover
+/// `(payload_type, plaintext)` on the other side.
+pub fn encode_frame_with_payload_type(
+    content_key: &SymmetricKey,
+    key_id: [u8; 16],
+    topic: &str,
+    sender_device_id: &str,
+    payload_type: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, FabricError> {
+    let payload_type_bytes = payload_type.as_bytes();
+    let payload_type_len: u8 = payload_type_bytes.len().try_into().map_err(|_| {
+        FabricError::Protocol(
+            "inner payload_type too long to length-prefix (max 255 UTF-8 bytes)".into(),
+        )
+    })?;
+
+    let mut inner = Vec::with_capacity(1 + payload_type_bytes.len() + plaintext.len());
+    inner.push(payload_type_len);
+    inner.extend_from_slice(payload_type_bytes);
+    inner.extend_from_slice(plaintext);
+
+    seal_frame(
+        content_key,
+        key_id,
+        topic,
+        sender_device_id,
+        FLAG_INNER_PAYLOAD_TYPE,
+        &inner,
+    )
+}
+
+/// Shared header-assembly and sealing path for [`encode_frame`] and
+/// [`encode_frame_with_payload_type`] — the two differ only in `flags` and
+/// in what they pass as `inner_plaintext` (raw plaintext vs. plaintext
+/// prefixed with the §6.5 inner header).
+fn seal_frame(
+    content_key: &SymmetricKey,
+    key_id: [u8; 16],
+    topic: &str,
+    sender_device_id: &str,
+    flags: u16,
+    inner_plaintext: &[u8],
+) -> Result<Vec<u8>, FabricError> {
     let mut nonce = [0u8; NONCE_LEN];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
 
@@ -155,7 +233,7 @@ pub fn encode_frame(
     debug_assert_eq!(header.len(), HEADER_LEN);
 
     let aad = frame_aad(&header, topic, sender_device_id)?;
-    let ciphertext = sealing::encrypt_with_nonce(content_key, &nonce, plaintext, &aad)?;
+    let ciphertext = sealing::encrypt_with_nonce(content_key, &nonce, inner_plaintext, &aad)?;
 
     let mut frame = header;
     frame.extend_from_slice(&ciphertext);
@@ -178,12 +256,109 @@ pub fn encode_frame(
 /// reserved `flags` bit set, or an AEAD failure (tampered ciphertext, wrong
 /// key, or mismatched AAD — including a topic or sender that does not match
 /// what the frame was actually encoded for).
+///
+/// Returns the decrypted bytes exactly as sealed — including the raw §6.5
+/// inner header, unparsed, if the frame happens to have one (`flags` bit 0
+/// set). This function has no opinion about that convention; use
+/// [`decode_frame_with_payload_type`] when the caller wants it split out.
+///
+/// **Mixed-version hazard:** a reader that calls this (or an older
+/// fabric-kit, up to 0.1.30) on a frame sent with
+/// `FabricClient::publish_encrypted_typed` returns the plaintext with the
+/// inner header still prefixed, silently. Senders must not use the typed
+/// form until every reader has moved to
+/// [`decode_frame_with_payload_type`] (see the CHANGELOG).
 pub fn decode_frame(
     frame: &[u8],
     content_key: &SymmetricKey,
     topic: &str,
     sender_device_id: &str,
 ) -> Result<Vec<u8>, FabricError> {
+    let (_flags, plaintext) = decode_frame_raw(frame, content_key, topic, sender_device_id)?;
+    Ok(plaintext)
+}
+
+/// The result of [`decode_frame_with_payload_type`]: the inner
+/// `payload_type` token (§6.5), when the frame's `flags` bit 0 was set at
+/// encode time, alongside the actual plaintext payload with the inner
+/// header (if any) already stripped off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPayload {
+    /// `Some` exactly when the decoded frame set `flags` bit 0
+    /// ([`FLAG_INNER_PAYLOAD_TYPE`]) — i.e. it was produced by
+    /// [`encode_frame_with_payload_type`], not [`encode_frame`].
+    pub payload_type: Option<String>,
+    /// The plaintext payload. Byte-identical to what [`decode_frame`]
+    /// would return when `payload_type` is `None` (a legacy, bit-0-clear
+    /// frame); with the §6.5 inner header stripped off when it is `Some`.
+    pub plaintext: Vec<u8>,
+}
+
+/// Decode a `QRE1` frame and, when its `flags` bit 0
+/// ([`FLAG_INNER_PAYLOAD_TYPE`]) is set, split the decrypted bytes back
+/// into the §6.5 inner `payload_type` and the actual plaintext payload.
+///
+/// Shares every deny path with [`decode_frame`] (wrong magic/version/suite,
+/// any reserved `flags` bit set, AEAD failure) — this function only adds
+/// behavior for the case [`decode_frame`] is silent on: what a set bit 0
+/// means. A frame with bit 0 clear decodes to `DecodedPayload {
+/// payload_type: None, plaintext }`, with `plaintext` identical to what
+/// [`decode_frame`] returns for the same frame — the legacy case is
+/// unchanged either way.
+///
+/// Denies additionally when bit 0 is set but the decrypted bytes are too
+/// short to contain the inner header they claim (an empty payload, or a
+/// `payload_type_len` that overruns what was actually decrypted), or when
+/// the claimed `payload_type` is not valid UTF-8.
+pub fn decode_frame_with_payload_type(
+    frame: &[u8],
+    content_key: &SymmetricKey,
+    topic: &str,
+    sender_device_id: &str,
+) -> Result<DecodedPayload, FabricError> {
+    let (flags, plaintext) = decode_frame_raw(frame, content_key, topic, sender_device_id)?;
+    if flags & FLAG_INNER_PAYLOAD_TYPE == 0 {
+        return Ok(DecodedPayload {
+            payload_type: None,
+            plaintext,
+        });
+    }
+
+    if plaintext.is_empty() {
+        return Err(FabricError::Protocol(
+            "QRE1 frame signals an inner payload_type (flags bit 0) but decrypted to an \
+             empty payload"
+                .into(),
+        ));
+    }
+    let payload_type_len = plaintext[0] as usize;
+    if plaintext.len() < 1 + payload_type_len {
+        return Err(FabricError::Protocol(
+            "QRE1 frame's inner payload_type length overruns the decrypted payload".into(),
+        ));
+    }
+    let payload_type =
+        String::from_utf8(plaintext[1..1 + payload_type_len].to_vec()).map_err(|_| {
+            FabricError::Protocol("QRE1 frame's inner payload_type is not valid UTF-8".into())
+        })?;
+    let inner_plaintext = plaintext[1 + payload_type_len..].to_vec();
+
+    Ok(DecodedPayload {
+        payload_type: Some(payload_type),
+        plaintext: inner_plaintext,
+    })
+}
+
+/// Shared decode/validate path for [`decode_frame`] and
+/// [`decode_frame_with_payload_type`]. Returns the validated frame's
+/// `flags` alongside the decrypted bytes, exactly as sealed (no §6.5
+/// interpretation here — that is each caller's own job).
+fn decode_frame_raw(
+    frame: &[u8],
+    content_key: &SymmetricKey,
+    topic: &str,
+    sender_device_id: &str,
+) -> Result<(u16, Vec<u8>), FabricError> {
     if frame.len() < HEADER_LEN {
         return Err(FabricError::Protocol(
             "QRE1 frame is shorter than its fixed header".into(),
@@ -226,7 +401,8 @@ pub fn decode_frame(
     let aad = frame_aad(header, topic, sender_device_id)?;
     let ciphertext = &frame[HEADER_LEN..];
 
-    sealing::decrypt(content_key, &nonce, ciphertext, &aad)
+    let plaintext = sealing::decrypt(content_key, &nonce, ciphertext, &aad)?;
+    Ok((flags, plaintext))
 }
 
 /// §6.3's AAD: `header ‖ len16(topic) ‖ topic_utf8 ‖ len16(sender_device_id) ‖ sender_device_id_utf8`.
@@ -458,5 +634,111 @@ mod tests {
         // Different nonces under XChaCha20-Poly1305 must also produce
         // different ciphertext for identical plaintext.
         assert_ne!(a, b);
+    }
+
+    // ---- §6.5 golden vectors: flags bit 0 SET and CLEAR, both directions ----
+
+    /// Bit 0 SET: [`encode_frame_with_payload_type`] round-trips through
+    /// [`decode_frame_with_payload_type`], recovering both the inner
+    /// `payload_type` and the plaintext, and the wire `flags` field
+    /// actually carries [`FLAG_INNER_PAYLOAD_TYPE`].
+    #[test]
+    fn inner_payload_type_round_trips_when_flag_bit_is_set() {
+        let key = SymmetricKey::generate();
+        let frame = encode_frame_with_payload_type(
+            &key,
+            KEY_ID,
+            "account/1/topic/a",
+            "dev-1",
+            "qr.msg/text",
+            b"hello household",
+        )
+        .expect("encode with payload type");
+
+        // The wire flags field carries bit 0.
+        let flags = u16::from_be_bytes([frame[6], frame[7]]);
+        assert_eq!(
+            flags, FLAG_INNER_PAYLOAD_TYPE,
+            "encode_frame_with_payload_type must set exactly bit 0"
+        );
+
+        let decoded = decode_frame_with_payload_type(&frame, &key, "account/1/topic/a", "dev-1")
+            .expect("decode with payload type");
+        assert_eq!(decoded.payload_type.as_deref(), Some("qr.msg/text"));
+        assert_eq!(decoded.plaintext, b"hello household");
+    }
+
+    /// Bit 0 CLEAR: an ordinary [`encode_frame`] frame decodes through
+    /// [`decode_frame_with_payload_type`] with `payload_type: None` and the
+    /// exact same plaintext [`decode_frame`] would return — the legacy path
+    /// is unaffected by the new function existing.
+    #[test]
+    fn legacy_frame_decodes_with_no_inner_type_exactly_as_today() {
+        let key = SymmetricKey::generate();
+        let frame = encode_frame(
+            &key,
+            KEY_ID,
+            "account/1/topic/a",
+            "dev-1",
+            b"hello household",
+        )
+        .expect("encode");
+
+        // The wire flags field is still 0 — no behavior change to encode_frame.
+        let flags = u16::from_be_bytes([frame[6], frame[7]]);
+        assert_eq!(flags, 0);
+
+        let via_decode_frame =
+            decode_frame(&frame, &key, "account/1/topic/a", "dev-1").expect("decode_frame");
+        let via_new_fn = decode_frame_with_payload_type(&frame, &key, "account/1/topic/a", "dev-1")
+            .expect("decode_frame_with_payload_type");
+
+        assert_eq!(via_new_fn.payload_type, None);
+        assert_eq!(via_new_fn.plaintext, via_decode_frame);
+        assert_eq!(via_new_fn.plaintext, b"hello household");
+    }
+
+    /// An inner `payload_type` up to 255 UTF-8 bytes is accepted; the
+    /// length prefix is a single `u8`, and this pins the boundary.
+    #[test]
+    fn inner_payload_type_at_max_length_round_trips() {
+        let key = SymmetricKey::generate();
+        let payload_type = "q".repeat(255);
+        let frame = encode_frame_with_payload_type(&key, KEY_ID, "t", "s", &payload_type, b"x")
+            .expect("encode with max-length payload type");
+
+        let decoded = decode_frame_with_payload_type(&frame, &key, "t", "s")
+            .expect("decode with max-length payload type");
+        assert_eq!(decoded.payload_type.as_deref(), Some(payload_type.as_str()));
+        assert_eq!(decoded.plaintext, b"x");
+    }
+
+    /// A `payload_type` that cannot fit in the single-byte length prefix
+    /// (>255 UTF-8 bytes) is rejected at encode time, not truncated.
+    #[test]
+    fn inner_payload_type_over_max_length_is_rejected() {
+        let key = SymmetricKey::generate();
+        let payload_type = "q".repeat(256);
+        let result = encode_frame_with_payload_type(&key, KEY_ID, "t", "s", &payload_type, b"x");
+        assert!(result.is_err());
+    }
+
+    /// [`decode_frame`] itself is unaware of §6.5: given a frame produced by
+    /// [`encode_frame_with_payload_type`], it returns the decrypted bytes
+    /// unparsed (inner header still attached) rather than erroring or
+    /// silently stripping it — proving the two decode functions are a
+    /// strict opt-in, not a hidden behavior change to the existing one.
+    #[test]
+    fn decode_frame_does_not_parse_the_inner_header_when_bit_is_set() {
+        let key = SymmetricKey::generate();
+        let frame = encode_frame_with_payload_type(&key, KEY_ID, "t", "s", "qr.msg/text", b"x")
+            .expect("encode with payload type");
+
+        let raw = decode_frame(&frame, &key, "t", "s").expect("decode_frame");
+        // payload_type_len(1) ‖ "qr.msg/text"(11) ‖ "x"(1)
+        assert_eq!(
+            raw,
+            [&[11u8], b"qr.msg/text".as_slice(), b"x".as_slice()].concat()
+        );
     }
 }
