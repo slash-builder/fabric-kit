@@ -24,6 +24,64 @@ def RUST_IMAGE = 'rust:1.94'
 def DOCKER_REGISTRY = 'docker-nexus.softsurve.com'
 def HUB_IMAGE       = 'quickring-hub:latest'
 
+// Wall-clock cap, in minutes, for each NON-BLOCKING leg (Windows, macOS). It
+// covers waiting for an agent AND running on it. The number is copied from
+// slash-builder/storage-kit (PR #13), where healthy full builds took 31-38
+// minutes and main #17 sat pending for 5+ hours on an offline win32 agent
+// (2026-10-27). It has NOT been measured for this repo: if a healthy Windows or
+// macOS leg here ever runs longer, the symptom is an UNSTABLE stage (never a
+// failed or blocked build) and the number can simply be raised.
+def NONBLOCKING_LEG_MINUTES = 45
+
+// BEGIN nonBlockingLeg
+// Runs `body` on a node with `label`, and can never block Publish.
+//
+//   * It does not fail the build. Why this is a helper and not catchError or
+//     a stage-level `options { timeout }` (both tried live on a scratch Jenkins
+//     2.580.1 for storage-kit PR #13, 2026-10-27):
+//       - stage `options { timeout }` ends the build ABORTED and SKIPS Publish,
+//         which just turns "wedged" into "aborted";
+//       - `catchError { timeout { node } }` ends the build ABORTED but still
+//         RUNS Publish, the worst combination.
+//     So the timeout sits inside a plain try/catch that is decided by hand.
+//   * Timed out (offline agent, stuck queue, hung run): the stage is marked
+//     UNSTABLE with a message, the build result is left alone (an unavailable
+//     agent is not a verdict on the code), and the pipeline moves on.
+//   * Failed on an agent that did run it (checkout, cargo test, build): the
+//     build is marked UNSTABLE, so a real regression is not hidden.
+//   * A user abort (Abort button) is NOT swallowed: it is rethrown, the build
+//     ends ABORTED and Publish is skipped. A bare catch would swallow it and
+//     Publish would still run. Timeout and abort are told apart by elapsed
+//     time because the sandbox refuses FlowInterruptedException.getCauses.
+//
+// This is a function, not a pipeline-local variable, so everything it needs
+// is passed in (script-level `def` variables are not visible inside it).
+def nonBlockingLeg(String legName, String label, int minutes, Closure body) {
+  def startedMs = System.currentTimeMillis()
+  try {
+    timeout(time: minutes, unit: 'MINUTES') {
+      node(label) {
+        // Scripted `node` does not check out for us (a declarative stage
+        // `agent` would); do it here so a checkout failure is non-blocking too.
+        checkout scm
+        body()
+      }
+    }
+  } catch (err) {
+    def interrupted = (err.getClass().getSimpleName() == 'FlowInterruptedException')
+    def elapsedSec = (System.currentTimeMillis() - startedMs) / 1000
+    if (interrupted && elapsedSec >= (minutes * 60) - 5) {
+      def msg = "${legName}: no result within ${minutes} min on agent label '${label}' (offline, queued or hung). Non-blocking: continuing."
+      catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE', message: msg) { error(msg) }
+    } else if (interrupted) {
+      throw err
+    } else {
+      unstable("${legName}: failed on '${label}' (non-blocking): ${err.getMessage()}")
+    }
+  }
+}
+// END nonBlockingLeg
+
 pipeline {
   // Was `agent any` — non-deterministic about which node it lands on, and
   // not every Jenkins node has Docker (this stage's Redis sidecar needs
@@ -245,17 +303,28 @@ pipeline {
           // Not pinned to RUST_IMAGE (a Linux container image, not usable
           // bare-metal on Windows); flag as a follow-up if the studio wants
           // strict toolchain-version parity across platforms.
-          agent { label 'win32' }
+          //
+          // NON-BLOCKING (see nonBlockingLeg above): an offline `win32` agent
+          // can no longer wedge the build or hold back Publish. `agent none`
+          // because the helper allocates the node itself, inside its own
+          // timeout.
+          agent none
           // Don't inherit the top-level CARGO_HOME: that value is bound to
           // the outer pipeline's own node/workspace (see the linux-amd64
           // branch's comment on this exact bug class) -- wrong even before
           // considering it's a foreign path on a Windows agent. Rebind it
           // against THIS branch's own ${WORKSPACE}; cargo/rustup on
           // Windows accept the forward-slash path fine.
+          // (The stage `environment` wraps the stage's steps, so it should
+          // also cover the helper's `node` block; read-verified, not run.)
           environment { CARGO_HOME = '.cargo' }
           steps {
-            bat 'cargo build --release'
-            bat 'cargo test'
+            script {
+              nonBlockingLeg('windows (win32)', 'win32', NONBLOCKING_LEG_MINUTES) {
+                bat 'cargo build --release'
+                bat 'cargo test'
+              }
+            }
           }
         }
 
@@ -264,17 +333,25 @@ pipeline {
           // this repo's own history includes a build that once landed on
           // this Docker-less darwin agent and failed before Publish ever
           // ran (see this file's header comment on why `agent any` was
-          // dropped). If this stage hangs waiting on agent allocation,
-          // that's the known issue — cancel the stuck queue item via
-          // /queue/cancelItem?id=<id> rather than debugging it further.
-          agent { label 'saturn' }
+          // dropped).
+          //
+          // NON-BLOCKING (see nonBlockingLeg above). Waiting on an offline
+          // `saturn` used to hang until someone cancelled the queue item by
+          // hand (/queue/cancelItem?id=<id>); the timeout now does it, and
+          // the build carries on to Publish. Cancelling by hand still works
+          // but ends the build ABORTED, so prefer to wait.
+          agent none
           // Same CARGO_HOME rebind as the other three branches -- don't
           // inherit the top-level value, which is bound to a different
           // node's workspace.
           environment { CARGO_HOME = '.cargo' }
           steps {
-            sh 'cargo build --release'
-            sh 'cargo test'
+            script {
+              nonBlockingLeg('macos-arm64 (saturn)', 'saturn', NONBLOCKING_LEG_MINUTES) {
+                sh 'cargo build --release'
+                sh 'cargo test'
+              }
+            }
           }
         }
 
