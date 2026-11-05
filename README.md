@@ -74,7 +74,9 @@ The crate ships a Rust core. Bindings to other languages land as
 demand surfaces:
 
 - **Dart** via `flutter_rust_bridge` (when the first Flutter consumer
-  is ready).
+  is ready). The host app owns the generated bindings; `dart/fabric_kit_dart`
+  is the pure-Dart session facade on top of a `FabricBridge` interface the
+  host implements (spike, not published).
 - **Swift / Kotlin** via `uniffi` (if direct-native iOS / Android need
   surfaces).
 - **C ABI** via `cbindgen` (for arbitrary-language consumers).

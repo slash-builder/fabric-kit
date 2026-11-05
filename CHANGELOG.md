@@ -10,6 +10,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`dart/fabric_kit_dart`: a pure-Dart package with the session facade
+  (`FabricSession`) and the E1 key helpers, mount-frame store, gateway host
+  registry, view helpers and a test kit.** It sits on a `FabricBridge` /
+  `FabricLink` interface the host implements over its own flutter_rust_bridge
+  bindings, so the generated bindings stay in each host app. Carved from
+  Courier's `lib/state.dart` and `lib/services`/`lib/src` (spike, local only,
+  `publish_to: none`). No Rust change; the golden vectors are untouched.
+- **`docs/E1_*.md`: the four E1 guides moved from Courier** (device schema,
+  encryption mock, FRB integration, implementation).
 - **`FabricClient::subscribe_shared` / `SharedSubscription` (new
   `shared_subscription` module): one hub subscription per topic per
   connection, fanned out locally.** The hub counts every accepted `TSubscribe`

@@ -1,0 +1,20 @@
+name: fabric_kit_dart
+description: >-
+  Fabric Kit, Dart surface: the session facade (FabricSession), E1 household
+  key helpers, mount-frame store, gateway host registry and view helpers that
+  sit on top of the Fabric Kit Rust client. Pure Dart. The flutter_rust_bridge
+  bindings stay in each host app, which implements FabricBridge.
+publish_to: "none"
+version: 0.0.1
+
+environment:
+  sdk: ^3.4.0
+
+dependencies:
+  convert: ^3.1.1
+  crypto: ^3.0.3
+  meta: ^1.9.0
+
+dev_dependencies:
+  lints: ^4.0.0
+  test: ^1.24.0
