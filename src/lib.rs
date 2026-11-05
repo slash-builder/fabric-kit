@@ -56,7 +56,7 @@ pub use content_key::{
     GrantorAuthority, RosterSealResult, SealedContentKey,
 };
 pub use error::FabricError;
-pub use shared_subscription::{SharedSubscription, SUBSCRIBE_RATE_LIMITED};
+pub use shared_subscription::{Lagged, SharedSubscription, SUBSCRIBE_RATE_LIMITED};
 // §5.6 wire types/parsers — see the module's own docs for the full
 // picture. `GrantAuthorization` is the enforcement point for "the reply
 // MUST NOT be automatic."

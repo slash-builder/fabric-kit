@@ -35,8 +35,11 @@
 //!   that arrived before it called; a request/reply flow must therefore take
 //!   its reply subscription *before* it publishes the request.
 //! * **Slow listeners.** Each listener has [`FANOUT_CAPACITY`] deliveries of
-//!   slack; one that falls further behind skips ahead (a `warn!` is logged)
-//!   rather than ending or stalling the others.
+//!   slack. One that falls further behind is told so: its next
+//!   [`SharedSubscription::next`] returns `Some(Err(`[`Lagged`]`))` with the
+//!   number missed, then resumes. It never ends silently short of the
+//!   truth, and it never stalls the other listeners. The caller must
+//!   resynchronise (`TCatchUp`) after a [`Lagged`].
 //! * **Drop.** Dropping a [`SharedSubscription`] only drops that listener.
 //!   Nothing is sent on the wire (there is no `TUnsubscribe` to send) and the
 //!   topic stays subscribed until the connection ends. This is deliberate:
@@ -104,6 +107,24 @@ pub const COOLDOWN: Duration = Duration::from_secs(30);
 /// client's own 10 s request timeout so that one decides first.
 pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(REQUEST_TIMEOUT.as_secs() + 2);
 
+/// A [`SharedSubscription`] fell behind and `.0` deliveries were dropped for
+/// it. Not an end of stream: the next call to
+/// [`SharedSubscription::next`] resumes with the oldest buffered delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lagged(pub u64);
+
+impl std::fmt::Display for Lagged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "shared subscription lagged: {} deliveries missed",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Lagged {}
+
 /// One local listener on a shared topic. See the [module docs](self).
 pub struct SharedSubscription {
     topic: String,
@@ -116,22 +137,27 @@ impl SharedSubscription {
         &self.topic
     }
 
-    /// Next delivery, or `None` once the shared topic is gone (the
-    /// connection ended or the session was revoked). A listener that fell
-    /// behind skips what it missed rather than ending.
-    pub async fn next(&mut self) -> Option<Delivery> {
-        loop {
-            match self.rx.recv().await {
-                Ok(d) => return Some(d),
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(
-                        topic = %self.topic,
-                        missed = n,
-                        "shared subscription lagged; skipping deliveries"
-                    );
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
+    /// Next item: a delivery, a [`Lagged`] notice, or `None` once the shared
+    /// topic is gone (the connection ended or the session was revoked).
+    ///
+    /// A listener that falls more than [`FANOUT_CAPACITY`] deliveries behind
+    /// gets `Some(Err(Lagged(n)))` once, where `n` is how many deliveries it
+    /// missed, and then carries on with the oldest delivery still buffered.
+    /// The caller must treat it as a gap and resynchronise (for example with
+    /// `TCatchUp`); a roster, revocation or key notice that was skipped is
+    /// otherwise lost without a trace.
+    pub async fn next(&mut self) -> Option<Result<Delivery, Lagged>> {
+        match self.rx.recv().await {
+            Ok(d) => Some(Ok(d)),
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!(
+                    topic = %self.topic,
+                    missed = n,
+                    "shared subscription lagged; reporting the gap to the caller"
+                );
+                Some(Err(Lagged(n)))
             }
+            Err(broadcast::error::RecvError::Closed) => None,
         }
     }
 
@@ -524,8 +550,8 @@ mod tests {
         let mut a = topics.listen("t").await.unwrap();
         let mut b = topics.listen("t").await.unwrap();
         link.push("t", "m1").await;
-        assert_eq!(a.next().await.unwrap().message_id, "m1");
-        assert_eq!(b.next().await.unwrap().message_id, "m1");
+        assert_eq!(a.next().await.unwrap().unwrap().message_id, "m1");
+        assert_eq!(b.next().await.unwrap().unwrap().message_id, "m1");
     }
 
     #[tokio::test]
@@ -537,8 +563,8 @@ mod tests {
             link.push("t", &format!("m{i}")).await;
         }
         for i in 0..50 {
-            assert_eq!(a.next().await.unwrap().message_id, format!("m{i}"));
-            assert_eq!(b.next().await.unwrap().message_id, format!("m{i}"));
+            assert_eq!(a.next().await.unwrap().unwrap().message_id, format!("m{i}"));
+            assert_eq!(b.next().await.unwrap().unwrap().message_id, format!("m{i}"));
         }
     }
 
@@ -547,10 +573,10 @@ mod tests {
         let (topics, link) = rig(50);
         let mut early = topics.listen("t").await.unwrap();
         link.push("t", "old").await;
-        assert_eq!(early.next().await.unwrap().message_id, "old");
+        assert_eq!(early.next().await.unwrap().unwrap().message_id, "old");
         let mut late = topics.listen("t").await.unwrap();
         link.push("t", "new").await;
-        assert_eq!(late.next().await.unwrap().message_id, "new");
+        assert_eq!(late.next().await.unwrap().unwrap().message_id, "new");
     }
 
     #[tokio::test]
@@ -560,13 +586,13 @@ mod tests {
         let mut b = topics.listen("t").await.unwrap();
         drop(a);
         link.push("t", "m").await;
-        assert_eq!(b.next().await.unwrap().message_id, "m");
+        assert_eq!(b.next().await.unwrap().unwrap().message_id, "m");
         // Even with every listener gone the topic stays subscribed: a new
         // listen reuses it and sends nothing.
         drop(b);
         let mut c = topics.listen("t").await.unwrap();
         link.push("t", "m2").await;
-        assert_eq!(c.next().await.unwrap().message_id, "m2");
+        assert_eq!(c.next().await.unwrap().unwrap().message_id, "m2");
         assert_eq!(link.subscribes(), 1);
     }
 
@@ -584,13 +610,14 @@ mod tests {
             let d = tokio::time::timeout(Duration::from_secs(2), rx.next())
                 .await
                 .expect("delivery lost")
-                .unwrap();
+                .unwrap()
+                .expect("a burst inside the buffer must not lag");
             assert_eq!(d.message_id, format!("m{i}"));
         }
     }
 
     #[tokio::test]
-    async fn a_listener_that_lags_keeps_listening() {
+    async fn a_listener_that_lags_is_told_and_keeps_listening() {
         let (topics, link) = rig(50);
         let mut slow = topics.listen("t").await.unwrap();
         let total = FANOUT_CAPACITY * 3;
@@ -598,20 +625,31 @@ mod tests {
             link.push("t", &format!("m{i}")).await;
         }
         link.push("t", "last").await;
-        // It missed most of them but does not end: it skips ahead and still
-        // sees the newest.
+        // It missed most of them, is told so exactly once, does not end, and
+        // still sees the newest.
+        let mut lagged = 0u64;
         let mut seen = 0usize;
         loop {
-            let d = tokio::time::timeout(Duration::from_secs(2), slow.next())
+            let item = tokio::time::timeout(Duration::from_secs(2), slow.next())
                 .await
                 .expect("lagged listener went quiet")
                 .expect("lag must not end the listener");
-            seen += 1;
-            if d.message_id == "last" {
-                break;
+            match item {
+                Err(Lagged(n)) => lagged += n,
+                Ok(d) => {
+                    seen += 1;
+                    if d.message_id == "last" {
+                        break;
+                    }
+                }
             }
         }
-        assert!(seen < total, "expected to have skipped some, saw {seen}");
+        assert!(lagged > 0, "the gap must be reported");
+        assert_eq!(
+            lagged + seen as u64,
+            total as u64 + 1,
+            "every delivery is either seen or counted as missed"
+        );
     }
 
     // -- code 24: one honest error, remembered, no reconnect ------------------------
@@ -658,7 +696,7 @@ mod tests {
         assert!(topics.listen("new").await.is_err()); // 24
         let _again = topics.listen("have").await.unwrap();
         link.push("have", "m").await;
-        assert_eq!(ok.next().await.unwrap().message_id, "m");
+        assert_eq!(ok.next().await.unwrap().unwrap().message_id, "m");
         assert_eq!(link.subscribes(), 2);
     }
 
@@ -839,5 +877,34 @@ mod tests {
     fn code_24_is_the_hubs_subscribe_rate_limited() {
         // hub/proto/quickring/v1/quickring.proto: SUBSCRIBE_RATE_LIMITED = 24;
         assert_eq!(SUBSCRIBE_RATE_LIMITED, 24);
+    }
+
+    /// Security review 15, F1. A slow listener used to lose deliveries with
+    /// only a log line, so a caller could not tell it missed (say) a
+    /// revocation notice. It is now told, with the count.
+    #[tokio::test]
+    async fn a_lagging_listener_is_told_it_missed_deliveries() {
+        let (t, link) = rig(50);
+        let mut sub = t.listen("account/a/broadcast").await.unwrap();
+        for i in 0..300 {
+            link.push("account/a/broadcast", &i.to_string()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first = sub.next().await.unwrap();
+        let missed = match first {
+            Err(Lagged(n)) => n,
+            Ok(d) => panic!(
+                "SILENT LOSS: first delivery seen is {} (no error surfaced)",
+                d.message_id
+            ),
+        };
+        assert_eq!(
+            missed,
+            300 - FANOUT_CAPACITY as u64,
+            "the gap is counted exactly"
+        );
+        // Then it resumes at the oldest delivery still buffered, in order.
+        let next = sub.next().await.unwrap().unwrap();
+        assert_eq!(next.message_id, missed.to_string());
     }
 }

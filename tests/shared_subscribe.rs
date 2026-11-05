@@ -197,6 +197,7 @@ async fn next(sub: &mut fabric_kit::SharedSubscription) -> Option<fabric_kit::De
     tokio::time::timeout(Duration::from_secs(2), sub.next())
         .await
         .expect("no delivery in time")
+        .map(|item| item.expect("this test must not lag"))
 }
 
 // ---------------------------------------------------------------------------

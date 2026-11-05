@@ -37,6 +37,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to `tests/golden/t_subscribe.bin`; pinned in `tests/shared_subscribe.rs`).
   Dropping a `SharedSubscription` sends nothing and keeps the topic subscribed
   until the connection ends. Semantics are in the module docs.
+  A listener that falls more than `FANOUT_CAPACITY` behind is told:
+  `SharedSubscription::next()` returns `Option<Result<Delivery, Lagged>>`, and
+  `Lagged(n)` reports the number of deliveries missed so the caller can
+  resynchronise (security review 15, F1). Never released, so not a breaking
+  change to a published API.
 
 - **§6.5 inner `payload_type` marker for sealed frames (Q3/D4,
   messaging-architect ruling, 2026-09-06) —
