@@ -42,6 +42,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Lagged(n)` reports the number of deliveries missed so the caller can
   resynchronise (security review 15, F1). Never released, so not a breaking
   change to a published API.
+  `subscribe_shared` keeps a local budget below the hub's 50-slot cap:
+  `SHARED_SLOT_BUDGET` (40) distinct topics, the session's own broadcast and
+  device topics exempt, a refusal is `FabricError::Hub { code: 24 }` and the
+  hub is not asked; the table holds at most `MAX_SHARED_TABLE_ENTRIES` (256)
+  entries and drops expired cooldowns (security review 15, F2). Do not pass
+  topics built from remote data.
 
 - **§6.5 inner `payload_type` marker for sealed frames (Q3/D4,
   messaging-architect ruling, 2026-09-06) —

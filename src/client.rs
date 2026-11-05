@@ -1101,7 +1101,11 @@ impl FabricClient {
             }
         });
 
-        let shared_topics = SharedTopics::new(Arc::new(CoreLink(core.clone())));
+        let shared_topics = SharedTopics::for_session(
+            Arc::new(CoreLink(core.clone())),
+            &session.account_id,
+            &session.device_id,
+        );
         Ok(Self {
             core,
             session,

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fabric_kit::transport::{TransportRx, TransportTx};
-use fabric_kit::{FabricClient, FabricError, SUBSCRIBE_RATE_LIMITED};
+use fabric_kit::{FabricClient, FabricError, SHARED_SLOT_BUDGET, SUBSCRIBE_RATE_LIMITED};
 use message_kit::messages as v1;
 use message_kit::{decode, encode, Body, Envelope, MAX_ENVELOPE_BYTES};
 use tokio::sync::mpsc;
@@ -302,15 +302,65 @@ async fn concurrent_first_subscribes_send_one_tsubscribe() {
 }
 
 #[tokio::test]
-async fn many_topics_cost_one_slot_each_and_the_cap_still_applies() {
+async fn many_topics_cost_one_slot_each_up_to_the_local_budget() {
     let (client, hub) = connect().await;
-    for i in 0..HUB_CAP {
+    for i in 0..SHARED_SLOT_BUDGET {
         let _s = client.subscribe_shared(&format!("t/{i}")).await.unwrap();
         let _again = client.subscribe_shared(&format!("t/{i}")).await.unwrap();
     }
-    assert_eq!(hub.subscribes(), HUB_CAP);
-    // A 51st distinct topic is a genuine 24, passed through as the hub's own
-    // error and remembered, so a polling caller asks the hub once.
+    assert_eq!(hub.subscribes(), SHARED_SLOT_BUDGET);
+    // One topic more is refused here, with the hub's code 24, and the hub is
+    // never asked: the rest of its 50 slots stays free for the session's own
+    // topics (security review 15, F2).
+    for _ in 0..20 {
+        match client.subscribe_shared("t/new").await {
+            Err(FabricError::Hub { code, message }) => {
+                assert_eq!(code, SUBSCRIBE_RATE_LIMITED);
+                assert!(message.contains("not sent to the hub"), "{message}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("the budget is used up"),
+        }
+    }
+    assert_eq!(
+        hub.subscribes(),
+        SHARED_SLOT_BUDGET,
+        "the hub saw none of them"
+    );
+    // Topics already held are unaffected.
+    assert!(client.subscribe_shared("t/0").await.is_ok());
+}
+
+/// Junk topics (say, built from remote data) cannot lock the session out of
+/// its own broadcast and device topics (security review 15, F2).
+#[tokio::test]
+async fn junk_topics_cannot_lock_out_the_sessions_own_topics() {
+    let (client, hub) = connect().await; // mock hub: account "acct", device "dev"
+    for i in 0..(HUB_CAP - 1) {
+        let _ = client
+            .subscribe_shared(&format!("account/acct/device/junk{i}"))
+            .await;
+    }
+    assert_eq!(hub.subscribes(), SHARED_SLOT_BUDGET);
+    assert!(client
+        .subscribe_shared("account/acct/broadcast")
+        .await
+        .is_ok());
+    assert!(client
+        .subscribe_shared("account/acct/device/dev")
+        .await
+        .is_ok());
+}
+
+/// The hub's own 24 (here forced by plain `subscribe` filling the connection)
+/// still passes through, remembered, so a polling caller asks the hub once.
+#[tokio::test]
+async fn the_hubs_own_code_24_still_passes_through_and_is_remembered() {
+    let (client, hub) = connect().await;
+    let mut held = Vec::new();
+    for i in 0..HUB_CAP {
+        held.push(client.subscribe(&format!("plain/{i}")).await.unwrap());
+    }
     for _ in 0..20 {
         match client.subscribe_shared("t/new").await {
             Err(FabricError::Hub { code, message }) => {
@@ -322,8 +372,6 @@ async fn many_topics_cost_one_slot_each_and_the_cap_still_applies() {
         }
     }
     assert_eq!(hub.subscribes(), HUB_CAP + 1, "20 polls, one ask");
-    // Topics already held are unaffected.
-    assert!(client.subscribe_shared("t/0").await.is_ok());
 }
 
 // ---------------------------------------------------------------------------

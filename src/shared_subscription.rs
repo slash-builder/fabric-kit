@@ -51,6 +51,29 @@
 //!   [`FabricError::SessionRevoked`]). `fabric-kit` does not reconnect; a new
 //!   `FabricClient` starts with an empty table.
 //!
+//! ## Budget and bounded memory
+//!
+//! The hub never gives a slot back, so every distinct topic a connection
+//! subscribes to is spent for the life of the connection. This table
+//! therefore keeps a local budget **below** the hub's cap:
+//!
+//! * At most [`SHARED_SLOT_BUDGET`] (40) distinct topics may hold, or may have
+//!   consumed, a hub slot through `subscribe_shared`. The rest of the hub's 50
+//!   is headroom: the two topics of the session itself (`account/<a>/broadcast`
+//!   and `account/<a>/device/<d>`, which are exempt from the budget) and any
+//!   plain [`FabricClient::subscribe`] use. A topic over the budget is refused
+//!   locally with `FabricError::Hub { code: 24, .. }` and the hub is not asked.
+//!   A refusal is not remembered, so it costs no memory.
+//! * The table holds at most [`MAX_SHARED_TABLE_ENTRIES`] entries. Expired
+//!   cooldown entries are dropped on the way in; if the table is still full,
+//!   the cooldown entry closest to expiry is evicted (the worst effect is an
+//!   earlier second ask of the hub).
+//!
+//! **Never call `subscribe_shared` with a topic built from remote data** (a
+//! peer's device id, a name read off the wire). Each distinct string spends a
+//! slot for good; the budget bounds the damage to the budget, it does not
+//! make such a topic safe.
+//!
 //! ## Failure handling
 //!
 //! * [`SUBSCRIBE_RATE_LIMITED`] and a lost answer ([`FabricError::Timeout`])
@@ -99,6 +122,14 @@ pub const SUBSCRIBE_RATE_LIMITED: i32 = 24;
 /// many unread deliveries is buffered without loss; beyond it the slowest
 /// listener skips ahead (see [`SharedSubscription::next`]).
 pub const FANOUT_CAPACITY: usize = 256;
+
+/// How many distinct topics `subscribe_shared` may spend hub slots on per
+/// connection. The hub allows 50; the remainder is headroom for the session's
+/// own topics and plain `subscribe`. See the module docs.
+pub const SHARED_SLOT_BUDGET: usize = 40;
+
+/// Upper bound on entries in the per-connection topic table.
+pub const MAX_SHARED_TABLE_ENTRIES: usize = 256;
 
 /// How long a code-24 answer or a lost `TSubscribe` is remembered per topic.
 pub const COOLDOWN: Duration = Duration::from_secs(30);
@@ -220,29 +251,138 @@ impl Why {
     }
 }
 
+/// Local limits on the table; see the module docs.
+#[derive(Clone)]
+pub(crate) struct Limits {
+    /// Distinct topics that may hold (or may have consumed) a hub slot.
+    slot_budget: usize,
+    /// Hard bound on table entries.
+    max_entries: usize,
+    /// Topics exempt from `slot_budget`: the session's own.
+    own_topics: Vec<String>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            slot_budget: SHARED_SLOT_BUDGET,
+            max_entries: MAX_SHARED_TABLE_ENTRIES,
+            own_topics: Vec::new(),
+        }
+    }
+}
+
+impl Limits {
+    /// The default limits, with the session's own two topics exempt.
+    pub(crate) fn for_session(account_id: &str, device_id: &str) -> Self {
+        Self {
+            own_topics: vec![
+                format!("account/{account_id}/broadcast"),
+                format!("account/{account_id}/device/{device_id}"),
+            ],
+            ..Self::default()
+        }
+    }
+}
+
 pub(crate) struct SharedTopics<L: Link> {
     link: Arc<L>,
     slots: Mutex<HashMap<String, Slot>>,
     cooldown: Duration,
     subscribe_timeout: Duration,
+    limits: Limits,
 }
 
 impl<L: Link> SharedTopics<L> {
+    /// The table for one connection, with the session's own topics exempt
+    /// from the slot budget.
+    pub(crate) fn for_session(link: Arc<L>, account_id: &str, device_id: &str) -> Arc<Self> {
+        Self::with_limits(
+            link,
+            COOLDOWN,
+            SUBSCRIBE_TIMEOUT,
+            Limits::for_session(account_id, device_id),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(link: Arc<L>) -> Arc<Self> {
         Self::with_config(link, COOLDOWN, SUBSCRIBE_TIMEOUT)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_config(
         link: Arc<L>,
         cooldown: Duration,
         subscribe_timeout: Duration,
+    ) -> Arc<Self> {
+        Self::with_limits(link, cooldown, subscribe_timeout, Limits::default())
+    }
+
+    pub(crate) fn with_limits(
+        link: Arc<L>,
+        cooldown: Duration,
+        subscribe_timeout: Duration,
+        limits: Limits,
     ) -> Arc<Self> {
         Arc::new(Self {
             link,
             slots: Mutex::new(HashMap::new()),
             cooldown,
             subscribe_timeout,
+            limits,
         })
+    }
+
+    /// Make room for a new entry for `topic`, or say why not. Called with the
+    /// table locked, only when `topic` has no live entry.
+    fn admit(&self, slots: &mut HashMap<String, Slot>, topic: &str) -> Result<(), FabricError> {
+        let now = Instant::now();
+        // Expired cooldowns are dead weight.
+        slots.retain(|_, slot| !matches!(slot, Slot::Cooling(until, _) if *until <= now));
+
+        let refuse = |what: &str| FabricError::Hub {
+            code: SUBSCRIBE_RATE_LIMITED,
+            message: format!("{what}; not sent to the hub"),
+        };
+
+        if !self.limits.own_topics.iter().any(|t| t == topic) {
+            // A `NoAnswer` entry may have consumed a slot, so it counts.
+            let spent = slots
+                .values()
+                .filter(|slot| {
+                    matches!(
+                        slot,
+                        Slot::Pending(..) | Slot::Ready(_) | Slot::Cooling(_, Why::NoAnswer)
+                    )
+                })
+                .count();
+            if spent >= self.limits.slot_budget {
+                return Err(refuse(&format!(
+                    "this connection's budget of {} shared topics is used up",
+                    self.limits.slot_budget
+                )));
+            }
+        }
+
+        if slots.len() >= self.limits.max_entries {
+            // Only a rejection we remembered can go without losing a live topic.
+            let victim = slots
+                .iter()
+                .filter_map(|(t, slot)| match slot {
+                    Slot::Cooling(until, Why::Full(_)) => Some((*until, t.clone())),
+                    _ => None,
+                })
+                .min()
+                .map(|(_, t)| t);
+            match victim {
+                Some(t) => {
+                    slots.remove(&t);
+                }
+                None => return Err(refuse("the shared topic table is full")),
+            }
+        }
+        Ok(())
     }
 
     /// A local receiver for `topic`, subscribing on the hub only if this
@@ -270,6 +410,7 @@ impl<L: Link> SharedTopics<L> {
                         Some((tx.subscribe(), left))
                     }
                     _ => {
+                        self.admit(&mut slots, topic)?;
                         let (tx, _) = watch::channel(());
                         slots.insert(topic.to_string(), Slot::Pending(tx, Instant::now()));
                         None
@@ -906,5 +1047,134 @@ mod tests {
         // Then it resumes at the oldest delivery still buffered, in order.
         let next = sub.next().await.unwrap().unwrap();
         assert_eq!(next.message_id, missed.to_string());
+    }
+
+    // -- budget and bounded memory (security review 15, F2) --------------------------
+
+    /// A rig whose table knows which topics are the session's own.
+    fn rig_own(cap: usize, own: &[&str]) -> (Arc<SharedTopics<FakeLink>>, Arc<FakeLink>) {
+        let link = FakeLink::new(cap);
+        let limits = Limits {
+            own_topics: own.iter().map(|t| t.to_string()).collect(),
+            ..Limits::default()
+        };
+        (
+            SharedTopics::with_limits(
+                Arc::clone(&link),
+                Duration::from_millis(80),
+                Duration::from_millis(150),
+                limits,
+            ),
+            link,
+        )
+    }
+
+    /// 50 distinct junk topics (say, names taken from remote data) used to
+    /// spend every hub slot for good, after which the real topic failed with
+    /// code 24 and dropping the junk listeners freed nothing. The budget
+    /// stops the junk short of the cap and the session's own topic is exempt.
+    #[tokio::test]
+    async fn distinct_junk_topics_do_not_lock_out_the_real_one() {
+        let (t, link) = rig_own(50, &["account/a/broadcast"]);
+        for i in 0..50 {
+            drop(t.listen(&format!("account/a/device/junk{i}")).await);
+        }
+        assert_eq!(
+            link.subscribes(),
+            SHARED_SLOT_BUDGET,
+            "junk stops at the budget"
+        );
+        let r = t.listen("account/a/broadcast").await;
+        assert!(r.is_ok(), "LOCKED OUT: {:?}", r.err());
+    }
+
+    /// The slot table used to keep one `Cooling` entry per refused topic for
+    /// ever; 5000 distinct refused topics left 5000 entries.
+    #[tokio::test]
+    async fn the_slot_table_is_bounded() {
+        let (t, _link) = rig(0);
+        for i in 0..5000 {
+            let _ = t.listen(&format!("account/a/device/x{i}")).await;
+        }
+        let n = t.slots.lock().unwrap().len();
+        assert!(
+            n <= MAX_SHARED_TABLE_ENTRIES,
+            "UNBOUNDED: {n} slot entries kept for refused topics"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_topic_over_the_budget_is_refused_locally_and_not_remembered() {
+        let (t, link) = rig(50);
+        for i in 0..SHARED_SLOT_BUDGET {
+            t.listen(&format!("t/{i}")).await.unwrap();
+        }
+        let entries = t.slots.lock().unwrap().len();
+        for _ in 0..20 {
+            let err = t.listen("t/over").await.err().expect("over budget");
+            assert!(is_full(&err), "{err:?}");
+        }
+        assert_eq!(
+            link.subscribes(),
+            SHARED_SLOT_BUDGET,
+            "the hub was never asked"
+        );
+        assert_eq!(
+            t.slots.lock().unwrap().len(),
+            entries,
+            "a local refusal costs no memory"
+        );
+        // Topics already held are unaffected.
+        assert!(t.listen("t/0").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_sessions_own_topics_are_exempt_from_the_budget() {
+        let (t, link) = rig_own(50, &["account/a/broadcast", "account/a/device/me"]);
+        for i in 0..SHARED_SLOT_BUDGET {
+            t.listen(&format!("t/{i}")).await.unwrap();
+        }
+        assert!(t.listen("t/over").await.is_err());
+        assert!(t.listen("account/a/broadcast").await.is_ok());
+        assert!(t.listen("account/a/device/me").await.is_ok());
+        assert_eq!(link.subscribes(), SHARED_SLOT_BUDGET + 2);
+    }
+
+    #[tokio::test]
+    async fn expired_cooldown_entries_are_dropped_when_the_table_is_touched() {
+        let (t, _link) = rig(0);
+        for i in 0..10 {
+            assert!(t.listen(&format!("t/{i}")).await.is_err());
+        }
+        assert_eq!(t.slots.lock().unwrap().len(), 10);
+        tokio::time::sleep(Duration::from_millis(120)).await; // cooldown is 80 ms
+        let _ = t.listen("t/new").await;
+        assert_eq!(
+            t.slots.lock().unwrap().len(),
+            1,
+            "only the fresh entry remains"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_table_evicts_a_remembered_rejection_not_a_live_topic() {
+        let link = FakeLink::new(1); // hub: first topic ok, the rest code 24
+        let t = SharedTopics::with_limits(
+            Arc::clone(&link),
+            Duration::from_secs(60),
+            Duration::from_millis(150),
+            Limits {
+                max_entries: 4,
+                ..Limits::default()
+            },
+        );
+        let live = t.listen("t/live").await.unwrap();
+        for i in 0..10 {
+            assert!(t.listen(&format!("t/refused{i}")).await.is_err());
+        }
+        assert!(t.slots.lock().unwrap().len() <= 4);
+        drop(live);
+        assert!(t.listen("t/live").await.is_ok(), "the live topic was kept");
+        assert_eq!(link.subscribes(), 11, "t/live was never re-sent");
     }
 }
