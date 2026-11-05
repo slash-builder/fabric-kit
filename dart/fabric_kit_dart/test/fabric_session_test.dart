@@ -65,6 +65,24 @@ void main() {
       expect(bridge.link.calls.single.args['topic'], 'account/acct/broadcast');
     });
 
+    test('the hooks can be bound after construction (a ChangeNotifier host)',
+        () async {
+      final late = FabricSession(
+        bridge: bridge,
+        store: store,
+        hubUrl: 'wss://hub/v1',
+        bearerToken: 'tok',
+        deviceId: 'dev',
+      );
+      final seen = <String>[];
+      late.onSessionEstablished =
+          (info) => seen.add('established ${info.accountId}');
+      late.onConnected = () => seen.add('connected');
+
+      expect(await late.connect(), isTrue);
+      expect(seen, ['established acct', 'connected']);
+    });
+
     test('a failing connect reports the error and does not run hooks',
         () async {
       bridge.connectFailure = StateError('refused');

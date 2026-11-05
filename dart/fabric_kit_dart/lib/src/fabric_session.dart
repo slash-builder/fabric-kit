@@ -123,13 +123,18 @@ class FabricSession extends FabricNotifier {
   /// Called by [connect] once the handshake facts are known and before the
   /// state flips to [ConnState.ready]. Courier uses it to give the gateway
   /// controllers the account id (the gateway-clobber guard).
-  final void Function(FabricSessionInfo info)? onSessionEstablished;
+  ///
+  /// Settable after construction on purpose: a host that is itself a
+  /// `ChangeNotifier` cannot capture `this` in its constructor's initializer
+  /// list, so it builds the session first and binds its own members here.
+  void Function(FabricSessionInfo info)? onSessionEstablished;
 
   /// Called by [connect] after the frame store and host registry are attached,
   /// before the subscription opens. Courier uses it to start the
   /// memberships fetch. It must not throw; a throw is logged and ignored so a
-  /// failing hook can never fail the connection.
-  final void Function()? onConnected;
+  /// failing hook can never fail the connection. Settable after construction,
+  /// like [onSessionEstablished].
+  void Function()? onConnected;
 
   /// The fold of every `qr.view/patch` delivery. Wired by [connect].
   final MountFrameStore frameStore;
