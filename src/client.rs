@@ -761,16 +761,31 @@ impl Core {
             tag,
             body: Some(body),
         };
-        if self.out_tx.send(env).await.is_err() {
-            self.shared
-                .pending
-                .lock()
-                .expect("pending lock")
-                .remove(&tag);
-            return Err(FabricError::NotConnected);
+        // One deadline covers queuing the frame and waiting for the reply: a
+        // stalled writer (the out queue full) must not hang the request for
+        // ever just because the send happens before the timer starts.
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        match tokio::time::timeout_at(deadline, self.out_tx.send(env)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.shared
+                    .pending
+                    .lock()
+                    .expect("pending lock")
+                    .remove(&tag);
+                return Err(FabricError::NotConnected);
+            }
+            Err(_) => {
+                self.shared
+                    .pending
+                    .lock()
+                    .expect("pending lock")
+                    .remove(&tag);
+                return Err(FabricError::Timeout);
+            }
         }
 
-        match tokio::time::timeout(REQUEST_TIMEOUT, reply_rx).await {
+        match tokio::time::timeout_at(deadline, reply_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(FabricError::NotConnected), // read task ended
             Err(_) => {

@@ -87,6 +87,10 @@
 //!   caller that gives up after [`SUBSCRIBE_TIMEOUT`] (or is dropped) does not
 //!   cancel it, so a hub that accepts late still ends with the topic ready and
 //!   no second `TSubscribe` (which would burn a second slot) is sent.
+//! * That task is itself bounded: if the link has not answered after twice
+//!   [`SUBSCRIBE_TIMEOUT`] the attempt is recorded as a lost answer (cooled
+//!   down for [`COOLDOWN`], then asked again), and if the task dies its
+//!   `Pending` entry is removed. Nothing leaves a topic failing for ever.
 //!
 //! ## Locking
 //!
@@ -247,6 +251,28 @@ impl Why {
                 message: message.clone(),
             },
             Why::NoAnswer => FabricError::Timeout,
+        }
+    }
+}
+
+/// Dropped unsettled (the task panicked or the runtime is shutting down): take
+/// the `Pending` entry out so the topic is asked for again instead of
+/// failing for ever.
+struct Settle<L: Link> {
+    topics: Arc<SharedTopics<L>>,
+    topic: String,
+    settled: bool,
+}
+
+impl<L: Link> Drop for Settle<L> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        if let Ok(mut slots) = self.topics.slots.lock() {
+            if matches!(slots.get(&self.topic), Some(Slot::Pending(..))) {
+                slots.remove(&self.topic);
+            }
         }
     }
 }
@@ -447,8 +473,27 @@ impl<L: Link> SharedTopics<L> {
         let this = Arc::clone(self);
         let topic_owned = topic.to_string();
         tokio::spawn(async move {
-            let outcome = this.link.subscribe(&topic_owned).await;
+            let mut guard = Settle {
+                topics: Arc::clone(&this),
+                topic: topic_owned.clone(),
+                settled: false,
+            };
+            // The backstop: a link that never answers must not leave the topic
+            // `Pending` for good. Its answer is still taken until then, so a
+            // hub that accepts late ends with the topic ready and no second
+            // `TSubscribe`; after that the attempt is a lost answer, cooled
+            // down like any other and asked again later.
+            let outcome = match tokio::time::timeout(
+                this.subscribe_timeout * 2,
+                this.link.subscribe(&topic_owned),
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => Err(FabricError::Timeout),
+            };
             let result = this.record(&topic_owned, outcome);
+            guard.settled = true;
             let _ = done_tx.send(result); // the caller may have given up
         });
         match tokio::time::timeout(self.subscribe_timeout, done_rx).await {
@@ -540,6 +585,8 @@ mod tests {
         subscribes: AtomicUsize,
         delay: Duration,
         hang: StdMutex<Vec<String>>,
+        /// Topics whose `subscribe` panics (a bug in a link).
+        panics: StdMutex<Vec<String>>,
         /// Topics in `hang` wait here; `release()` lets them (and so the hub's
         /// late answer) through.
         gate: tokio::sync::Semaphore,
@@ -558,6 +605,7 @@ mod tests {
                 subscribes: AtomicUsize::new(0),
                 delay,
                 hang: StdMutex::new(Vec::new()),
+                panics: StdMutex::new(Vec::new()),
                 gate: tokio::sync::Semaphore::new(0),
                 lose: StdMutex::new(false),
                 other_error: StdMutex::new(false),
@@ -605,6 +653,9 @@ mod tests {
     impl Link for FakeLink {
         async fn subscribe(&self, topic: &str) -> Result<mpsc::Receiver<Delivery>, FabricError> {
             let n = self.subscribes.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.panics.lock().unwrap().iter().any(|t| t == topic) {
+                panic!("link bug (test)");
+            }
             let hang = self.hang.lock().unwrap().iter().any(|t| t == topic);
             if hang {
                 self.gate.acquire().await.unwrap().forget();
@@ -1176,5 +1227,51 @@ mod tests {
         drop(live);
         assert!(t.listen("t/live").await.is_ok(), "the live topic was kept");
         assert_eq!(link.subscribes(), 11, "t/live was never re-sent");
+    }
+
+    // -- a subscribe that never answers cannot wedge the topic (security review 15, F3) --
+
+    /// A link that never answers left the topic `Pending` for good: once the
+    /// caller's timeout had passed, every later `listen` failed at once and
+    /// never asked again.
+    #[tokio::test]
+    async fn a_hung_subscribe_does_not_wedge_the_topic() {
+        let (t, link) = rig(50);
+        link.hang.lock().unwrap().push("account/a/broadcast".into());
+        let _ = t.listen("account/a/broadcast").await; // times out (150 ms)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = link.subscribes();
+        let r = t.listen("account/a/broadcast").await;
+        assert!(
+            r.is_ok() || link.subscribes() > before,
+            "WEDGED: {:?}, no new TSubscribe sent",
+            r.err()
+        );
+    }
+
+    /// The same, with the hub healthy again: the topic recovers, once.
+    #[tokio::test]
+    async fn a_topic_recovers_after_a_hung_subscribe_is_given_up() {
+        let (t, link) = rig(50);
+        link.hang.lock().unwrap().push("t".into());
+        assert!(matches!(
+            t.listen("t").await.err(),
+            Some(FabricError::Timeout)
+        ));
+        link.hang.lock().unwrap().clear();
+        // Backstop (300 ms) plus cooldown (80 ms), with slack.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(t.listen("t").await.is_ok(), "the topic never recovered");
+        assert_eq!(link.subscribes(), 2, "one hung attempt, one fresh ask");
+    }
+
+    /// A task that dies without answering must not leave `Pending` behind.
+    #[tokio::test]
+    async fn a_panicking_subscribe_does_not_wedge_the_topic() {
+        let (t, link) = rig(50);
+        link.panics.lock().unwrap().push("t".into());
+        assert!(t.listen("t").await.is_err());
+        link.panics.lock().unwrap().clear();
+        assert!(t.listen("t").await.is_ok(), "Pending was left behind");
     }
 }
