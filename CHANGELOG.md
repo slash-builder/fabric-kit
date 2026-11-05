@@ -10,6 +10,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`FabricClient::subscribe_shared` / `SharedSubscription` (new
+  `shared_subscription` module): one hub subscription per topic per
+  connection, fanned out locally.** The hub counts every accepted `TSubscribe`
+  against a 50-per-connection cap (`SUBSCRIBE_RATE_LIMITED`, `ErrorCode` 24,
+  re-exported as `fabric_kit::SUBSCRIBE_RATE_LIMITED`) and never gives a slot
+  back (`TUnsubscribe` is in the schema but the hub does not handle it), so an
+  application calling `subscribe` per screen/poll/request exhausts its
+  connection. `subscribe_shared` sends at most one `TSubscribe` per topic and
+  gives each caller its own `SharedSubscription` (`next()`, `topic()`,
+  `decrypt_if_sealed()`). Failure handling moved here from Courier's
+  `topic_share.rs`: a code-24 or lost answer is remembered for 30 s
+  (returned as the same `FabricError::Hub { code: 24, .. }` / `Timeout`), the
+  `TSubscribe` runs in a detached task so a late answer is never re-sent,
+  other errors pass through uncached. Purely additive: `subscribe` is
+  unchanged, and the wire is unchanged (the one `TSubscribe` is byte-identical
+  to `tests/golden/t_subscribe.bin`; pinned in `tests/shared_subscribe.rs`).
+  Dropping a `SharedSubscription` sends nothing and keeps the topic subscribed
+  until the connection ends. Semantics are in the module docs.
+
 - **§6.5 inner `payload_type` marker for sealed frames (Q3/D4,
   messaging-architect ruling, 2026-09-06) —
   `encode_frame_with_payload_type`/`decode_frame_with_payload_type` in
