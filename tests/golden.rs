@@ -39,11 +39,21 @@ fn every_case_is_reproduced_by_this_crate() {
                     built,
                     "{name}"
                 );
+                assert_eq!(
+                    TunnelRequest::decode_bounded(s(&c["wire"]).as_bytes()).unwrap(),
+                    built,
+                    "{name}: the bounded decode must accept every golden request"
+                );
             }
             "tunnel_response_head" => {
                 let h = TunnelResponseHead::decode(s(&c["wire"])).unwrap();
                 assert_eq!(serde_json::to_value(&h).unwrap(), *value, "{name}");
                 assert_eq!(h.encode().unwrap(), s(&c["wire"]), "{name}");
+                assert_eq!(
+                    TunnelResponseHead::decode_bounded(s(&c["wire"])).unwrap(),
+                    h,
+                    "{name}: the bounded decode must accept every golden head"
+                );
             }
             "tunnel_end" => assert_eq!(END, s(&c["wire"]), "{name}"),
             "signal_envelope" => {
