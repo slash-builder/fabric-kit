@@ -35,8 +35,11 @@
 //!   that arrived before it called; a request/reply flow must therefore take
 //!   its reply subscription *before* it publishes the request.
 //! * **Slow listeners.** Each listener has [`FANOUT_CAPACITY`] deliveries of
-//!   slack; one that falls further behind skips ahead (a `warn!` is logged)
-//!   rather than ending or stalling the others.
+//!   slack. One that falls further behind is told so: its next
+//!   [`SharedSubscription::next`] returns `Some(Err(`[`Lagged`]`))` with the
+//!   number missed, then resumes. It never ends silently short of the
+//!   truth, and it never stalls the other listeners. The caller must
+//!   resynchronise (`TCatchUp`) after a [`Lagged`].
 //! * **Drop.** Dropping a [`SharedSubscription`] only drops that listener.
 //!   Nothing is sent on the wire (there is no `TUnsubscribe` to send) and the
 //!   topic stays subscribed until the connection ends. This is deliberate:
@@ -47,6 +50,29 @@
 //!   the connection's honest error ([`FabricError::NotConnected`] or
 //!   [`FabricError::SessionRevoked`]). `fabric-kit` does not reconnect; a new
 //!   `FabricClient` starts with an empty table.
+//!
+//! ## Budget and bounded memory
+//!
+//! The hub never gives a slot back, so every distinct topic a connection
+//! subscribes to is spent for the life of the connection. This table
+//! therefore keeps a local budget **below** the hub's cap:
+//!
+//! * At most [`SHARED_SLOT_BUDGET`] (40) distinct topics may hold, or may have
+//!   consumed, a hub slot through `subscribe_shared`. The rest of the hub's 50
+//!   is headroom: the two topics of the session itself (`account/<a>/broadcast`
+//!   and `account/<a>/device/<d>`, which are exempt from the budget) and any
+//!   plain [`FabricClient::subscribe`] use. A topic over the budget is refused
+//!   locally with `FabricError::Hub { code: 24, .. }` and the hub is not asked.
+//!   A refusal is not remembered, so it costs no memory.
+//! * The table holds at most [`MAX_SHARED_TABLE_ENTRIES`] entries. Expired
+//!   cooldown entries are dropped on the way in; if the table is still full,
+//!   the cooldown entry closest to expiry is evicted (the worst effect is an
+//!   earlier second ask of the hub).
+//!
+//! **Never call `subscribe_shared` with a topic built from remote data** (a
+//! peer's device id, a name read off the wire). Each distinct string spends a
+//! slot for good; the budget bounds the damage to the budget, it does not
+//! make such a topic safe.
 //!
 //! ## Failure handling
 //!
@@ -61,6 +87,10 @@
 //!   caller that gives up after [`SUBSCRIBE_TIMEOUT`] (or is dropped) does not
 //!   cancel it, so a hub that accepts late still ends with the topic ready and
 //!   no second `TSubscribe` (which would burn a second slot) is sent.
+//! * That task is itself bounded: if the link has not answered after twice
+//!   [`SUBSCRIBE_TIMEOUT`] the attempt is recorded as a lost answer (cooled
+//!   down for [`COOLDOWN`], then asked again), and if the task dies its
+//!   `Pending` entry is removed. Nothing leaves a topic failing for ever.
 //!
 //! ## Locking
 //!
@@ -97,12 +127,38 @@ pub const SUBSCRIBE_RATE_LIMITED: i32 = 24;
 /// listener skips ahead (see [`SharedSubscription::next`]).
 pub const FANOUT_CAPACITY: usize = 256;
 
+/// How many distinct topics `subscribe_shared` may spend hub slots on per
+/// connection. The hub allows 50; the remainder is headroom for the session's
+/// own topics and plain `subscribe`. See the module docs.
+pub const SHARED_SLOT_BUDGET: usize = 40;
+
+/// Upper bound on entries in the per-connection topic table.
+pub const MAX_SHARED_TABLE_ENTRIES: usize = 256;
+
 /// How long a code-24 answer or a lost `TSubscribe` is remembered per topic.
 pub const COOLDOWN: Duration = Duration::from_secs(30);
 
 /// How long one caller waits for a `TSubscribe` answer: just above the
 /// client's own 10 s request timeout so that one decides first.
 pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(REQUEST_TIMEOUT.as_secs() + 2);
+
+/// A [`SharedSubscription`] fell behind and `.0` deliveries were dropped for
+/// it. Not an end of stream: the next call to
+/// [`SharedSubscription::next`] resumes with the oldest buffered delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lagged(pub u64);
+
+impl std::fmt::Display for Lagged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "shared subscription lagged: {} deliveries missed",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Lagged {}
 
 /// One local listener on a shared topic. See the [module docs](self).
 pub struct SharedSubscription {
@@ -116,22 +172,27 @@ impl SharedSubscription {
         &self.topic
     }
 
-    /// Next delivery, or `None` once the shared topic is gone (the
-    /// connection ended or the session was revoked). A listener that fell
-    /// behind skips what it missed rather than ending.
-    pub async fn next(&mut self) -> Option<Delivery> {
-        loop {
-            match self.rx.recv().await {
-                Ok(d) => return Some(d),
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(
-                        topic = %self.topic,
-                        missed = n,
-                        "shared subscription lagged; skipping deliveries"
-                    );
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
+    /// Next item: a delivery, a [`Lagged`] notice, or `None` once the shared
+    /// topic is gone (the connection ended or the session was revoked).
+    ///
+    /// A listener that falls more than [`FANOUT_CAPACITY`] deliveries behind
+    /// gets `Some(Err(Lagged(n)))` once, where `n` is how many deliveries it
+    /// missed, and then carries on with the oldest delivery still buffered.
+    /// The caller must treat it as a gap and resynchronise (for example with
+    /// `TCatchUp`); a roster, revocation or key notice that was skipped is
+    /// otherwise lost without a trace.
+    pub async fn next(&mut self) -> Option<Result<Delivery, Lagged>> {
+        match self.rx.recv().await {
+            Ok(d) => Some(Ok(d)),
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!(
+                    topic = %self.topic,
+                    missed = n,
+                    "shared subscription lagged; reporting the gap to the caller"
+                );
+                Some(Err(Lagged(n)))
             }
+            Err(broadcast::error::RecvError::Closed) => None,
         }
     }
 
@@ -194,29 +255,160 @@ impl Why {
     }
 }
 
+/// Dropped unsettled (the task panicked or the runtime is shutting down): take
+/// the `Pending` entry out so the topic is asked for again instead of
+/// failing for ever.
+struct Settle<L: Link> {
+    topics: Arc<SharedTopics<L>>,
+    topic: String,
+    settled: bool,
+}
+
+impl<L: Link> Drop for Settle<L> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        if let Ok(mut slots) = self.topics.slots.lock() {
+            if matches!(slots.get(&self.topic), Some(Slot::Pending(..))) {
+                slots.remove(&self.topic);
+            }
+        }
+    }
+}
+
+/// Local limits on the table; see the module docs.
+#[derive(Clone)]
+pub(crate) struct Limits {
+    /// Distinct topics that may hold (or may have consumed) a hub slot.
+    slot_budget: usize,
+    /// Hard bound on table entries.
+    max_entries: usize,
+    /// Topics exempt from `slot_budget`: the session's own.
+    own_topics: Vec<String>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            slot_budget: SHARED_SLOT_BUDGET,
+            max_entries: MAX_SHARED_TABLE_ENTRIES,
+            own_topics: Vec::new(),
+        }
+    }
+}
+
+impl Limits {
+    /// The default limits, with the session's own two topics exempt.
+    pub(crate) fn for_session(account_id: &str, device_id: &str) -> Self {
+        Self {
+            own_topics: vec![
+                format!("account/{account_id}/broadcast"),
+                format!("account/{account_id}/device/{device_id}"),
+            ],
+            ..Self::default()
+        }
+    }
+}
+
 pub(crate) struct SharedTopics<L: Link> {
     link: Arc<L>,
     slots: Mutex<HashMap<String, Slot>>,
     cooldown: Duration,
     subscribe_timeout: Duration,
+    limits: Limits,
 }
 
 impl<L: Link> SharedTopics<L> {
+    /// The table for one connection, with the session's own topics exempt
+    /// from the slot budget.
+    pub(crate) fn for_session(link: Arc<L>, account_id: &str, device_id: &str) -> Arc<Self> {
+        Self::with_limits(
+            link,
+            COOLDOWN,
+            SUBSCRIBE_TIMEOUT,
+            Limits::for_session(account_id, device_id),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(link: Arc<L>) -> Arc<Self> {
         Self::with_config(link, COOLDOWN, SUBSCRIBE_TIMEOUT)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_config(
         link: Arc<L>,
         cooldown: Duration,
         subscribe_timeout: Duration,
+    ) -> Arc<Self> {
+        Self::with_limits(link, cooldown, subscribe_timeout, Limits::default())
+    }
+
+    pub(crate) fn with_limits(
+        link: Arc<L>,
+        cooldown: Duration,
+        subscribe_timeout: Duration,
+        limits: Limits,
     ) -> Arc<Self> {
         Arc::new(Self {
             link,
             slots: Mutex::new(HashMap::new()),
             cooldown,
             subscribe_timeout,
+            limits,
         })
+    }
+
+    /// Make room for a new entry for `topic`, or say why not. Called with the
+    /// table locked, only when `topic` has no live entry.
+    fn admit(&self, slots: &mut HashMap<String, Slot>, topic: &str) -> Result<(), FabricError> {
+        let now = Instant::now();
+        // Expired cooldowns are dead weight.
+        slots.retain(|_, slot| !matches!(slot, Slot::Cooling(until, _) if *until <= now));
+
+        let refuse = |what: &str| FabricError::Hub {
+            code: SUBSCRIBE_RATE_LIMITED,
+            message: format!("{what}; not sent to the hub"),
+        };
+
+        if !self.limits.own_topics.iter().any(|t| t == topic) {
+            // A `NoAnswer` entry may have consumed a slot, so it counts.
+            let spent = slots
+                .values()
+                .filter(|slot| {
+                    matches!(
+                        slot,
+                        Slot::Pending(..) | Slot::Ready(_) | Slot::Cooling(_, Why::NoAnswer)
+                    )
+                })
+                .count();
+            if spent >= self.limits.slot_budget {
+                return Err(refuse(&format!(
+                    "this connection's budget of {} shared topics is used up",
+                    self.limits.slot_budget
+                )));
+            }
+        }
+
+        if slots.len() >= self.limits.max_entries {
+            // Only a rejection we remembered can go without losing a live topic.
+            let victim = slots
+                .iter()
+                .filter_map(|(t, slot)| match slot {
+                    Slot::Cooling(until, Why::Full(_)) => Some((*until, t.clone())),
+                    _ => None,
+                })
+                .min()
+                .map(|(_, t)| t);
+            match victim {
+                Some(t) => {
+                    slots.remove(&t);
+                }
+                None => return Err(refuse("the shared topic table is full")),
+            }
+        }
+        Ok(())
     }
 
     /// A local receiver for `topic`, subscribing on the hub only if this
@@ -244,6 +436,7 @@ impl<L: Link> SharedTopics<L> {
                         Some((tx.subscribe(), left))
                     }
                     _ => {
+                        self.admit(&mut slots, topic)?;
                         let (tx, _) = watch::channel(());
                         slots.insert(topic.to_string(), Slot::Pending(tx, Instant::now()));
                         None
@@ -280,8 +473,27 @@ impl<L: Link> SharedTopics<L> {
         let this = Arc::clone(self);
         let topic_owned = topic.to_string();
         tokio::spawn(async move {
-            let outcome = this.link.subscribe(&topic_owned).await;
+            let mut guard = Settle {
+                topics: Arc::clone(&this),
+                topic: topic_owned.clone(),
+                settled: false,
+            };
+            // The backstop: a link that never answers must not leave the topic
+            // `Pending` for good. Its answer is still taken until then, so a
+            // hub that accepts late ends with the topic ready and no second
+            // `TSubscribe`; after that the attempt is a lost answer, cooled
+            // down like any other and asked again later.
+            let outcome = match tokio::time::timeout(
+                this.subscribe_timeout * 2,
+                this.link.subscribe(&topic_owned),
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => Err(FabricError::Timeout),
+            };
             let result = this.record(&topic_owned, outcome);
+            guard.settled = true;
             let _ = done_tx.send(result); // the caller may have given up
         });
         match tokio::time::timeout(self.subscribe_timeout, done_rx).await {
@@ -373,6 +585,8 @@ mod tests {
         subscribes: AtomicUsize,
         delay: Duration,
         hang: StdMutex<Vec<String>>,
+        /// Topics whose `subscribe` panics (a bug in a link).
+        panics: StdMutex<Vec<String>>,
         /// Topics in `hang` wait here; `release()` lets them (and so the hub's
         /// late answer) through.
         gate: tokio::sync::Semaphore,
@@ -391,6 +605,7 @@ mod tests {
                 subscribes: AtomicUsize::new(0),
                 delay,
                 hang: StdMutex::new(Vec::new()),
+                panics: StdMutex::new(Vec::new()),
                 gate: tokio::sync::Semaphore::new(0),
                 lose: StdMutex::new(false),
                 other_error: StdMutex::new(false),
@@ -438,6 +653,9 @@ mod tests {
     impl Link for FakeLink {
         async fn subscribe(&self, topic: &str) -> Result<mpsc::Receiver<Delivery>, FabricError> {
             let n = self.subscribes.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.panics.lock().unwrap().iter().any(|t| t == topic) {
+                panic!("link bug (test)");
+            }
             let hang = self.hang.lock().unwrap().iter().any(|t| t == topic);
             if hang {
                 self.gate.acquire().await.unwrap().forget();
@@ -524,8 +742,8 @@ mod tests {
         let mut a = topics.listen("t").await.unwrap();
         let mut b = topics.listen("t").await.unwrap();
         link.push("t", "m1").await;
-        assert_eq!(a.next().await.unwrap().message_id, "m1");
-        assert_eq!(b.next().await.unwrap().message_id, "m1");
+        assert_eq!(a.next().await.unwrap().unwrap().message_id, "m1");
+        assert_eq!(b.next().await.unwrap().unwrap().message_id, "m1");
     }
 
     #[tokio::test]
@@ -537,8 +755,8 @@ mod tests {
             link.push("t", &format!("m{i}")).await;
         }
         for i in 0..50 {
-            assert_eq!(a.next().await.unwrap().message_id, format!("m{i}"));
-            assert_eq!(b.next().await.unwrap().message_id, format!("m{i}"));
+            assert_eq!(a.next().await.unwrap().unwrap().message_id, format!("m{i}"));
+            assert_eq!(b.next().await.unwrap().unwrap().message_id, format!("m{i}"));
         }
     }
 
@@ -547,10 +765,10 @@ mod tests {
         let (topics, link) = rig(50);
         let mut early = topics.listen("t").await.unwrap();
         link.push("t", "old").await;
-        assert_eq!(early.next().await.unwrap().message_id, "old");
+        assert_eq!(early.next().await.unwrap().unwrap().message_id, "old");
         let mut late = topics.listen("t").await.unwrap();
         link.push("t", "new").await;
-        assert_eq!(late.next().await.unwrap().message_id, "new");
+        assert_eq!(late.next().await.unwrap().unwrap().message_id, "new");
     }
 
     #[tokio::test]
@@ -560,13 +778,13 @@ mod tests {
         let mut b = topics.listen("t").await.unwrap();
         drop(a);
         link.push("t", "m").await;
-        assert_eq!(b.next().await.unwrap().message_id, "m");
+        assert_eq!(b.next().await.unwrap().unwrap().message_id, "m");
         // Even with every listener gone the topic stays subscribed: a new
         // listen reuses it and sends nothing.
         drop(b);
         let mut c = topics.listen("t").await.unwrap();
         link.push("t", "m2").await;
-        assert_eq!(c.next().await.unwrap().message_id, "m2");
+        assert_eq!(c.next().await.unwrap().unwrap().message_id, "m2");
         assert_eq!(link.subscribes(), 1);
     }
 
@@ -584,13 +802,14 @@ mod tests {
             let d = tokio::time::timeout(Duration::from_secs(2), rx.next())
                 .await
                 .expect("delivery lost")
-                .unwrap();
+                .unwrap()
+                .expect("a burst inside the buffer must not lag");
             assert_eq!(d.message_id, format!("m{i}"));
         }
     }
 
     #[tokio::test]
-    async fn a_listener_that_lags_keeps_listening() {
+    async fn a_listener_that_lags_is_told_and_keeps_listening() {
         let (topics, link) = rig(50);
         let mut slow = topics.listen("t").await.unwrap();
         let total = FANOUT_CAPACITY * 3;
@@ -598,20 +817,31 @@ mod tests {
             link.push("t", &format!("m{i}")).await;
         }
         link.push("t", "last").await;
-        // It missed most of them but does not end: it skips ahead and still
-        // sees the newest.
+        // It missed most of them, is told so exactly once, does not end, and
+        // still sees the newest.
+        let mut lagged = 0u64;
         let mut seen = 0usize;
         loop {
-            let d = tokio::time::timeout(Duration::from_secs(2), slow.next())
+            let item = tokio::time::timeout(Duration::from_secs(2), slow.next())
                 .await
                 .expect("lagged listener went quiet")
                 .expect("lag must not end the listener");
-            seen += 1;
-            if d.message_id == "last" {
-                break;
+            match item {
+                Err(Lagged(n)) => lagged += n,
+                Ok(d) => {
+                    seen += 1;
+                    if d.message_id == "last" {
+                        break;
+                    }
+                }
             }
         }
-        assert!(seen < total, "expected to have skipped some, saw {seen}");
+        assert!(lagged > 0, "the gap must be reported");
+        assert_eq!(
+            lagged + seen as u64,
+            total as u64 + 1,
+            "every delivery is either seen or counted as missed"
+        );
     }
 
     // -- code 24: one honest error, remembered, no reconnect ------------------------
@@ -658,7 +888,7 @@ mod tests {
         assert!(topics.listen("new").await.is_err()); // 24
         let _again = topics.listen("have").await.unwrap();
         link.push("have", "m").await;
-        assert_eq!(ok.next().await.unwrap().message_id, "m");
+        assert_eq!(ok.next().await.unwrap().unwrap().message_id, "m");
         assert_eq!(link.subscribes(), 2);
     }
 
@@ -839,5 +1069,209 @@ mod tests {
     fn code_24_is_the_hubs_subscribe_rate_limited() {
         // hub/proto/quickring/v1/quickring.proto: SUBSCRIBE_RATE_LIMITED = 24;
         assert_eq!(SUBSCRIBE_RATE_LIMITED, 24);
+    }
+
+    /// Security review 15, F1. A slow listener used to lose deliveries with
+    /// only a log line, so a caller could not tell it missed (say) a
+    /// revocation notice. It is now told, with the count.
+    #[tokio::test]
+    async fn a_lagging_listener_is_told_it_missed_deliveries() {
+        let (t, link) = rig(50);
+        let mut sub = t.listen("account/a/broadcast").await.unwrap();
+        for i in 0..300 {
+            link.push("account/a/broadcast", &i.to_string()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first = sub.next().await.unwrap();
+        let missed = match first {
+            Err(Lagged(n)) => n,
+            Ok(d) => panic!(
+                "SILENT LOSS: first delivery seen is {} (no error surfaced)",
+                d.message_id
+            ),
+        };
+        assert_eq!(
+            missed,
+            300 - FANOUT_CAPACITY as u64,
+            "the gap is counted exactly"
+        );
+        // Then it resumes at the oldest delivery still buffered, in order.
+        let next = sub.next().await.unwrap().unwrap();
+        assert_eq!(next.message_id, missed.to_string());
+    }
+
+    // -- budget and bounded memory (security review 15, F2) --------------------------
+
+    /// A rig whose table knows which topics are the session's own.
+    fn rig_own(cap: usize, own: &[&str]) -> (Arc<SharedTopics<FakeLink>>, Arc<FakeLink>) {
+        let link = FakeLink::new(cap);
+        let limits = Limits {
+            own_topics: own.iter().map(|t| t.to_string()).collect(),
+            ..Limits::default()
+        };
+        (
+            SharedTopics::with_limits(
+                Arc::clone(&link),
+                Duration::from_millis(80),
+                Duration::from_millis(150),
+                limits,
+            ),
+            link,
+        )
+    }
+
+    /// 50 distinct junk topics (say, names taken from remote data) used to
+    /// spend every hub slot for good, after which the real topic failed with
+    /// code 24 and dropping the junk listeners freed nothing. The budget
+    /// stops the junk short of the cap and the session's own topic is exempt.
+    #[tokio::test]
+    async fn distinct_junk_topics_do_not_lock_out_the_real_one() {
+        let (t, link) = rig_own(50, &["account/a/broadcast"]);
+        for i in 0..50 {
+            drop(t.listen(&format!("account/a/device/junk{i}")).await);
+        }
+        assert_eq!(
+            link.subscribes(),
+            SHARED_SLOT_BUDGET,
+            "junk stops at the budget"
+        );
+        let r = t.listen("account/a/broadcast").await;
+        assert!(r.is_ok(), "LOCKED OUT: {:?}", r.err());
+    }
+
+    /// The slot table used to keep one `Cooling` entry per refused topic for
+    /// ever; 5000 distinct refused topics left 5000 entries.
+    #[tokio::test]
+    async fn the_slot_table_is_bounded() {
+        let (t, _link) = rig(0);
+        for i in 0..5000 {
+            let _ = t.listen(&format!("account/a/device/x{i}")).await;
+        }
+        let n = t.slots.lock().unwrap().len();
+        assert!(
+            n <= MAX_SHARED_TABLE_ENTRIES,
+            "UNBOUNDED: {n} slot entries kept for refused topics"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_topic_over_the_budget_is_refused_locally_and_not_remembered() {
+        let (t, link) = rig(50);
+        for i in 0..SHARED_SLOT_BUDGET {
+            t.listen(&format!("t/{i}")).await.unwrap();
+        }
+        let entries = t.slots.lock().unwrap().len();
+        for _ in 0..20 {
+            let err = t.listen("t/over").await.err().expect("over budget");
+            assert!(is_full(&err), "{err:?}");
+        }
+        assert_eq!(
+            link.subscribes(),
+            SHARED_SLOT_BUDGET,
+            "the hub was never asked"
+        );
+        assert_eq!(
+            t.slots.lock().unwrap().len(),
+            entries,
+            "a local refusal costs no memory"
+        );
+        // Topics already held are unaffected.
+        assert!(t.listen("t/0").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_sessions_own_topics_are_exempt_from_the_budget() {
+        let (t, link) = rig_own(50, &["account/a/broadcast", "account/a/device/me"]);
+        for i in 0..SHARED_SLOT_BUDGET {
+            t.listen(&format!("t/{i}")).await.unwrap();
+        }
+        assert!(t.listen("t/over").await.is_err());
+        assert!(t.listen("account/a/broadcast").await.is_ok());
+        assert!(t.listen("account/a/device/me").await.is_ok());
+        assert_eq!(link.subscribes(), SHARED_SLOT_BUDGET + 2);
+    }
+
+    #[tokio::test]
+    async fn expired_cooldown_entries_are_dropped_when_the_table_is_touched() {
+        let (t, _link) = rig(0);
+        for i in 0..10 {
+            assert!(t.listen(&format!("t/{i}")).await.is_err());
+        }
+        assert_eq!(t.slots.lock().unwrap().len(), 10);
+        tokio::time::sleep(Duration::from_millis(120)).await; // cooldown is 80 ms
+        let _ = t.listen("t/new").await;
+        assert_eq!(
+            t.slots.lock().unwrap().len(),
+            1,
+            "only the fresh entry remains"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_table_evicts_a_remembered_rejection_not_a_live_topic() {
+        let link = FakeLink::new(1); // hub: first topic ok, the rest code 24
+        let t = SharedTopics::with_limits(
+            Arc::clone(&link),
+            Duration::from_secs(60),
+            Duration::from_millis(150),
+            Limits {
+                max_entries: 4,
+                ..Limits::default()
+            },
+        );
+        let live = t.listen("t/live").await.unwrap();
+        for i in 0..10 {
+            assert!(t.listen(&format!("t/refused{i}")).await.is_err());
+        }
+        assert!(t.slots.lock().unwrap().len() <= 4);
+        drop(live);
+        assert!(t.listen("t/live").await.is_ok(), "the live topic was kept");
+        assert_eq!(link.subscribes(), 11, "t/live was never re-sent");
+    }
+
+    // -- a subscribe that never answers cannot wedge the topic (security review 15, F3) --
+
+    /// A link that never answers left the topic `Pending` for good: once the
+    /// caller's timeout had passed, every later `listen` failed at once and
+    /// never asked again.
+    #[tokio::test]
+    async fn a_hung_subscribe_does_not_wedge_the_topic() {
+        let (t, link) = rig(50);
+        link.hang.lock().unwrap().push("account/a/broadcast".into());
+        let _ = t.listen("account/a/broadcast").await; // times out (150 ms)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = link.subscribes();
+        let r = t.listen("account/a/broadcast").await;
+        assert!(
+            r.is_ok() || link.subscribes() > before,
+            "WEDGED: {:?}, no new TSubscribe sent",
+            r.err()
+        );
+    }
+
+    /// The same, with the hub healthy again: the topic recovers, once.
+    #[tokio::test]
+    async fn a_topic_recovers_after_a_hung_subscribe_is_given_up() {
+        let (t, link) = rig(50);
+        link.hang.lock().unwrap().push("t".into());
+        assert!(matches!(
+            t.listen("t").await.err(),
+            Some(FabricError::Timeout)
+        ));
+        link.hang.lock().unwrap().clear();
+        // Backstop (300 ms) plus cooldown (80 ms), with slack.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(t.listen("t").await.is_ok(), "the topic never recovered");
+        assert_eq!(link.subscribes(), 2, "one hung attempt, one fresh ask");
+    }
+
+    /// A task that dies without answering must not leave `Pending` behind.
+    #[tokio::test]
+    async fn a_panicking_subscribe_does_not_wedge_the_topic() {
+        let (t, link) = rig(50);
+        link.panics.lock().unwrap().push("t".into());
+        assert!(t.listen("t").await.is_err());
+        link.panics.lock().unwrap().clear();
+        assert!(t.listen("t").await.is_ok(), "Pending was left behind");
     }
 }

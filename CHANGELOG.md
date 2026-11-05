@@ -37,6 +37,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to `tests/golden/t_subscribe.bin`; pinned in `tests/shared_subscribe.rs`).
   Dropping a `SharedSubscription` sends nothing and keeps the topic subscribed
   until the connection ends. Semantics are in the module docs.
+  A listener that falls more than `FANOUT_CAPACITY` behind is told:
+  `SharedSubscription::next()` returns `Option<Result<Delivery, Lagged>>`, and
+  `Lagged(n)` reports the number of deliveries missed so the caller can
+  resynchronise (security review 15, F1). Never released, so not a breaking
+  change to a published API.
+  `subscribe_shared` keeps a local budget below the hub's 50-slot cap:
+  `SHARED_SLOT_BUDGET` (40) distinct topics, the session's own broadcast and
+  device topics exempt, a refusal is `FabricError::Hub { code: 24 }` and the
+  hub is not asked; the table holds at most `MAX_SHARED_TABLE_ENTRIES` (256)
+  entries and drops expired cooldowns (security review 15, F2). Do not pass
+  topics built from remote data.
+  The `TSubscribe` task is bounded too: a link that has not answered after
+  twice `SUBSCRIBE_TIMEOUT` is recorded as a lost answer and cooled down, a
+  dead task takes its `Pending` entry with it, so a hung subscribe can no
+  longer fail a topic for ever (security review 15, F3). In `Core`, queuing a
+  request now shares the `REQUEST_TIMEOUT` deadline with waiting for the
+  reply, so a stalled writer cannot hang a request.
 
 - **§6.5 inner `payload_type` marker for sealed frames (Q3/D4,
   messaging-architect ruling, 2026-09-06) —
