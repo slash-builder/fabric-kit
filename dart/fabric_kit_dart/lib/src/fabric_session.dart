@@ -177,7 +177,8 @@ class FabricSession extends FabricNotifier {
   /// E1 household content key (32-byte symmetric key). Only meaningful when
   /// [keyState] is [KeyState.keyResolved]. Persisted through the injected
   /// [FabricKeyValueStore] as hex under [FabricPrefKeys.householdContentKeyHex]
-  /// (whatever backs the store decides how well it is protected).
+  /// (a secret: the host's store must be the platform's secret store, see
+  /// [kFabricSecretKeys]).
   List<int>? householdContentKey;
 
   /// E1 (§3.5): the 16-byte `key_id` minted alongside [householdContentKey]
@@ -298,11 +299,11 @@ class FabricSession extends FabricNotifier {
   /// key metadata across device and for validating against multi-epoch
   /// scenarios.
   ///
-  /// **Security note:** the store is whatever the host injected. With
-  /// `shared_preferences` behind it the key is plaintext at rest, protected
-  /// only by the OS app sandbox (the original comment said "will encrypt at
-  /// rest", which is wrong; see App Context adoption report 07). Where the key
-  /// should live is security-engineer's decision.
+  /// **Security note:** the store is whatever the host injected. The content key
+  /// is one of [kFabricSecretKeys]: a host must back it with the platform's secret
+  /// store. With plain `shared_preferences` behind it the key would be plaintext
+  /// at rest, protected only by the OS app sandbox (an earlier comment said it
+  /// "will encrypt at rest", which is wrong; see App Context adoption report 07).
   ///
   /// [keyId] is the 16-byte `key_id` minted alongside [contentKey]. If
   /// omitted, [newContentKeyId] mints one.

@@ -3,10 +3,12 @@
 // The session persists its credentials, the pairing seeds and the E1 household
 // content key through this. The host adapts whatever it already has
 // (`SharedPreferences`, App Context Kit's settings, a keychain wrapper) in a
-// few lines. Values the session stores here are secrets (bearer token, seeds,
-// content key); a host that has a better place than plain preferences should
-// back this interface with it. Where the secrets should live is
-// security-engineer's call, not this package's.
+// few lines. FOUR of the values the session stores here are secrets (bearer
+// token, the two seeds, the content key): [kFabricSecretKeys] names them. A host
+// must back those with the platform's secret store (Keychain, Keystore,
+// libsecret) and not with plain preferences, which are an unencrypted file on
+// every desktop platform. The rest (hub URL, device id, key id, epoch and
+// timestamps) is not secret. [InMemoryKeyValueStore] is for tests only.
 
 /// Keys the session reads and writes. Kept here so a host that migrates its
 /// storage knows every name.
@@ -24,6 +26,20 @@ abstract final class FabricPrefKeys {
   static const String householdContentKeyCreatedMs =
       'household_content_key_created_ms';
 }
+
+/// The keys whose values are secrets. A [FabricKeyValueStore] must keep these in
+/// the platform's secret store, never in plain preferences, never in a second
+/// store as well (a secret has one home), and never in a log.
+///
+/// Not secret, and so free to live in ordinary preferences: [FabricPrefKeys.hubUrl],
+/// [FabricPrefKeys.deviceId], [FabricPrefKeys.householdContentKeyIdHex] (an
+/// identifier of the key, not the key), the epoch and the two timestamps.
+const Set<String> kFabricSecretKeys = {
+  FabricPrefKeys.bearerToken,
+  FabricPrefKeys.identitySeedHex,
+  FabricPrefKeys.sealingKeypairSeedHex,
+  FabricPrefKeys.householdContentKeyHex,
+};
 
 abstract interface class FabricKeyValueStore {
   String? getString(String key);
