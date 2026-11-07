@@ -1,0 +1,109 @@
+{
+  "version": 0,
+  "about": "Golden vectors for the QuickRing device<->gateway wire shapes. Every consumer (qr-stream-bridge, qr-gateway, quickring/courier) runs these against its OWN production encode/decode path. 'wire' is the exact text a sender emits when 'exact' is true; when 'exact' is false the sender builds a JSON object whose key order is not fixed (serde_json::Value sorts keys), so only 'value' is compared. Inside a signal envelope the 'signal' object is an opaque serde_json::Value, so BOTH real senders emit its keys alphabetically (kind is not first), unlike a bare fabric-kit SignalMessage line which is kind-first. Changing a vector is a wire change: bump 'version' and update every consumer in one coordinated release.",
+  "cases": [
+    {
+      "name": "tunnel_request_with_range",
+      "kind": "tunnel_request",
+      "exact": true,
+      "wire": "{\"path_and_query\":\"/stream/Videos/abc123/stream?ticket=abc.def\",\"range\":\"bytes=0-1023\"}",
+      "value": { "path_and_query": "/stream/Videos/abc123/stream?ticket=abc.def", "range": "bytes=0-1023" },
+      "args": { "resource": "/Videos/abc123/stream", "ticket": "abc.def", "range": "bytes=0-1023" }
+    },
+    {
+      "name": "tunnel_request_without_range",
+      "kind": "tunnel_request",
+      "exact": true,
+      "wire": "{\"path_and_query\":\"/stream/Videos/abc123/stream?ticket=abc.def\",\"range\":null}",
+      "value": { "path_and_query": "/stream/Videos/abc123/stream?ticket=abc.def", "range": null },
+      "args": { "resource": "/Videos/abc123/stream", "ticket": "abc.def", "range": null }
+    },
+    {
+      "name": "tunnel_response_head_partial_content",
+      "kind": "tunnel_response_head",
+      "exact": true,
+      "wire": "{\"status\":206,\"headers\":[[\"content-type\",\"video/mp4\"],[\"content-range\",\"bytes 0-1023/2048\"]]}",
+      "value": { "status": 206, "headers": [["content-type", "video/mp4"], ["content-range", "bytes 0-1023/2048"]] }
+    },
+    {
+      "name": "tunnel_response_head_unauthorized_no_headers",
+      "kind": "tunnel_response_head",
+      "exact": true,
+      "wire": "{\"status\":401,\"headers\":[]}",
+      "value": { "status": 401, "headers": [] }
+    },
+    {
+      "name": "tunnel_end_sentinel",
+      "kind": "tunnel_end",
+      "exact": true,
+      "wire": "end",
+      "value": "end"
+    },
+    {
+      "name": "signal_envelope_offer",
+      "kind": "signal_envelope",
+      "exact": true,
+      "wire": "{\"session_id\":\"sess-1\",\"from_device_id\":\"dev-a\",\"to_device_id\":\"dev-b\",\"signal\":{\"kind\":\"Offer\",\"sdp\":\"v=0\"}}",
+      "value": {
+        "session_id": "sess-1", "from_device_id": "dev-a", "to_device_id": "dev-b",
+        "signal": { "kind": "Offer", "sdp": "v=0" }
+      }
+    },
+    {
+      "name": "signal_envelope_ice_candidate",
+      "kind": "signal_envelope",
+      "exact": true,
+      "wire": "{\"session_id\":\"sess-1\",\"from_device_id\":\"dev-b\",\"to_device_id\":\"dev-a\",\"signal\":{\"candidate\":\"candidate:1 1 UDP 2122252543 192.168.1.5 50000 typ host\",\"kind\":\"IceCandidate\",\"sdp_mid\":\"0\",\"sdp_mline_index\":0,\"username_fragment\":null}}",
+      "value": {
+        "session_id": "sess-1", "from_device_id": "dev-b", "to_device_id": "dev-a",
+        "signal": {
+          "kind": "IceCandidate",
+          "candidate": "candidate:1 1 UDP 2122252543 192.168.1.5 50000 typ host",
+          "sdp_mid": "0", "sdp_mline_index": 0, "username_fragment": null
+        }
+      }
+    },
+    {
+      "name": "reply_envelope_value",
+      "kind": "reply_envelope",
+      "exact": false,
+      "wire": "{\"from_device_id\":\"gw-device\",\"request_id\":\"req-1\",\"result\":{\"kind\":\"value\",\"value\":{\"ticket\":\"abc.def\"}},\"to_device_id\":\"courier-device\"}",
+      "value": {
+        "request_id": "req-1", "from_device_id": "gw-device", "to_device_id": "courier-device",
+        "result": { "kind": "value", "value": { "ticket": "abc.def" } }
+      }
+    },
+    {
+      "name": "reply_envelope_error_without_request_id",
+      "kind": "reply_envelope",
+      "exact": false,
+      "wire": "{\"from_device_id\":\"gw-device\",\"request_id\":null,\"result\":{\"kind\":\"error\",\"message\":\"denied\"},\"to_device_id\":\"courier-device\"}",
+      "value": {
+        "request_id": null, "from_device_id": "gw-device", "to_device_id": "courier-device",
+        "result": { "kind": "error", "message": "denied" }
+      }
+    },
+    {
+      "name": "topics",
+      "kind": "topics",
+      "exact": true,
+      "value": {
+        "account": "acct-1", "device": "dev-2",
+        "broadcast": "account/acct-1/broadcast",
+        "device_topic": "account/acct-1/device/dev-2"
+      }
+    },
+    {
+      "name": "payload_types",
+      "kind": "payload_types",
+      "exact": true,
+      "value": {
+        "signal": "signal",
+        "invoke": "qr.view/invoke",
+        "invoke_result": "qr.view/invoke-result",
+        "view": "qr.view/view",
+        "view_result": "qr.view/view-result"
+      }
+    }
+  ]
+}
