@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Folded `slash-builder/stream-kit` (head `4291a0b`, full history) into `stream/`: the pure serde crate `slashbuilder-stream-kit` with the
+  tunnel framing, the signal and reply envelopes, topic builders and the wire golden vectors. It stays a separate Cargo package (own
+  lock, `serde` + `serde_json` only); the root crate does not depend on it, so this crate's dependency graph and API are unchanged. The
+  package `repository` field now points here; the folded repo's `.github/workflows` were dropped. Kit consolidation fold 2.
+
 ### Added
 
 - **`dart/fabric_kit_dart`: a pure-Dart package with the session facade

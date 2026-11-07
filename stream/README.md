@@ -1,4 +1,9 @@
-# Stream Kit (provisional name)
+# Stream Kit (provisional name; now `stream/` inside Fabric Kit)
+
+> Folded into `slash-builder/fabric-kit` on 2026-11-07 (kit consolidation). This directory is the old
+> `slash-builder/stream-kit` repository with its history. It stays a separate Cargo package (own `Cargo.lock`,
+> `serde` and `serde_json` only); the Fabric Kit crate at the repository root does not depend on it.
+> Build and test it with `cd stream && cargo test --locked`.
 
 The wire shapes two programs must agree on when a household service (today: Jellyfin) is streamed to a
 device through a gateway. Defined once, with golden vectors that every consumer runs against its own code.
