@@ -1,0 +1,114 @@
+# CI for fabric-kit (PRIVATE Kit), on GitHub-hosted runners (ubuntu-latest).
+# Standard: context/rust-and-crates-io-standard.md; the Rust jobs follow context/templates/rust-kit/.github/workflows/ci.yml.
+#
+# What runs here: the `stream/` crate (slashbuilder-stream-kit) and the Dart package fabric_kit_dart.
+# What does NOT run here: the ROOT crate and `examples/agent`. The root crate depends on `message-kit` from the private
+# `lockamy` Nexus registry, which sits on the home network and cannot be reached from a GitHub-hosted runner. The root crate
+# stays on Jenkins (Jenkinsfile, Jenkinsfile.qa) until message-kit is on crates.io; then add it to the `rust`, `msrv` and
+# `deny` matrices below. `examples/agent` is a demo Flutter app with a native build and is out of scope for this pass.
+#
+# No secret is needed by any job in this file (every dependency is on crates.io or pub.dev).
+#
+# Not here, on purpose: no publish step and no release workflow (DJ, 2026-11-06: publishing is gated behind an explicit
+# release trigger, QR-39). The template release.yml is added when a Kit actually goes public.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main, "spike/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read           # least privilege; no job needs more
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: rust fmt, clippy, test (${{ matrix.crate }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [stream]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ${{ matrix.crate }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --all-features --locked
+
+  msrv:
+    name: msrv (${{ matrix.crate }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [stream]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: echo "version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import sys,json; print(json.load(sys.stdin)["packages"][0]["rust_version"])')" >> "$GITHUB_OUTPUT"
+      - run: rustup toolchain install "${{ steps.msrv.outputs.version }}" --profile minimal
+      - run: cargo +${{ steps.msrv.outputs.version }} check --all-features --locked
+
+  deny:
+    name: cargo-deny (${{ matrix.crate }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [stream]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-deny
+      - run: cargo deny check          # advisories, licenses, bans, sources (deny.toml)
+
+  dart:
+    name: dart (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [dart/fabric_kit_dart]
+    defaults:
+      run:
+        working-directory: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
+        with:
+          sdk: "3.11.5"   # the Dart inside Flutter 3.41.9, the version the Kits were developed against
+      - run: dart pub get
+      - run: dart format --output=none --set-exit-if-changed .
+      - run: dart analyze --fatal-infos
+      - run: dart test
