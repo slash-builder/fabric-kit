@@ -55,7 +55,8 @@ void main() {
       }
     }
     // And every listed key was actually used for a secret.
-    expect({for (final w in store.written) w.key}.containsAll(kFabricSecretKeys),
+    expect(
+        {for (final w in store.written) w.key}.containsAll(kFabricSecretKeys),
         isTrue);
   });
 
