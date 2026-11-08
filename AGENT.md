@@ -198,7 +198,9 @@ implemented (`pub` to Nexus dart-hosted, etc.).
 - [ ] Implement family-graph client (consumes Identity Kit).
 - [~] Dart bindings via `flutter_rust_bridge`: first surface shipped with the
       v0 agent (`examples/agent/rust`, QR-8/9 — connect, publish, subscribe,
-      wire-log). A reusable published Dart package waits on QR-20 Courier.
+      wire-log). `dart/fabric_kit_dart` holds the pure-Dart session facade over a
+      `FabricBridge` the host implements (spike, local only, not published);
+      the generated bindings stay in the host app.
 
 ---
 

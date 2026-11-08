@@ -8,7 +8,59 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Folded `slash-builder/stream-kit` (head `4291a0b`, full history) into `stream/`: the pure serde crate `slashbuilder-stream-kit` with the
+  tunnel framing, the signal and reply envelopes, topic builders and the wire golden vectors. It stays a separate Cargo package (own
+  lock, `serde` + `serde_json` only); the root crate does not depend on it, so this crate's dependency graph and API are unchanged. The
+  package `repository` field now points here; the folded repo's `.github/workflows` were dropped. Kit consolidation fold 2.
+
 ### Added
+
+- **`dart/fabric_kit_dart`: a pure-Dart package with the session facade
+  (`FabricSession`) and the E1 key helpers, mount-frame store, gateway host
+  registry, view helpers and a test kit.** It sits on a `FabricBridge` /
+  `FabricLink` interface the host implements over its own flutter_rust_bridge
+  bindings, so the generated bindings stay in each host app. Carved from
+  Courier's `lib/state.dart` and `lib/services`/`lib/src` (spike, local only,
+  `publish_to: none`). No Rust change; the golden vectors are untouched.
+- **`docs/E1_*.md`: the four E1 guides moved from Courier** (device schema,
+  encryption mock, FRB integration, implementation).
+- **`FabricClient::subscribe_shared` / `SharedSubscription` (new
+  `shared_subscription` module): one hub subscription per topic per
+  connection, fanned out locally.** The hub counts every accepted `TSubscribe`
+  against a 50-per-connection cap (`SUBSCRIBE_RATE_LIMITED`, `ErrorCode` 24,
+  re-exported as `fabric_kit::SUBSCRIBE_RATE_LIMITED`) and never gives a slot
+  back (`TUnsubscribe` is in the schema but the hub does not handle it), so an
+  application calling `subscribe` per screen/poll/request exhausts its
+  connection. `subscribe_shared` sends at most one `TSubscribe` per topic and
+  gives each caller its own `SharedSubscription` (`next()`, `topic()`,
+  `decrypt_if_sealed()`). Failure handling moved here from Courier's
+  `topic_share.rs`: a code-24 or lost answer is remembered for 30 s
+  (returned as the same `FabricError::Hub { code: 24, .. }` / `Timeout`), the
+  `TSubscribe` runs in a detached task so a late answer is never re-sent,
+  other errors pass through uncached. Purely additive: `subscribe` is
+  unchanged, and the wire is unchanged (the one `TSubscribe` is byte-identical
+  to `tests/golden/t_subscribe.bin`; pinned in `tests/shared_subscribe.rs`).
+  Dropping a `SharedSubscription` sends nothing and keeps the topic subscribed
+  until the connection ends. Semantics are in the module docs.
+  A listener that falls more than `FANOUT_CAPACITY` behind is told:
+  `SharedSubscription::next()` returns `Option<Result<Delivery, Lagged>>`, and
+  `Lagged(n)` reports the number of deliveries missed so the caller can
+  resynchronise (security review 15, F1). Never released, so not a breaking
+  change to a published API.
+  `subscribe_shared` keeps a local budget below the hub's 50-slot cap:
+  `SHARED_SLOT_BUDGET` (40) distinct topics, the session's own broadcast and
+  device topics exempt, a refusal is `FabricError::Hub { code: 24 }` and the
+  hub is not asked; the table holds at most `MAX_SHARED_TABLE_ENTRIES` (256)
+  entries and drops expired cooldowns (security review 15, F2). Do not pass
+  topics built from remote data.
+  The `TSubscribe` task is bounded too: a link that has not answered after
+  twice `SUBSCRIBE_TIMEOUT` is recorded as a lost answer and cooled down, a
+  dead task takes its `Pending` entry with it, so a hung subscribe can no
+  longer fail a topic for ever (security review 15, F3). In `Core`, queuing a
+  request now shares the `REQUEST_TIMEOUT` deadline with waiting for the
+  reply, so a stalled writer cannot hang a request.
 
 - **§6.5 inner `payload_type` marker for sealed frames (Q3/D4,
   messaging-architect ruling, 2026-09-06) —

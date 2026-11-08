@@ -1,0 +1,32 @@
+[package]
+name = "slashbuilder-stream-kit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Wire shapes for streaming a household service to a device: the ticket-gated HTTP tunnel framing carried over a WebRTC data channel, the signal envelope and addressed-reply envelope that ride the Hearth fabric around it, and the topic and payload_type names. Pure serde, no I/O."
+license = "Apache-2.0"
+repository = "https://github.com/slash-builder/fabric-kit"
+readme = "README.md"
+keywords = ["quickring", "webrtc", "streaming", "wire-format", "kit"]
+categories = ["network-programming", "encoding"]
+include = ["src/", "vectors/", "tests/", "README.md", "LICENSE", "CHANGELOG.md", "Cargo.toml"]
+
+# Provisional name (the Kit is not in context/kits.yaml; brand-architect to
+# rule). The lib keeps the short name so `use stream_kit::...` survives a rename.
+[lib]
+name = "stream_kit"
+path = "src/lib.rs"
+
+# Two dependencies on purpose: this crate is linked into Courier's
+# flutter_rust_bridge library and into the gateway, so it must not pull in
+# webrtc, axum, tokio or fabric-kit.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+# Standalone: do not join an enclosing workspace.
+[workspace]

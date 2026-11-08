@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::error::FabricError;
 use crate::pairing::DeviceKeypair;
+use crate::shared_subscription::{CoreLink, SharedSubscription, SharedTopics};
 use crate::transport::{self, TransportRx, TransportTx};
 // QR-220: the wire types come from message-kit now — this crate no longer
 // generates its own copy of `quickring.v1`. `messages` is message-kit's
@@ -31,7 +32,7 @@ use message_kit::{decode, encode, Body, Envelope, MAX_ENVELOPE_BYTES};
 
 /// The protocol version this client speaks.
 pub const PROTOCOL_VERSION: &str = "quickring.v1";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Session facts returned by the hub at Hello.
@@ -198,34 +199,49 @@ impl Subscription {
         delivery: Delivery,
         content_key: &crate::sealing::SymmetricKey,
     ) -> Result<Delivery, FabricError> {
-        // P22: Check if this is a sealed frame (sentinel payload_type)
-        if delivery.payload_type.as_deref() != Some("qr.seal/box") {
-            // Not encrypted; return as-is
-            return Ok(delivery);
-        }
-
-        // E1: Decrypt using payload framing, recovering the §6.5 inner
-        // payload_type when the sender set one.
-        let decoded = crate::payload::decode_frame_with_payload_type(
-            &delivery.payload,
-            content_key,
-            &self.topic,
-            &delivery.sender_device_id,
-        )?;
-
-        // Return a new Delivery with the plaintext payload and the REAL
-        // inner payload_type, if any -- falling back to the outer
-        // "qr.seal/box" sentinel for a legacy frame that set none, so a
-        // caller can still tell "this was sealed" even without an inner
-        // marker.
-        Ok(Delivery {
-            payload: decoded.plaintext,
-            payload_type: decoded
-                .payload_type
-                .or_else(|| Some("qr.seal/box".to_string())),
-            ..delivery
-        })
+        decrypt_delivery_if_sealed(&self.topic, delivery, content_key)
     }
+
+    /// The raw delivery channel, for [`crate::shared_subscription`]'s pump.
+    pub(crate) fn into_receiver(self) -> mpsc::Receiver<Delivery> {
+        self.rx
+    }
+}
+
+/// The body of [`Subscription::decrypt_if_sealed`], shared with
+/// [`crate::SharedSubscription::decrypt_if_sealed`] (moved, not changed).
+pub(crate) fn decrypt_delivery_if_sealed(
+    topic: &str,
+    delivery: Delivery,
+    content_key: &crate::sealing::SymmetricKey,
+) -> Result<Delivery, FabricError> {
+    // P22: Check if this is a sealed frame (sentinel payload_type)
+    if delivery.payload_type.as_deref() != Some("qr.seal/box") {
+        // Not encrypted; return as-is
+        return Ok(delivery);
+    }
+
+    // E1: Decrypt using payload framing, recovering the §6.5 inner
+    // payload_type when the sender set one.
+    let decoded = crate::payload::decode_frame_with_payload_type(
+        &delivery.payload,
+        content_key,
+        topic,
+        &delivery.sender_device_id,
+    )?;
+
+    // Return a new Delivery with the plaintext payload and the REAL
+    // inner payload_type, if any -- falling back to the outer
+    // "qr.seal/box" sentinel for a legacy frame that set none, so a
+    // caller can still tell "this was sealed" even without an inner
+    // marker.
+    Ok(Delivery {
+        payload: decoded.plaintext,
+        payload_type: decoded
+            .payload_type
+            .or_else(|| Some("qr.seal/box".to_string())),
+        ..delivery
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -705,7 +721,7 @@ impl Shared {
 }
 
 #[derive(Clone)]
-struct Core {
+pub(crate) struct Core {
     out_tx: mpsc::Sender<Envelope>,
     shared: Arc<Shared>,
     next_tag: Arc<AtomicU32>,
@@ -745,16 +761,31 @@ impl Core {
             tag,
             body: Some(body),
         };
-        if self.out_tx.send(env).await.is_err() {
-            self.shared
-                .pending
-                .lock()
-                .expect("pending lock")
-                .remove(&tag);
-            return Err(FabricError::NotConnected);
+        // One deadline covers queuing the frame and waiting for the reply: a
+        // stalled writer (the out queue full) must not hang the request for
+        // ever just because the send happens before the timer starts.
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        match tokio::time::timeout_at(deadline, self.out_tx.send(env)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.shared
+                    .pending
+                    .lock()
+                    .expect("pending lock")
+                    .remove(&tag);
+                return Err(FabricError::NotConnected);
+            }
+            Err(_) => {
+                self.shared
+                    .pending
+                    .lock()
+                    .expect("pending lock")
+                    .remove(&tag);
+                return Err(FabricError::Timeout);
+            }
         }
 
-        match tokio::time::timeout(REQUEST_TIMEOUT, reply_rx).await {
+        match tokio::time::timeout_at(deadline, reply_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(FabricError::NotConnected), // read task ended
             Err(_) => {
@@ -764,6 +795,68 @@ impl Core {
                     .expect("pending lock")
                     .remove(&tag);
                 Err(FabricError::Timeout)
+            }
+        }
+    }
+}
+
+impl Core {
+    /// Send one `TSubscribe` and wire up its delivery channel
+    /// ([`FabricClient::subscribe`]'s body; on `Core` so the shared-topic
+    /// table can drive it from a detached task).
+    pub(crate) async fn subscribe(&self, topic: &str) -> Result<Subscription, FabricError> {
+        let (delivery_tx, delivery_rx) = mpsc::channel(32);
+
+        // Register the delivery channel under the request tag BEFORE sending,
+        // so the read task can wire it up the instant RSubscribe arrives — no
+        // window where an early DDeliver finds no subscription.
+        let tag = self.alloc_tag();
+        self.shared
+            .pending_subs
+            .lock()
+            .expect("pending_subs lock")
+            .insert(tag, delivery_tx);
+
+        let result = self
+            .request_tagged(
+                tag,
+                // QR-134: a subscription is ALWAYS forward-only. `since_ms`
+                // (field 2) is `reserved` in the canonical schema — catch-up
+                // across a gap is `TCatchUp`'s job and `TCatchUp`'s alone,
+                // one catch-up path rather than two. This crate's stale
+                // vendored copy still declared the field and passed `None`
+                // here, so it was never encoded: dropping it is a zero-byte
+                // change, pinned by `t_subscribe_encodes_no_since_ms_field`
+                // in tests/golden_vectors.rs.
+                Body::TSubscribe(v1::TSubscribe {
+                    topic: topic.to_string(),
+                }),
+            )
+            .await;
+
+        match result {
+            Ok(Body::RSubscribe(r)) => Ok(Subscription {
+                subscription_id: r.subscription_id,
+                topic: r.topic,
+                rx: delivery_rx,
+            }),
+            Ok(other) => {
+                self.shared
+                    .pending_subs
+                    .lock()
+                    .expect("pending_subs lock")
+                    .remove(&tag);
+                Err(FabricError::Protocol(format!(
+                    "expected RSubscribe, got {other:?}"
+                )))
+            }
+            Err(e) => {
+                self.shared
+                    .pending_subs
+                    .lock()
+                    .expect("pending_subs lock")
+                    .remove(&tag);
+                Err(e)
             }
         }
     }
@@ -864,6 +957,8 @@ fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn Transpo
 pub struct FabricClient {
     core: Core,
     session: SessionInfo,
+    /// `subscribe_shared`'s per-connection topic table.
+    shared_topics: Arc<SharedTopics<CoreLink>>,
 }
 
 impl FabricClient {
@@ -1021,7 +1116,16 @@ impl FabricClient {
             }
         });
 
-        Ok(Self { core, session })
+        let shared_topics = SharedTopics::for_session(
+            Arc::new(CoreLink(core.clone())),
+            &session.account_id,
+            &session.device_id,
+        );
+        Ok(Self {
+            core,
+            session,
+            shared_topics,
+        })
     }
 
     /// Facts about this session (account, other devices' presence at Hello).
@@ -1330,65 +1434,25 @@ impl FabricClient {
     }
 
     /// Subscribe to a topic; returns a stream of [`Delivery`]s.
+    ///
+    /// Every call sends a `TSubscribe`, and the hub never gives a
+    /// subscription slot back (50 per connection). An application that
+    /// subscribes repeatedly should use [`Self::subscribe_shared`], which
+    /// sends at most one per topic.
     pub async fn subscribe(&self, topic: &str) -> Result<Subscription, FabricError> {
-        let (delivery_tx, delivery_rx) = mpsc::channel(32);
+        self.core.subscribe(topic).await
+    }
 
-        // Register the delivery channel under the request tag BEFORE sending,
-        // so the read task can wire it up the instant RSubscribe arrives — no
-        // window where an early DDeliver finds no subscription.
-        let tag = self.core.alloc_tag();
-        self.core
-            .shared
-            .pending_subs
-            .lock()
-            .expect("pending_subs lock")
-            .insert(tag, delivery_tx);
-
-        let result = self
-            .core
-            .request_tagged(
-                tag,
-                // QR-134: a subscription is ALWAYS forward-only. `since_ms`
-                // (field 2) is `reserved` in the canonical schema — catch-up
-                // across a gap is `TCatchUp`'s job and `TCatchUp`'s alone,
-                // one catch-up path rather than two. This crate's stale
-                // vendored copy still declared the field and passed `None`
-                // here, so it was never encoded: dropping it is a zero-byte
-                // change, pinned by `t_subscribe_encodes_no_since_ms_field`
-                // in tests/golden_vectors.rs.
-                Body::TSubscribe(v1::TSubscribe {
-                    topic: topic.to_string(),
-                }),
-            )
-            .await;
-
-        match result {
-            Ok(Body::RSubscribe(r)) => Ok(Subscription {
-                subscription_id: r.subscription_id,
-                topic: r.topic,
-                rx: delivery_rx,
-            }),
-            Ok(other) => {
-                self.core
-                    .shared
-                    .pending_subs
-                    .lock()
-                    .expect("pending_subs lock")
-                    .remove(&tag);
-                Err(FabricError::Protocol(format!(
-                    "expected RSubscribe, got {other:?}"
-                )))
-            }
-            Err(e) => {
-                self.core
-                    .shared
-                    .pending_subs
-                    .lock()
-                    .expect("pending_subs lock")
-                    .remove(&tag);
-                Err(e)
-            }
-        }
+    /// Subscribe to a topic, sharing one hub subscription per topic across
+    /// every caller on this connection. See [`crate::shared_subscription`]
+    /// for the full semantics (ordering, join point, drop, failure caching).
+    ///
+    /// The wire behaviour is that of [`Self::subscribe`] — the same
+    /// `TSubscribe`, at most once per topic per connection — so this
+    /// protects the hub's 50-subscription connection limit however often it
+    /// is called.
+    pub async fn subscribe_shared(&self, topic: &str) -> Result<SharedSubscription, FabricError> {
+        self.shared_topics.listen(topic).await
     }
 
     /// Fetch and verify roster entries — D3, `quickring.me:

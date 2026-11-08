@@ -61,6 +61,24 @@ let token = client.pairing().mint(PAIRING_TOKEN_TTL_SECONDS).await?;
 | **Family graph**| Fetch family membership + presence; identity-keyed.                 |
 | **Pairing**     | Mint, parse, validate, expire short-lived pairing tokens (60s TTL). |
 
+## Stream wire shapes (`stream/`)
+
+The wire shapes for streaming a household service (today Jellyfin) to a device through a gateway now live here, in the
+subdirectory `stream/`: the pure serde crate `slashbuilder-stream-kit` (lib name `stream_kit`), with the ticket-gated HTTP
+tunnel framing carried over Hearth's WebRTC data channel, the signal and reply envelopes, the topic builders, and the golden
+vectors `stream/vectors/wire-v0.json` (11 vectors) that both Courier and the gateway run against their own code.
+
+- **Why here:** both consumers (Courier and the gateway's `qr-stream-bridge`) are Fabric consumers, the framing rides Fabric's data
+  channel, and a wire format is a module of a Kit, not a Kit (kit consolidation, wiki `30-kit-consolidation.md`).
+- **Came from:** `slash-builder/stream-kit` (head `4291a0b`, history kept under `stream/`). That repo is archived once its dependents
+  (Courier, the gateway) are repointed.
+- **Stays a separate package on purpose:** it is linked into Courier's `flutter_rust_bridge` library and into the gateway, so it must not
+  pull in `tokio`, `webrtc`, `axum` or this crate. The root `fabric-kit` crate does **not** depend on it (it does not need it today), and
+  `cargo package` excludes `stream/`. The `fabric` module inside it (signal envelope, topic builders) is the staging area for the move
+  of those builders into the root crate, which is a separate, API-visible step.
+- Its CI files were not carried over (GitHub only reads the repository root); a path-filtered job for `stream/` is a CI task for
+  devops-engineer.
+
 ## Audience
 
 Anyone building on Quickring — first-party products
@@ -74,7 +92,9 @@ The crate ships a Rust core. Bindings to other languages land as
 demand surfaces:
 
 - **Dart** via `flutter_rust_bridge` (when the first Flutter consumer
-  is ready).
+  is ready). The host app owns the generated bindings; `dart/fabric_kit_dart`
+  is the pure-Dart session facade on top of a `FabricBridge` interface the
+  host implements (spike, not published).
 - **Swift / Kotlin** via `uniffi` (if direct-native iOS / Android need
   surfaces).
 - **C ABI** via `cbindgen` (for arbitrary-language consumers).
