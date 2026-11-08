@@ -58,6 +58,14 @@ pub struct SignalEnvelope {
     /// A `fabric_kit::webrtc::SignalMessage` (`{"kind":"Offer"|"Answer"|
     /// "IceCandidate",...}`), kept opaque so a relay need not link webrtc.
     pub signal: Value,
+    /// Tunnel capability (see [`crate::channel`]): on an `Offer`, the highest
+    /// tunnel version the offerer supports; on an `Answer`, the version the
+    /// answerer agreed to. Absent on the wire for a peer that predates the
+    /// capability, and never written as `0`, so an old peer's envelopes are
+    /// byte-identical to what they always were and a new one's parse in an
+    /// old peer (serde ignores the unknown key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_v: Option<u8>,
 }
 
 impl SignalEnvelope {
@@ -133,6 +141,7 @@ mod tests {
             from_device_id: "dev-remote".into(),
             to_device_id: "dev-me".into(),
             signal: json!({"kind": "Answer", "sdp": "v=0"}),
+            tunnel_v: None,
         };
         assert!(env.is_for("dev-me", "sess-1"));
         assert!(!env.is_for("dev-other", "sess-1"));

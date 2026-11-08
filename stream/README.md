@@ -17,11 +17,17 @@ Status: `alpha`. Extracted 2026-11-04 from two private duplicates that each clai
 - `stream_kit::fabric` (staging module, see below): `SignalEnvelope` (WebRTC signaling around an opaque
   Fabric Kit `SignalMessage`), `ReplyEnvelope` (the addressed `qr.view/*` reply), the `account/<id>/broadcast`
   and `account/<id>/device/<id>` topic builders, and the `payload_type` strings.
-- `vectors/wire-v0.json`: the golden vectors. Changing one is a wire change.
+- `stream_kit::channel`: which data channel carries the tunnel (`hearth-media` lossy = version 0,
+  `tunnel-data` reliable = version 1) and how two ends agree on it, with a logged fallback for an old peer
+  (QR-276). The labels are the same strings as Fabric Kit's `webrtc::DATA_CHANNEL_LABEL` /
+  `TUNNEL_DATA_CHANNEL_LABEL`; each consumer asserts the equality in its own tests (this crate has no
+  Fabric Kit dependency).
+- `vectors/wire-v0.json` (the original wire, still what an old peer speaks) and `vectors/wire-v1.json` (the
+  negotiation). Changing one is a wire change.
 
 ## What it refuses
 
-- WebRTC itself, the data-channel labels and `SignalMessage`: Fabric Kit owns them.
+- WebRTC itself and `SignalMessage`: Fabric Kit owns them (the channel labels are mirrored in `channel`, see above).
 - The gateway op grammar (`walk`/`read`/`invoke`, `Response`): `qr-proto` owns it and it stays gateway-local.
 - Tickets (mint and verify), HTTP proxying, any I/O, any async runtime. Two dependencies: `serde`, `serde_json`.
 

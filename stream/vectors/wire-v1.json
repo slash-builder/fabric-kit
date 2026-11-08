@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "about": "Golden vectors for the tunnel-channel negotiation (QR-276). wire-v0.json is unchanged and must keep passing: it is what an OLD peer (no tunnel_v) sends and understands. Every consumer (qr-stream-bridge, qr-gateway, quickring/courier) runs these against its OWN production code path. 'wire' is exact text when exact is true; otherwise compare parsed JSON. A tunnel version of 0 (the lossy hearth-media channel) is never written on the wire: absent means 0.",
+  "channels": {
+    "legacy":   { "version": 0, "label": "hearth-media" },
+    "reliable": { "version": 1, "label": "tunnel-data" },
+    "answer_cap_key": "tunnel_v"
+  },
+  "cases": [
+    {
+      "name": "offer_envelope_asks_for_reliable",
+      "kind": "signal_envelope",
+      "exact": true,
+      "wire": "{\"session_id\":\"sess-1\",\"from_device_id\":\"dev-a\",\"to_device_id\":\"dev-b\",\"signal\":{\"kind\":\"Offer\",\"sdp\":\"v=0\"},\"tunnel_v\":1}",
+      "tunnel_v": 1
+    },
+    {
+      "name": "answer_envelope_agrees_reliable",
+      "kind": "signal_envelope",
+      "exact": true,
+      "wire": "{\"session_id\":\"sess-1\",\"from_device_id\":\"dev-b\",\"to_device_id\":\"dev-a\",\"signal\":{\"kind\":\"Answer\",\"sdp\":\"v=0\"},\"tunnel_v\":1}",
+      "tunnel_v": 1
+    },
+    {
+      "name": "answer_envelope_from_an_old_gateway",
+      "kind": "signal_envelope",
+      "exact": true,
+      "wire": "{\"session_id\":\"sess-1\",\"from_device_id\":\"dev-b\",\"to_device_id\":\"dev-a\",\"signal\":{\"kind\":\"Answer\",\"sdp\":\"v=0\"}}",
+      "tunnel_v": null
+    },
+    {
+      "name": "negotiate",
+      "kind": "negotiate",
+      "rows": [
+        { "offered": 1,    "supported": 1, "version": 1 },
+        { "offered": null, "supported": 1, "version": 0 },
+        { "offered": 1,    "supported": 0, "version": 0 },
+        { "offered": 7,    "supported": 1, "version": 1 },
+        { "offered": 0,    "supported": 1, "version": 0 }
+      ]
+    },
+    {
+      "name": "choose_from_answer",
+      "kind": "choose_from_answer",
+      "rows": [
+        { "wanted": 1, "advertised": 1,    "label": "tunnel-data",  "fallback": false },
+        { "wanted": 1, "advertised": null, "label": "hearth-media", "fallback": true },
+        { "wanted": 1, "advertised": 0,    "label": "hearth-media", "fallback": true },
+        { "wanted": 1, "advertised": 9,    "label": "tunnel-data",  "fallback": false },
+        { "wanted": 0, "advertised": 1,    "label": "hearth-media", "fallback": false },
+        { "wanted": 0, "advertised": null, "label": "hearth-media", "fallback": false }
+      ]
+    },
+    {
+      "name": "relay_outbound",
+      "kind": "relay_outbound",
+      "rows": [
+        { "offered": 1,    "line": { "kind": "Answer", "sdp": "v=0", "tunnel_v": 1 }, "signal": { "kind": "Answer", "sdp": "v=0" }, "tunnel_v": 1 },
+        { "offered": null, "line": { "kind": "Answer", "sdp": "v=0", "tunnel_v": 1 }, "signal": { "kind": "Answer", "sdp": "v=0" }, "tunnel_v": null },
+        { "offered": 1,    "line": { "kind": "Answer", "sdp": "v=0" },                "signal": { "kind": "Answer", "sdp": "v=0" }, "tunnel_v": null },
+        { "offered": 1,    "line": { "kind": "IceCandidate", "candidate": "c" },      "signal": { "kind": "IceCandidate", "candidate": "c" }, "tunnel_v": null }
+      ]
+    }
+  ]
+}

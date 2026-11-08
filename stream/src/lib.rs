@@ -12,6 +12,7 @@
 //!
 //! - [`tunnel`]: the framing `qr-stream-bridge::tunnel` speaks over a WebRTC
 //!   data channel, as seen from both ends.
+//! - [`channel`]: the data-channel labels, tunnel versions and negotiation.
 //! - [`fabric`]: the envelopes and names that ride the Hearth fabric around a
 //!   stream session or a remote view: [`fabric::SignalEnvelope`],
 //!   [`fabric::ReplyEnvelope`], the topic builders and the `payload_type`
@@ -32,17 +33,25 @@
 //!
 //! # Which data channel carries the tunnel
 //!
-//! Not encoded here, but part of the contract: both ends must hand the
-//! tunnel the same `fabric-kit` data channel. The reliable `tunnel-data`
-//! channel is `PeerSession::tunnel_data_channel()`; the lossy `hearth-media`
-//! one is `PeerSession::data_channel()`. Today both ends use the lossy one
-//! (see the review note in the change that introduced this crate).
+//! Both ends must hand the tunnel the same `fabric-kit` data channel: the
+//! reliable `tunnel-data` one is `PeerSession::tunnel_data_channel()`, the
+//! lossy `hearth-media` one `PeerSession::data_channel()`. [`channel`] defines
+//! the labels, the version numbers and the negotiation that makes the two ends
+//! agree, with a fallback to the lossy channel for a peer that predates it
+//! (QR-276). The version rides in [`fabric::SignalEnvelope::tunnel_v`].
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod channel;
 pub mod fabric;
 pub mod tunnel;
+
+/// The version-1 golden vectors (QR-276): the tunnel capability on the signal
+/// envelope, the channel table, and the negotiation matrices. `wire-v0.json`
+/// stays byte-for-byte what it was and must keep passing, which is the proof
+/// that an old peer is still understood.
+pub const GOLDEN_VECTORS_V1: &str = include_str!("../vectors/wire-v1.json");
 
 /// The golden vectors both repositories must reproduce, as JSON text.
 ///

@@ -192,6 +192,99 @@ impl TunnelResponseHead {
     }
 }
 
+/// A response body that does not match its head's `Content-Length`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BodyMismatch {
+    /// The body ended (or the sentinel arrived) before `expected` bytes did.
+    /// What a dropped chunk looks like on the lossy channel.
+    Short {
+        /// The head's `Content-Length`.
+        expected: u64,
+        /// Bytes that actually arrived.
+        got: u64,
+    },
+    /// More than `expected` bytes arrived.
+    Long {
+        /// The head's `Content-Length`.
+        expected: u64,
+        /// Bytes received so far (already past `expected`).
+        got: u64,
+    },
+}
+
+impl std::fmt::Display for BodyMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Short { expected, got } => {
+                write!(
+                    f,
+                    "body ended after {got} of {expected} bytes (chunks lost?)"
+                )
+            }
+            Self::Long { expected, got } => {
+                write!(f, "body is at {got} bytes, head said {expected}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BodyMismatch {}
+
+/// Accounts the body chunks of one response against the head's
+/// `Content-Length`, so a receiver notices a body that lost chunks instead of
+/// treating the [`END`] sentinel as proof of a clean transfer.
+///
+/// This is a safety net, not a substitute for the reliable channel. It sees
+/// only the byte count: a dropped chunk is caught, two swapped chunks are not,
+/// and a head without `Content-Length` (and 1xx/204/304 responses) is not
+/// checked at all.
+#[derive(Debug, Clone)]
+pub struct BodyCheck {
+    expected: Option<u64>,
+    seen: u64,
+}
+
+impl BodyCheck {
+    /// Start accounting for the body that follows `head`.
+    pub fn for_head(head: &TunnelResponseHead) -> Self {
+        let bodyless = head.status < 200 || head.status == 204 || head.status == 304;
+        let expected = if bodyless {
+            None
+        } else {
+            head.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        };
+        Self { expected, seen: 0 }
+    }
+
+    /// Count one body chunk. Errors the moment the total passes the declared
+    /// length.
+    pub fn add(&mut self, len: usize) -> Result<(), BodyMismatch> {
+        self.seen = self.seen.saturating_add(len as u64);
+        match self.expected {
+            Some(expected) if self.seen > expected => Err(BodyMismatch::Long {
+                expected,
+                got: self.seen,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// The [`END`] sentinel arrived: was the body complete?
+    pub fn finish(&self) -> Result<(), BodyMismatch> {
+        match self.expected {
+            Some(expected) if self.seen < expected => Err(BodyMismatch::Short {
+                expected,
+                got: self.seen,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +404,58 @@ mod tests {
             TunnelResponseHead::decode_bounded("[]"),
             Err(BoundedDecodeError::Malformed(_))
         ));
+    }
+
+    fn head(status: u16, headers: &[(&str, &str)]) -> TunnelResponseHead {
+        TunnelResponseHead {
+            status,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn body_check_passes_a_complete_body_and_flags_a_short_or_long_one() {
+        let h = head(200, &[("Content-Length", "10")]);
+        let mut ok = BodyCheck::for_head(&h);
+        ok.add(4).unwrap();
+        ok.add(6).unwrap();
+        assert_eq!(ok.finish(), Ok(()));
+
+        let mut short = BodyCheck::for_head(&h);
+        short.add(4).unwrap();
+        assert_eq!(
+            short.finish(),
+            Err(BodyMismatch::Short {
+                expected: 10,
+                got: 4
+            })
+        );
+
+        let mut long = BodyCheck::for_head(&h);
+        long.add(8).unwrap();
+        assert_eq!(
+            long.add(8),
+            Err(BodyMismatch::Long {
+                expected: 10,
+                got: 16
+            })
+        );
+    }
+
+    #[test]
+    fn body_check_is_silent_when_there_is_nothing_to_check() {
+        for h in [
+            head(200, &[]),
+            head(200, &[("content-length", "nope")]),
+            head(304, &[("content-length", "10")]),
+            head(204, &[("content-length", "10")]),
+        ] {
+            let mut c = BodyCheck::for_head(&h);
+            c.add(3).unwrap();
+            assert_eq!(c.finish(), Ok(()), "{h:?}");
+        }
     }
 }

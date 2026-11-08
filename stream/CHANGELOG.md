@@ -5,6 +5,12 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 ## [0.1.0] - unreleased
 
 ### Added
+- QR-276, reliable tunnel channel by negotiation. `channel` module (labels, tunnel versions, `negotiate`,
+  `choose_from_answer`, `relay_outbound`, the `Answer` line key `tunnel_v`); `SignalEnvelope::tunnel_v`
+  (optional, omitted when absent, never `0`); `tunnel::BodyCheck` (Content-Length accounting, so a body that
+  lost chunks is not mistaken for a clean end); vectors `vectors/wire-v1.json`. `wire-v0.json` is unchanged and
+  still passes. **Breaking for struct-literal construction of `SignalEnvelope`** (new field); the wire is
+  backward compatible both ways.
 - `tunnel` module: `TunnelRequest`, `TunnelResponseHead`, `END`, `STREAM_PATH_PREFIX`, moved without wire change
   from `qr-stream-bridge` and Courier's `stream_tunnel.rs`.
 - `fabric` module: `SignalEnvelope`, `ReplyEnvelope`, topic builders, `payload_type` constants.
