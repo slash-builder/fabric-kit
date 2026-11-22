@@ -347,7 +347,7 @@ pipeline {
           environment { CARGO_HOME = '.cargo' }
           steps {
             script {
-              nonBlockingLeg('macos-arm64 (saturn)', 'saturn', NONBLOCKING_LEG_MINUTES) {
+              nonBlockingLeg('macos-arm64 (saturn)', 'darwin && arm64', NONBLOCKING_LEG_MINUTES) {
                 sh 'cargo build --release'
                 sh 'cargo test'
               }
