@@ -917,6 +917,71 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
 }
 
 // ---------------------------------------------------------------------------
+// 5b. Plaintext and verbatim re-delivery.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_plaintext_frame_and_a_verbatim_redelivery_are_dropped() {
+    let _serial = serial_guard().await;
+    if !stack_available().await {
+        return;
+    }
+    let w = setup(2).await;
+    let (a_id, b_id) = (w.members[0].id.clone(), w.members[1].id.clone());
+    let a = &w.members[0];
+    let mut b = Node::start(&w, 1, allow(&[&a_id, &b_id]), Duration::from_secs(10)).await;
+    let (calls, _) = b.echo(&w);
+    let frame = encode(&Envelope {
+        tag: 1,
+        body: Some(t_publish(&b.topic, SVC_ECHO, b"unsealed")),
+    })
+    .expect("encode");
+
+    // (a) The right frame with the right service type, but NOT sealed. The hub
+    // lets a roster device publish it; `decrypt_if_sealed` would pass it
+    // through. The strict open must not.
+    a.client
+        .publish_no_retain(&b.topic, frame.to_vec(), Some(SVC_ECHO.into()))
+        .await
+        .expect("hub accepts");
+    let pb = b.provider.clone();
+    wait_until("the plaintext frame to be counted", move || {
+        pb.stats().dropped_seal == 1
+    })
+    .await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "an unsealed frame never reaches the service"
+    );
+
+    // (b) A sealed frame is served once; the same sealed bytes again are not.
+    let sealed = fabric_kit::payload::encode_frame_with_payload_type(
+        &household_key(),
+        KEY_ID,
+        &b.topic,
+        &a_id,
+        SVC_ECHO,
+        &frame,
+    )
+    .expect("seal");
+    for _ in 0..2 {
+        a.client
+            .publish_no_retain(&b.topic, sealed.clone(), Some("qr.seal/box".into()))
+            .await
+            .expect("hub accepts");
+    }
+    let pb = b.provider.clone();
+    wait_until("the replay to be counted", move || {
+        pb.stats().dropped_replay == 1
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "served exactly once");
+    assert_eq!(b.provider.stats().requests_served, 1);
+    let _ = &mut b;
+}
+
+// ---------------------------------------------------------------------------
 // 6. Death on is_ready = false, and fast failure.
 // ---------------------------------------------------------------------------
 

@@ -266,6 +266,13 @@ pub struct HearthProvider {
     _guard: Arc<TaskGuard>,
 }
 
+/// Whether a delivery stamped `server_time_ms` is inside the window around
+/// `now_ms`. Both directions: a stamp from the future is as suspect as an old
+/// one (a node whose clock is off by more than the window serves nobody).
+fn is_fresh(now_ms: i64, server_time_ms: i64, max_age_ms: i64) -> bool {
+    now_ms.saturating_sub(server_time_ms).abs() <= max_age_ms
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -638,7 +645,7 @@ async fn receive_loop(inner: Arc<Inner>, mut sub: Subscription) {
             continue;
         }
         // 2. Freshness (see ProviderConfig::max_age).
-        if (now_ms() - d.server_time_ms).abs() > inner.max_age_ms {
+        if !is_fresh(now_ms(), d.server_time_ms, inner.max_age_ms) {
             bump(&inner.stats.dropped_stale);
             continue;
         }
@@ -894,6 +901,20 @@ mod tests {
         .unwrap();
         assert!(inspect_outbound(&ping, t).is_err());
         assert!(inspect_outbound(&[0xFF, 0xFF], t).is_err());
+    }
+
+    #[test]
+    fn freshness_is_a_two_sided_window() {
+        let w = 120_000;
+        assert!(is_fresh(1_000_000, 1_000_000, w));
+        assert!(is_fresh(1_000_000, 1_000_000 - w, w));
+        assert!(!is_fresh(1_000_000, 1_000_000 - w - 1, w), "too old");
+        assert!(is_fresh(1_000_000, 1_000_000 + w, w));
+        assert!(
+            !is_fresh(1_000_000, 1_000_000 + w + 1, w),
+            "from the future"
+        );
+        assert!(!is_fresh(i64::MAX, i64::MIN, w), "no overflow panic");
     }
 
     #[test]
