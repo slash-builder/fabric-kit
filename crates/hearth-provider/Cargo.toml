@@ -18,7 +18,6 @@ bytes = "1"
 async-trait = "0.1"
 thiserror = "1.0"
 tracing = "0.1"
-sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }

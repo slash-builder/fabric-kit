@@ -1009,7 +1009,6 @@ dependencies = [
  "fabric-kit",
  "message-kit",
  "redis",
- "sha2",
  "thiserror",
  "tokio",
  "tracing",
