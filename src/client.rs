@@ -11,7 +11,7 @@
 //! subscription streams end.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::error::FabricError;
 use crate::pairing::DeviceKeypair;
+use crate::raw::{RawFrame, StrictOpenError, SESSION_TAG_MIN};
 use crate::transport::{self, TransportRx, TransportTx};
 // QR-220: the wire types come from message-kit now — this crate no longer
 // generates its own copy of `quickring.v1`. `messages` is message-kit's
@@ -225,6 +226,142 @@ impl Subscription {
                 .or_else(|| Some("qr.seal/box".to_string())),
             ..delivery
         })
+    }
+
+    /// Open a sealed delivery, and **refuse anything that is not one**.
+    ///
+    /// [`decrypt_if_sealed`](Self::decrypt_if_sealed) returns an unsealed
+    /// delivery unchanged as `Ok`, which is right for a reader that accepts
+    /// both. It is wrong for a gate: the hub lets *any* device on the account
+    /// publish to a sibling's device topic, so plaintext from a household
+    /// member (or an intruder holding the account token) reaches the topic and
+    /// would pass straight through. This variant is the receive side of the
+    /// "sealed in both directions" rule: it returns `Ok` only for a delivery
+    /// that
+    ///
+    /// 1. carries the `qr.seal/box` outer `payload_type` (else
+    ///    [`StrictOpenError::NotSealed`]),
+    /// 2. opens under `content_key`, bound to this subscription's topic and the
+    ///    hub-stamped `sender_device_id` (else [`StrictOpenError::Decrypt`]), and
+    /// 3. carries a real §6.5 inner `payload_type` (else
+    ///    [`StrictOpenError::NoInnerType`]; unlike `decrypt_if_sealed` there is
+    ///    no fallback to the sentinel).
+    ///
+    /// The returned `Delivery.payload_type` is the inner type. `decrypt_if_sealed`
+    /// is **unchanged** and keeps its pass-through behaviour.
+    ///
+    /// # What a successful open does and does not prove
+    ///
+    /// It proves some holder of the household content key sealed this frame
+    /// for this topic and for the sender id the hub stamped. It does **not**
+    /// prove *which* household device sent it: the hub does not require
+    /// proof-of-possession at Hello, so a paired device can connect under a
+    /// sibling's id and the stamp follows. Sender authentication is a
+    /// separate piece of work.
+    ///
+    // TODO(sender-auth): the sender check plugs in HERE, after the seal opens
+    // and before the plaintext is returned: verify an in-seal signature by
+    // `delivery.sender_device_id` against a roster-verified key (or rely on a
+    // hub that mandates proof-of-possession). Deliberately not done in S1a.
+    // The marker test is `sender_check_plugs_in_at_open_strict` in
+    // tests/live_hearth_sdk_primitives.rs.
+    pub fn open_strict(
+        &self,
+        delivery: Delivery,
+        content_key: &crate::sealing::SymmetricKey,
+    ) -> Result<Delivery, StrictOpenError> {
+        if delivery.payload_type.as_deref() != Some("qr.seal/box") {
+            return Err(StrictOpenError::NotSealed {
+                outer_payload_type: delivery.payload_type,
+            });
+        }
+        let decoded = crate::payload::decode_frame_with_payload_type(
+            &delivery.payload,
+            content_key,
+            &self.topic,
+            &delivery.sender_device_id,
+        )
+        .map_err(StrictOpenError::Decrypt)?;
+        let inner = decoded.payload_type.ok_or(StrictOpenError::NoInnerType)?;
+        Ok(Delivery {
+            payload: decoded.plaintext,
+            payload_type: Some(inner),
+            ..delivery
+        })
+    }
+}
+
+/// One page of `TCatchUp` results.
+#[derive(Debug, Clone)]
+pub struct CatchUp {
+    /// The retained deliveries after `since_ms`, oldest first as the hub
+    /// returns them. Same shape as live deliveries; an `EPHEMERAL` publish is
+    /// never in here.
+    pub deliveries: Vec<Delivery>,
+    /// More matched than `limit` allowed; ask again from the last
+    /// `server_time_ms`.
+    pub has_more: bool,
+    /// The hub's clock when it answered; use it as the next `since_ms`.
+    pub server_time_ms: i64,
+}
+
+fn delivery_from_wire(d: v1::DDeliver) -> Delivery {
+    Delivery {
+        topic: d.topic,
+        message_id: d.message_id,
+        sender_device_id: d.sender_device_id,
+        sender_account_id: d.sender_account_id,
+        server_time_ms: d.server_time_ms,
+        payload: d.payload,
+        payload_type: d.payload_type,
+    }
+}
+
+/// The raw-frame side of a hub session (S1a): write caller-framed
+/// message-kit envelopes to the WebSocket byte for byte, and read the hub's
+/// replies on the caller's tags byte for byte. See [`crate::raw`] for the tag
+/// partition, the send allow-list, and why the Hearth provider carries its
+/// frames *inside a seal* rather than here.
+///
+/// Obtained from [`FabricClient::raw_frames`]; one per session.
+pub struct RawFrameChannel {
+    core: Core,
+    max_frame: usize,
+    rx: mpsc::Receiver<RawFrame>,
+}
+
+impl RawFrameChannel {
+    /// Write `frame` to the hub session exactly as supplied. The frame must be
+    /// an allow-listed request on a raw-range tag
+    /// ([`crate::raw::RAW_SEND_ALLOWED`], [`crate::raw::is_raw_tag`]); anything
+    /// else is refused with [`FabricError::Protocol`] without touching the
+    /// wire. Returns once the frame is queued; the hub's reply arrives on
+    /// [`recv`](Self::recv), and timing out a missing one is the caller's job.
+    ///
+    /// **The hub reads this frame.** It is not sealed.
+    pub async fn send(&self, frame: RawFrame) -> Result<(), FabricError> {
+        frame.check_sendable()?;
+        if self.max_frame != 0 && frame.as_bytes().len() > self.max_frame {
+            return Err(FabricError::Protocol(format!(
+                "raw send: frame is {} bytes, the hub's negotiated limit is {}",
+                frame.as_bytes().len(),
+                self.max_frame
+            )));
+        }
+        if let Some(revocation) = self.core.shared.revocation() {
+            return Err(revocation.to_error());
+        }
+        self.core
+            .out_tx
+            .send(Outbound::Raw(frame))
+            .await
+            .map_err(|_| FabricError::NotConnected)
+    }
+
+    /// The next hub reply (`R*` / `RError`) on a raw-range tag, as the exact
+    /// bytes the hub sent. `None` once the connection ends or is revoked.
+    pub async fn recv(&mut self) -> Option<RawFrame> {
+        self.rx.recv().await
     }
 }
 
@@ -657,6 +794,11 @@ struct Shared {
     /// A `watch` rather than a bare flag so callers can *await* revocation
     /// instead of polling for it ([`FabricClient::watch_revocation`]).
     revoked: watch::Sender<Option<SessionRevocation>>,
+    /// S1a: where the read task sends replies on raw-range tags
+    /// (`crate::raw`), once [`FabricClient::raw_frames`] has been called.
+    raw_tx: Mutex<Option<mpsc::Sender<RawFrame>>>,
+    /// Set once by `raw_frames`; there is one raw channel per session.
+    raw_claimed: AtomicBool,
 }
 
 impl Shared {
@@ -672,7 +814,14 @@ impl Shared {
             wire_backlog: Mutex::new(Vec::new()),
             wire_tx,
             revoked: watch::channel(None).0,
+            raw_tx: Mutex::new(None),
+            raw_claimed: AtomicBool::new(false),
         }
+    }
+
+    /// End the raw channel's receive side (connection over or revoked).
+    fn close_raw(&self) {
+        self.raw_tx.lock().expect("raw_tx lock").take();
     }
 
     /// The revocation this connection has seen, if any. Latching: once
@@ -684,6 +833,12 @@ impl Shared {
     /// Record one envelope crossing the wire: into the early-events backlog
     /// (bounded) and out to live taps.
     fn emit_wire(&self, direction: WireDirection, envelope: &Envelope) {
+        self.emit_wire_kind(direction, body_kind(&envelope.body), envelope.tag);
+    }
+
+    /// `emit_wire` for a frame that is carried as bytes and never decoded
+    /// into an `Envelope` here (the raw channel).
+    fn emit_wire_kind(&self, direction: WireDirection, kind: &'static str, tag: u32) {
         let event = {
             // Seq is allocated under the backlog lock so the backlog stays
             // strictly ordered and replay-dedupe by seq is sound.
@@ -691,8 +846,8 @@ impl Shared {
             let event = WireEvent {
                 seq: self.wire_seq.fetch_add(1, Ordering::Relaxed),
                 direction,
-                kind: body_kind(&envelope.body),
-                tag: envelope.tag,
+                kind,
+                tag,
                 time_ms: now_ms(),
             };
             if backlog.len() < WIRE_BACKLOG_CAP {
@@ -704,21 +859,28 @@ impl Shared {
     }
 }
 
+/// One thing for the write task to put on the wire.
+enum Outbound {
+    /// An SDK-built request: encoded by the write task.
+    Envelope(Box<Envelope>),
+    /// A caller-framed envelope: written as is, never re-encoded.
+    Raw(RawFrame),
+}
+
 #[derive(Clone)]
 struct Core {
-    out_tx: mpsc::Sender<Envelope>,
+    out_tx: mpsc::Sender<Outbound>,
     shared: Arc<Shared>,
     next_tag: Arc<AtomicU32>,
 }
 
 impl Core {
+    /// Allocate a session tag from the SDK's half of the partition
+    /// (`crate::raw`): `SESSION_TAG_MIN..=SESSION_TAG_MAX`, wrapping within
+    /// it. `next_tag` is a plain counter; the high bit is forced on, so the
+    /// result is never 0 (reserved for `D*`) and never in the raw half.
     fn alloc_tag(&self) -> u32 {
-        loop {
-            let tag = self.next_tag.fetch_add(1, Ordering::Relaxed);
-            if tag != 0 {
-                return tag; // tag 0 is reserved for D-messages
-            }
-        }
+        SESSION_TAG_MIN | (self.next_tag.fetch_add(1, Ordering::Relaxed) & !SESSION_TAG_MIN)
     }
 
     async fn request(&self, body: Body) -> Result<Body, FabricError> {
@@ -745,7 +907,12 @@ impl Core {
             tag,
             body: Some(body),
         };
-        if self.out_tx.send(env).await.is_err() {
+        if self
+            .out_tx
+            .send(Outbound::Envelope(Box::new(env)))
+            .await
+            .is_err()
+        {
             self.shared
                 .pending
                 .lock()
@@ -777,20 +944,33 @@ impl Core {
 /// call sites differ only in what they send *after* this point (`THello`
 /// vs `TPair(CLAIM)`).
 fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn TransportRx>) -> Core {
-    let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(32);
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(32);
     let shared = Arc::new(Shared::new());
 
     // Write task — the single writer for this connection.
     let mut tx_half = tx_half;
     let write_shared = Arc::clone(&shared);
     tokio::spawn(async move {
-        while let Some(env) = out_rx.recv().await {
-            write_shared.emit_wire(WireDirection::Outbound, &env);
-            // `encode` is infallible in practice (it is a prost
-            // `encode_to_vec` behind a Result); there is no partial-encode
-            // state to recover to, so a failure here is a panic, not a
-            // silently dropped frame.
-            let frame = encode(&env).expect("encode envelope").to_vec();
+        while let Some(out) = out_rx.recv().await {
+            let frame = match out {
+                Outbound::Envelope(env) => {
+                    write_shared.emit_wire(WireDirection::Outbound, &env);
+                    // `encode` is infallible in practice (it is a prost
+                    // `encode_to_vec` behind a Result); there is no
+                    // partial-encode state to recover to, so a failure here
+                    // is a panic, not a silently dropped frame.
+                    encode(&env).expect("encode envelope").to_vec()
+                }
+                // S1a: a caller-framed envelope goes out byte for byte.
+                Outbound::Raw(raw) => {
+                    write_shared.emit_wire_kind(
+                        WireDirection::Outbound,
+                        raw.type_name(),
+                        raw.tag(),
+                    );
+                    raw.into_bytes()
+                }
+            };
             if tx_half.send(frame).await.is_err() {
                 break;
             }
@@ -817,6 +997,18 @@ fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn Transpo
             match decode(bytes.as_slice(), MAX_ENVELOPE_BYTES) {
                 Ok(env) => {
                     read_shared.emit_wire(WireDirection::Inbound, &env);
+                    // S1a tag partition (`crate::raw`): a reply on a
+                    // raw-range tag belongs to the raw channel, byte for
+                    // byte, not to the SDK's pending requests. With no raw
+                    // channel claimed it falls through to `dispatch`, which
+                    // ignores an unknown tag exactly as before.
+                    if let Some(body) = &env.body {
+                        if RawFrame::routes_to_raw(env.tag, body)
+                            && route_raw_reply(&read_shared, bytes)
+                        {
+                            continue;
+                        }
+                    }
                     dispatch(env, &read_shared).await
                 }
                 Err(e) => {
@@ -835,6 +1027,7 @@ fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn Transpo
             .expect("pending_subs lock")
             .clear();
         read_shared.subs.lock().expect("subs lock").clear();
+        read_shared.close_raw();
         for (_, reply) in read_shared
             .pending_pair_setup
             .lock()
@@ -856,7 +1049,8 @@ fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn Transpo
     Core {
         out_tx,
         shared,
-        next_tag: Arc::new(AtomicU32::new(1)),
+        // The SDK's half of the tag partition; see `crate::raw`.
+        next_tag: Arc::new(AtomicU32::new(0)),
     }
 }
 
@@ -1327,6 +1521,124 @@ impl FabricClient {
 
         // Publish the encrypted frame with sentinel type
         self.publish(topic, encrypted_frame, sentinel_type).await
+    }
+
+    /// [`publish_encrypted`](Self::publish_encrypted), published `EPHEMERAL`:
+    /// sealed **and** not retained (S1a).
+    ///
+    /// `publish_encrypted` goes through the retained [`publish`](Self::publish),
+    /// so a sealed request sent that way sits in the hub's 7-day catch-up store.
+    /// This is the same seal and the same sentinel, over
+    /// [`publish_no_retain`](Self::publish_no_retain). Everything said there
+    /// applies: live delivery only, an old hub that ignores the field retains
+    /// anyway, and a message to a device that is **offline is lost** (the hub
+    /// never replays it at `TSubscribe`/`TCatchUp`); the publisher still gets a
+    /// receipt, so a request needs its own application-level timeout.
+    pub async fn publish_encrypted_no_retain(
+        &self,
+        topic: &str,
+        content_key: &crate::sealing::SymmetricKey,
+        key_id: [u8; 16],
+        plaintext: &[u8],
+    ) -> Result<PublishReceipt, FabricError> {
+        let encrypted_frame = crate::payload::encode_frame(
+            content_key,
+            key_id,
+            topic,
+            &self.session.device_id,
+            plaintext,
+        )?;
+        // P22: the outer type is always the sentinel; no caller override.
+        self.publish_no_retain(topic, encrypted_frame, Some("qr.seal/box".to_string()))
+            .await
+    }
+
+    /// [`publish_encrypted_typed`](Self::publish_encrypted_typed), published
+    /// `EPHEMERAL`: the real inner `payload_type` sealed in the ciphertext, and
+    /// nothing written to the catch-up store (S1a). Read
+    /// [`publish_encrypted_no_retain`](Self::publish_encrypted_no_retain) for the
+    /// offline-target caveat and `publish_encrypted_typed` for the §6.5
+    /// mixed-version hazard; both apply here.
+    ///
+    /// Pair it with [`Subscription::open_strict`] on the receiving side.
+    pub async fn publish_encrypted_typed_no_retain(
+        &self,
+        topic: &str,
+        content_key: &crate::sealing::SymmetricKey,
+        key_id: [u8; 16],
+        payload_type: &str,
+        plaintext: &[u8],
+    ) -> Result<PublishReceipt, FabricError> {
+        let encrypted_frame = crate::payload::encode_frame_with_payload_type(
+            content_key,
+            key_id,
+            topic,
+            &self.session.device_id,
+            payload_type,
+            plaintext,
+        )?;
+        self.publish_no_retain(topic, encrypted_frame, Some("qr.seal/box".to_string()))
+            .await
+    }
+
+    /// `TCatchUp` for a live subscription: the retained deliveries on its topic
+    /// with `server_time_ms > since_ms`, at most `limit` (the hub may return
+    /// fewer) (S1a). The subscription is what authorises the topic, so a
+    /// device can only catch up on a topic it may subscribe to.
+    ///
+    /// Deliveries come back undecrypted, as live ones do; open them with
+    /// [`Subscription::open_strict`] or
+    /// [`Subscription::decrypt_if_sealed`]. An `EPHEMERAL` publish is never in
+    /// the result, which is what makes this the way to assert "a device
+    /// reconnecting would be replayed nothing".
+    pub async fn catch_up(
+        &self,
+        subscription: &Subscription,
+        since_ms: i64,
+        limit: u32,
+    ) -> Result<CatchUp, FabricError> {
+        let body = self
+            .core
+            .request(Body::TCatchup(v1::TCatchUp {
+                subscription_id: subscription.subscription_id.clone(),
+                since_ms,
+                limit,
+            }))
+            .await?;
+        match body {
+            Body::RCatchup(r) => Ok(CatchUp {
+                deliveries: r.deliveries.into_iter().map(delivery_from_wire).collect(),
+                has_more: r.has_more,
+                server_time_ms: r.server_time_ms,
+            }),
+            other => Err(FabricError::Protocol(format!(
+                "expected RCatchUp, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Claim this session's raw-frame channel (S1a). One per session; a second
+    /// call fails with [`FabricError::Protocol`]. See [`crate::raw`] and
+    /// [`RawFrameChannel`].
+    pub fn raw_frames(&self) -> Result<RawFrameChannel, FabricError> {
+        if let Some(revocation) = self.core.shared.revocation() {
+            return Err(revocation.to_error());
+        }
+        if self.core.out_tx.is_closed() {
+            return Err(FabricError::NotConnected);
+        }
+        if self.core.shared.raw_claimed.swap(true, Ordering::SeqCst) {
+            return Err(FabricError::Protocol(
+                "the raw frame channel for this session is already claimed".into(),
+            ));
+        }
+        let (tx, rx) = mpsc::channel(256);
+        *self.core.shared.raw_tx.lock().expect("raw_tx lock") = Some(tx);
+        Ok(RawFrameChannel {
+            core: self.core.clone(),
+            max_frame: self.session.max_envelope_size as usize,
+            rx,
+        })
     }
 
     /// Subscribe to a topic; returns a stream of [`Delivery`]s.
@@ -2063,6 +2375,25 @@ impl FabricClient {
     }
 }
 
+/// Hand one inbound reply to the raw channel. Returns `false` when no raw
+/// channel is claimed (so the caller falls back to normal dispatch). A full
+/// channel drops the frame with a warning rather than stall the read task,
+/// which would block every other request and subscription on the session; the
+/// raw caller's own request timeout covers the loss.
+fn route_raw_reply(shared: &Shared, bytes: Vec<u8>) -> bool {
+    let tx = shared.raw_tx.lock().expect("raw_tx lock").clone();
+    let Some(tx) = tx else { return false };
+    match RawFrame::parse(bytes) {
+        Ok(frame) => {
+            if let Err(e) = tx.try_send(frame) {
+                tracing::warn!(error = %e, "raw channel full or closed; reply dropped");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "inbound reply was not a valid raw frame"),
+    }
+    true
+}
+
 /// Route one inbound envelope: replies to their pending request, deliveries to
 /// their subscription stream.
 async fn dispatch(env: Envelope, shared: &Arc<Shared>) {
@@ -2157,6 +2488,7 @@ async fn dispatch(env: Envelope, shared: &Arc<Shared>) {
                 .expect("pending_subs lock")
                 .clear();
             shared.subs.lock().expect("subs lock").clear();
+            shared.close_raw();
         }
         // QR-48-50: route by pair_session_id to whichever
         // PairClaimWaiter/PendingPairing registered for it (see
@@ -3275,5 +3607,452 @@ mod tests {
             SessionRevokeReason::from_wire(2),
             SessionRevokeReason::DeviceRemoved
         );
+    }
+
+    // ---- S1a: tag partition, raw frames, catch-up, strict open --------------
+
+    type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    /// Field 4000, varint, value 1: unknown to `Envelope`, so prost drops it.
+    const UNKNOWN_TRAILER: [u8; 4] = [0x80, 0xFA, 0x01, 0x01];
+
+    /// Bytes that decode to the same `Envelope` but are NOT what `encode`
+    /// would produce: an unknown varint field (4000) is appended. prost drops
+    /// unknown fields on decode, so any decode-then-encode round trip changes
+    /// these bytes, which is how the tests prove "never re-encoded".
+    fn with_unknown_trailer(mut frame: Vec<u8>) -> Vec<u8> {
+        frame.extend_from_slice(&UNKNOWN_TRAILER);
+        frame
+    }
+
+    fn t_publish_body(topic: &str) -> Body {
+        Body::TPublish(v1::TPublish {
+            topic: topic.to_string(),
+            payload: b"p".to_vec(),
+            client_message_id: None,
+            payload_type: None,
+            retention_class: v1::RetentionClass::Ephemeral as i32,
+            retention_key: None,
+        })
+    }
+
+    /// A hub that records every frame it receives verbatim and answers the
+    /// handshake, `TSubscribe`, `TPublish`, and `TCatchUp`. A reply to a
+    /// raw-range tag carries the unknown trailer (see above). A publish to
+    /// topic `hangup` ends the hub (the connection drops).
+    fn spawn_recording_hub() -> (Box<dyn TransportTx>, Box<dyn TransportRx>, Seen) {
+        let (client_out_tx, mut client_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (hub_out_tx, hub_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_hub = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Some(frame) = client_out_rx.recv().await {
+                seen_hub.lock().unwrap().push(frame.clone());
+                let env = decode(frame.as_slice(), MAX_ENVELOPE_BYTES).expect("decode");
+                let tag = env.tag;
+                let reply = match env.body.expect("body") {
+                    Body::TVersion(_) => Some(Body::RVersion(v1::RVersion {
+                        version: PROTOCOL_VERSION.to_string(),
+                        max_envelope_size: 1024 * 1024,
+                        hello_challenge: Vec::new(),
+                        server_version: "mock-recording".to_string(),
+                    })),
+                    Body::THello(_) => Some(Body::RHello(v1::RHello {
+                        session_id: "sess".to_string(),
+                        account_id: "acct".to_string(),
+                        resume_token: Vec::new(),
+                        presence_digest: Vec::new(),
+                        server_time_ms: 1,
+                    })),
+                    Body::TSubscribe(ts) => Some(Body::RSubscribe(v1::RSubscribe {
+                        subscription_id: "sub-1".to_string(),
+                        topic: ts.topic,
+                        server_time_ms: 1,
+                    })),
+                    Body::TPublish(tp) => {
+                        if tp.topic == "hangup" {
+                            return;
+                        }
+                        Some(Body::RPublish(v1::RPublish {
+                            message_id: format!("id-{}", tp.topic),
+                            server_time_ms: 3,
+                        }))
+                    }
+                    Body::TCatchup(c) => Some(Body::RCatchup(v1::RCatchUp {
+                        deliveries: vec![v1::DDeliver {
+                            subscription_id: c.subscription_id,
+                            topic: "t".to_string(),
+                            message_id: format!("since-{}-limit-{}", c.since_ms, c.limit),
+                            sender_device_id: "dev-peer".to_string(),
+                            sender_account_id: "acct".to_string(),
+                            retained: true,
+                            server_time_ms: 9,
+                            payload: b"old".to_vec(),
+                            payload_type: Some("x/1".to_string()),
+                        }],
+                        has_more: true,
+                        server_time_ms: 42,
+                    })),
+                    _ => None,
+                };
+                if let Some(body) = reply {
+                    let mut bytes = env_of(tag, body);
+                    if crate::raw::is_raw_tag(tag) {
+                        bytes = with_unknown_trailer(bytes);
+                    }
+                    if hub_out_tx.send(bytes).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        (
+            Box::new(MockTx { tx: client_out_tx }),
+            Box::new(MockRx { rx: hub_out_rx }),
+            seen,
+        )
+    }
+
+    async fn recording_client() -> (FabricClient, Seen) {
+        let (tx, rx, seen) = spawn_recording_hub();
+        let c = FabricClient::connect_over(tx, rx, "dev-token", "dev-test")
+            .await
+            .expect("connect");
+        (c, seen)
+    }
+
+    fn tags_seen(seen: &Seen) -> Vec<u32> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|f| decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap().tag)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sdk_session_tags_live_in_the_upper_half_and_never_in_the_raw_half() {
+        let (c, seen) = recording_client().await;
+        c.publish("a", b"x".to_vec(), None).await.unwrap();
+        c.publish("b", b"x".to_vec(), None).await.unwrap();
+        let _sub = c.subscribe("t").await.unwrap();
+        let tags = tags_seen(&seen);
+        assert!(tags.len() >= 5, "version, hello, 2 publishes, subscribe");
+        for t in &tags {
+            assert!(
+                *t >= crate::raw::SESSION_TAG_MIN,
+                "SDK request used tag {t}, which is in the raw half"
+            );
+        }
+        let mut uniq = tags.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), tags.len(), "tags are distinct");
+    }
+
+    #[test]
+    fn session_tag_allocator_wraps_inside_its_half_and_skips_zero() {
+        let (tx, _rx) = mpsc::channel::<Outbound>(1);
+        let core = Core {
+            out_tx: tx,
+            shared: Arc::new(Shared::new()),
+            next_tag: Arc::new(AtomicU32::new(u32::MAX - 1)),
+        };
+        // Counter values just before and across the u32 wrap: the high bit is
+        // forced on, so the half is never left and 0 is never produced.
+        let got: Vec<u32> = (0..4).map(|_| core.alloc_tag()).collect();
+        assert_eq!(
+            got,
+            vec![u32::MAX - 1, u32::MAX, SESSION_TAG_MIN, SESSION_TAG_MIN | 1]
+        );
+        // Far across the half's own wrap point (counter at 2^31 - 1, then 2^31).
+        core.next_tag.store(0x7FFF_FFFF, Ordering::Relaxed);
+        assert_eq!(core.alloc_tag(), u32::MAX);
+        assert_eq!(core.alloc_tag(), SESSION_TAG_MIN);
+        assert!(core.alloc_tag() != 0);
+    }
+
+    #[tokio::test]
+    async fn raw_frame_goes_out_and_comes_back_byte_for_byte_beside_sdk_requests() {
+        let (c, seen) = recording_client().await;
+        let mut raw = c.raw_frames().unwrap();
+
+        let sent = with_unknown_trailer(env_of(5, t_publish_body("raw-topic")));
+        let frame = RawFrame::parse(sent.clone()).unwrap();
+        // An SDK request in flight at the same time must resolve on its own
+        // reply, not on the raw one, and vice versa.
+        let (_, sdk) = tokio::join!(
+            async { raw.send(frame).await.unwrap() },
+            c.publish("sdk-topic", b"x".to_vec(), None)
+        );
+        assert_eq!(sdk.unwrap().message_id, "id-sdk-topic");
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), raw.recv())
+            .await
+            .expect("reply in time")
+            .expect("channel open");
+        assert_eq!(reply.tag(), 5);
+        assert_eq!(reply.type_name(), "RPublish");
+        // The hub appended an unknown trailer; the SDK handed it back intact.
+        assert!(reply.as_bytes().ends_with(&UNKNOWN_TRAILER));
+
+        // The hub received our frame exactly, trailer and all.
+        assert!(
+            seen.lock().unwrap().iter().any(|f| f == &sent),
+            "the raw frame was re-encoded on the way out"
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_send_refusals_never_reach_the_wire() {
+        let (c, seen) = recording_client().await;
+        let raw = c.raw_frames().unwrap();
+        let before = seen.lock().unwrap().len();
+        for bytes in [
+            // upper half
+            env_of(SESSION_TAG_MIN, t_publish_body("t")),
+            // session control
+            env_of(3, Body::THello(v1::THello::default())),
+            // a reply
+            env_of(3, Body::RPublish(v1::RPublish::default())),
+        ] {
+            let f = RawFrame::parse(bytes).unwrap();
+            assert!(matches!(raw.send(f).await, Err(FabricError::Protocol(_))));
+        }
+        // Oversized for the negotiated limit (1 MiB in this mock).
+        let big = Body::TPublish(v1::TPublish {
+            topic: "t".into(),
+            payload: vec![0u8; 1024 * 1024],
+            client_message_id: None,
+            payload_type: None,
+            retention_class: 0,
+            retention_key: None,
+        });
+        // Over the codec ceiling, so it cannot even be parsed.
+        assert!(RawFrame::parse(env_of(3, big)).is_err());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(seen.lock().unwrap().len(), before, "nothing was written");
+    }
+
+    #[tokio::test]
+    async fn the_raw_channel_is_claimed_once_and_ends_with_the_connection() {
+        let (c, _seen) = recording_client().await;
+        let mut raw = c.raw_frames().unwrap();
+        assert!(matches!(c.raw_frames(), Err(FabricError::Protocol(_))));
+        // The mock hub hangs up on a publish to "hangup".
+        raw.send(RawFrame::parse(env_of(1, t_publish_body("hangup"))).unwrap())
+            .await
+            .unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(2), raw.recv())
+            .await
+            .expect("recv must not hang once the connection is gone");
+        assert!(end.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_raw_range_reply_with_no_channel_claimed_is_left_to_dispatch() {
+        let (c, _seen) = recording_client().await;
+        // No channel claimed: the read task's raw route declines, so the
+        // frame falls through to `dispatch`, which ignores an unknown tag.
+        let reply = env_of(4, Body::RPublish(v1::RPublish::default()));
+        assert!(!route_raw_reply(&c.core.shared, reply));
+        c.publish("still-works", b"x".to_vec(), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catch_up_sends_tcatchup_for_the_subscription_and_maps_the_page() {
+        let (c, seen) = recording_client().await;
+        let sub = c.subscribe("t").await.unwrap();
+        let page = c.catch_up(&sub, 1234, 50).await.unwrap();
+        assert_eq!(page.deliveries.len(), 1);
+        assert_eq!(page.deliveries[0].message_id, "since-1234-limit-50");
+        assert_eq!(page.deliveries[0].payload, b"old");
+        assert_eq!(page.deliveries[0].payload_type.as_deref(), Some("x/1"));
+        assert!(page.has_more);
+        assert_eq!(page.server_time_ms, 42);
+        let sent: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(
+                |f| match decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap().body {
+                    Some(Body::TCatchup(t)) => Some(t),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].subscription_id, "sub-1");
+        assert_eq!((sent[0].since_ms, sent[0].limit), (1234, 50));
+    }
+
+    fn sealed_delivery(
+        key: &crate::sealing::SymmetricKey,
+        topic: &str,
+        sender: &str,
+        typed: Option<&str>,
+        plaintext: &[u8],
+    ) -> Delivery {
+        let payload = match typed {
+            Some(t) => crate::payload::encode_frame_with_payload_type(
+                key, [7; 16], topic, sender, t, plaintext,
+            ),
+            None => crate::payload::encode_frame(key, [7; 16], topic, sender, plaintext),
+        }
+        .unwrap();
+        Delivery {
+            topic: topic.to_string(),
+            message_id: "m".into(),
+            sender_device_id: sender.to_string(),
+            sender_account_id: "acct".into(),
+            server_time_ms: 1,
+            payload,
+            payload_type: Some("qr.seal/box".into()),
+        }
+    }
+
+    fn bare_subscription(topic: &str) -> Subscription {
+        let (_tx, rx) = mpsc::channel(1);
+        Subscription {
+            subscription_id: "s".into(),
+            topic: topic.to_string(),
+            rx,
+        }
+    }
+
+    #[test]
+    fn open_strict_refuses_what_decrypt_if_sealed_waves_through() {
+        let key = crate::sealing::SymmetricKey::from_bytes([1; 32]);
+        let other = crate::sealing::SymmetricKey::from_bytes([2; 32]);
+        let topic = "account/a/device/b";
+        let sub = bare_subscription(topic);
+
+        // 1. Unsealed plaintext: the old call passes it, the strict one refuses.
+        let plain = Delivery {
+            topic: topic.into(),
+            message_id: "m".into(),
+            sender_device_id: "intruder".into(),
+            sender_account_id: "acct".into(),
+            server_time_ms: 1,
+            payload: b"gimme".to_vec(),
+            payload_type: Some("benixos.strip-board/1".into()),
+        };
+        let passed = sub.decrypt_if_sealed(plain.clone(), &key).unwrap();
+        assert_eq!(passed.payload, b"gimme", "decrypt_if_sealed is unchanged");
+        assert!(matches!(
+            sub.open_strict(plain.clone(), &key),
+            Err(StrictOpenError::NotSealed { outer_payload_type: Some(t) })
+                if t == "benixos.strip-board/1"
+        ));
+        let mut no_type = plain;
+        no_type.payload_type = None;
+        assert!(matches!(
+            sub.open_strict(no_type, &key),
+            Err(StrictOpenError::NotSealed {
+                outer_payload_type: None
+            })
+        ));
+
+        // 2. A sealed, typed frame opens, with the INNER type.
+        let good = sealed_delivery(&key, topic, "dev-a", Some("benixos.strip-board/1"), b"hi");
+        let opened = sub.open_strict(good.clone(), &key).unwrap();
+        assert_eq!(opened.payload, b"hi");
+        assert_eq!(
+            opened.payload_type.as_deref(),
+            Some("benixos.strip-board/1")
+        );
+        assert_eq!(opened.sender_device_id, "dev-a");
+
+        // 3. Wrong key, wrong sender stamp, wrong topic: all Decrypt.
+        assert!(matches!(
+            sub.open_strict(good.clone(), &other),
+            Err(StrictOpenError::Decrypt(_))
+        ));
+        let mut restamped = good.clone();
+        restamped.sender_device_id = "dev-c".into();
+        assert!(matches!(
+            sub.open_strict(restamped, &key),
+            Err(StrictOpenError::Decrypt(_))
+        ));
+        assert!(matches!(
+            bare_subscription("account/a/device/other").open_strict(good, &key),
+            Err(StrictOpenError::Decrypt(_))
+        ));
+
+        // 4. A legacy sealed frame with no inner type is refused by strict,
+        //    and still opens (as the sentinel) under decrypt_if_sealed.
+        let legacy = sealed_delivery(&key, topic, "dev-a", None, b"old");
+        assert!(matches!(
+            sub.open_strict(legacy.clone(), &key),
+            Err(StrictOpenError::NoInnerType)
+        ));
+        assert_eq!(
+            sub.decrypt_if_sealed(legacy, &key)
+                .unwrap()
+                .payload_type
+                .as_deref(),
+            Some("qr.seal/box")
+        );
+    }
+
+    #[tokio::test]
+    async fn sealed_no_retain_publishes_are_ephemeral_sealed_and_open_with_the_key() {
+        let (c, seen) = recording_client().await;
+        let key = crate::sealing::SymmetricKey::from_bytes([3; 32]);
+        let topic = "account/acct/device/peer";
+        c.publish_encrypted_typed_no_retain(
+            topic,
+            &key,
+            [9; 16],
+            "benixos.strip-board/1",
+            b"typed",
+        )
+        .await
+        .unwrap();
+        c.publish_encrypted_no_retain(topic, &key, [9; 16], b"untyped")
+            .await
+            .unwrap();
+        // The retained variant stays retained (unchanged behaviour).
+        c.publish_encrypted_typed(topic, &key, [9; 16], "benixos.strip-board/1", b"kept")
+            .await
+            .unwrap();
+
+        let pubs: Vec<v1::TPublish> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(
+                |f| match decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap().body {
+                    Some(Body::TPublish(t)) => Some(t),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(pubs.len(), 3);
+        let eph = v1::RetentionClass::Ephemeral as i32;
+        assert_eq!(pubs[0].retention_class, eph);
+        assert_eq!(pubs[1].retention_class, eph);
+        assert_ne!(pubs[2].retention_class, eph, "retained path unchanged");
+        for p in &pubs {
+            assert_eq!(p.payload_type.as_deref(), Some("qr.seal/box"));
+            assert!(!p.payload.windows(5).any(|w| w == b"typed"));
+        }
+        let d = crate::payload::decode_frame_with_payload_type(
+            &pubs[0].payload,
+            &key,
+            topic,
+            "dev-test",
+        )
+        .unwrap();
+        assert_eq!(d.plaintext, b"typed");
+        assert_eq!(d.payload_type.as_deref(), Some("benixos.strip-board/1"));
+        let u = crate::payload::decode_frame_with_payload_type(
+            &pubs[1].payload,
+            &key,
+            topic,
+            "dev-test",
+        )
+        .unwrap();
+        assert_eq!(u.plaintext, b"untyped");
+        assert_eq!(u.payload_type, None);
     }
 }

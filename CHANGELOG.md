@@ -10,6 +10,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **S1a: SDK primitives for the Hearth provider (BenixOS network-transparent
+  Venue plan), all additive.**
+  `FabricClient::publish_encrypted_no_retain` and
+  `publish_encrypted_typed_no_retain` (sealed AND `EPHEMERAL`; the existing
+  `publish_encrypted*` stay retained); `FabricClient::catch_up` (`TCatchUp`,
+  returns `CatchUp`); `Subscription::open_strict` (refuses unsealed and
+  untyped frames with `StrictOpenError`; `decrypt_if_sealed` is unchanged and
+  still passes unsealed deliveries through); and `FabricClient::raw_frames`
+  / `RawFrameChannel` / `raw::RawFrame` (a caller-framed envelope written to
+  the hub session and its replies read back, byte for byte, request kinds
+  allow-listed to `TPublish`). Tag partition and carriage rules: see the
+  `raw` module docs. Live tests: `tests/live_hearth_sdk_primitives.rs`.
+
+  **One observable change:** the SDK now allocates its own session tags from
+  `0x8000_0000..=0xFFFF_FFFF` (it counted up from 1). Tags are opaque
+  correlation ids the hub echoes, so a conforming hub is unaffected; the
+  value shows up in `WireEvent::tag`. The lower half is reserved for raw
+  callers (message-kit's `Router` counts from 1).
+
 - **§6.5 inner `payload_type` marker for sealed frames (Q3/D4,
   messaging-architect ruling, 2026-09-06) —
   `encode_frame_with_payload_type`/`decode_frame_with_payload_type` in
