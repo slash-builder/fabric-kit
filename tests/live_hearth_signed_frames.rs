@@ -37,6 +37,46 @@ fn hub_url() -> String {
     std::env::var("QR_HUB_URL").unwrap_or_else(|_| "ws://127.0.0.1:8080/v1".to_string())
 }
 
+/// `host:port` of `QR_HUB_URL`, for the reachability probe.
+fn hub_hostport() -> String {
+    hub_url()
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Whether the hub under test requires a signed Hello. Set `QR_REQUIRE_DEVICE_POP=1`
+/// in the test environment when the hub is started with it (XREVIEW-6 F6): the
+/// bearer-only impostors below are then refused at Hello, which is layer A of
+/// the Hearth sender-authentication design doing its job, and the receiver-side
+/// assertions that need an admitted impostor are exercised by the run with the
+/// setting off (and by the unit tests).
+fn hub_requires_pop() -> bool {
+    matches!(
+        std::env::var("QR_REQUIRE_DEVICE_POP").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes") | Ok("on")
+    )
+}
+
+/// A bearer-only (unsigned) connect. With the hub in required mode the hub must
+/// refuse it with `AUTH_INVALID`, asserted here, and this returns `None`;
+/// otherwise the hub admits it (S0 finding) and this returns the session.
+async fn bearer_only(token: &str, device_id: &str) -> Option<FabricClient> {
+    let attempt = FabricClient::connect(&hub_url(), token, device_id).await;
+    if hub_requires_pop() {
+        match attempt {
+            Err(fabric_kit::FabricError::Hub { code: 2, .. }) => None,
+            Err(other) => panic!("required mode must answer AUTH_INVALID, got {other:?}"),
+            Ok(_) => panic!("a required-PoP hub admitted a bearer-only session as {device_id}"),
+        }
+    } else {
+        Some(attempt.expect("the hub admits a bearer-only connect (S0 finding)"))
+    }
+}
+
 fn redis_url() -> String {
     std::env::var("QR_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string())
 }
@@ -49,9 +89,12 @@ fn skip_or_fail(note: String) {
 }
 
 async fn stack_available() -> bool {
+    // A TCP connect, not a Hello: the hub may be running with
+    // `QR_REQUIRE_DEVICE_POP=1`, which refuses an unsigned probe session
+    // (XREVIEW-6 F6), and "something is listening" is all this needs to know.
     let hub = tokio::time::timeout(
         Duration::from_secs(2),
-        FabricClient::connect(&hub_url(), "dev-token", "s0-probe"),
+        tokio::net::TcpStream::connect(hub_hostport()),
     )
     .await
     .map(|r| r.is_ok())
@@ -110,6 +153,15 @@ async fn seed_device_zero_root(account: &str) -> DeviceKeypair {
         .query_async(&mut conn)
         .await
         .expect("seed device-0");
+    // The hub's admin and pairing paths bump the key-registration generation
+    // in the same write as the key (`register_device_key_if_absent`). A
+    // required-PoP hub looks both up at Hello, so seed both the same way
+    // (XREVIEW-6 F6).
+    let _: i64 = redis::cmd("INCR")
+        .arg(format!("qr:devicegen:{account}:device-0"))
+        .query_async(&mut conn)
+        .await
+        .expect("seed device-0 generation");
     kp
 }
 
@@ -175,9 +227,10 @@ async fn pair_claimant(
 async fn setup() -> World {
     let device0_kp = seed_device_zero_root("acct-dev").await;
     let root_pubkey = device0_kp.public_key_bytes();
-    let device0 = FabricClient::connect(&hub_url(), "dev-token", "device-0")
-        .await
-        .expect("device-0 connects");
+    let device0 =
+        FabricClient::connect_signed(&hub_url(), "dev-token", "device-0", "acct-dev", &device0_kp)
+            .await
+            .expect("device-0 connects");
     let account = device0.session().account_id.clone();
 
     let (a_creds, a_kp) = pair_claimant(&device0, &device0_kp, "s1c device A").await;
@@ -364,10 +417,26 @@ async fn impostor_admitted_by_the_hub_is_refused_by_the_receiver() {
     let topic_c = device_topic(&w.account, w.c.id());
     let mut sub_c = w.c.client.subscribe(&topic_c).await.expect("C listens");
 
-    // B as A: bearer-only, no device signature. The hub lets it in.
-    let b_as_a = FabricClient::connect(&hub_url(), &w.b.creds.bearer_token, w.a.id())
-        .await
-        .expect("the hub admits a bearer-only connect under a sibling's id");
+    // B as A: bearer-only, no device signature. The hub lets it in, unless it
+    // requires a signed Hello (then layer A stops the impostor at the door and
+    // only the genuine-A control below is left to run).
+    let Some(b_as_a) = bearer_only(&w.b.creds.bearer_token, w.a.id()).await else {
+        w.a.client
+            .publish_signed_typed_no_retain(
+                &topic_c,
+                &w.a.key,
+                w.key_id,
+                &w.a.identity,
+                SVC,
+                b"real",
+            )
+            .await
+            .expect("A publishes");
+        let (d, origin) = recv(&mut sub_c, 3).await.expect("C receives A's frame");
+        let ok = c_opens(&w, &sub_c, d, origin).await.expect("A passes");
+        assert_eq!(ok.sender_device_id, w.a.id());
+        return;
+    };
     // B signs with ITS OWN identity key (it does not have A's).
     b_as_a
         .publish_signed_typed_no_retain(&topic_c, &w.b.key, w.key_id, &w.b.identity, SVC, b"forged")
@@ -379,7 +448,7 @@ async fn impostor_admitted_by_the_hub_is_refused_by_the_receiver() {
     // `open_strict` is unchanged: it proves only "a household member sealed it".
     // The signed frame is a bit-1 frame, which the unsigned decode refuses, so
     // show the unsigned form of the same attack for the contrast.
-    let plain_forgery = FabricClient::connect(&hub_url(), &w.b.creds.bearer_token, w.a.id())
+    let plain_forgery = bearer_only(&w.b.creds.bearer_token, w.a.id())
         .await
         .expect("second impostor session");
     plain_forgery
@@ -466,9 +535,10 @@ async fn frames_for_the_wrong_audience_are_refused() {
     // only the account token (the hub gates subscribe on the asserted id), and
     // on broadcast. The receiver's authenticator is applied to what they see,
     // which is what a provider serving more than one topic would face.
-    let snoop = FabricClient::connect(&hub_url(), &w.c.creds.bearer_token, w.b.id())
-        .await
-        .expect("a bearer-only session under B's id");
+    let Some(snoop) = bearer_only(&w.c.creds.bearer_token, w.b.id()).await else {
+        // Required mode: the sibling cannot even subscribe as B (layer A).
+        return;
+    };
     let mut sub_b_topic = snoop.subscribe(&topic_b).await.expect("on B's topic");
     let broadcast = format!("account/{}/broadcast", w.account);
     let mut sub_bc =
@@ -575,9 +645,10 @@ async fn a_sender_not_in_the_roster_is_refused() {
     // Holds the account token and the household key (a stolen device), plus a
     // fresh identity key nobody attested.
     let ghost_kp = DeviceKeypair::generate();
-    let ghost = FabricClient::connect(&hub_url(), &w.b.creds.bearer_token, "ghost-device")
-        .await
-        .expect("the hub admits an unregistered id");
+    let Some(ghost) = bearer_only(&w.b.creds.bearer_token, "ghost-device").await else {
+        // Required mode: an unregistered id is refused at Hello (layer A).
+        return;
+    };
     ghost
         .publish_signed_typed_no_retain(&topic_c, &w.b.key, w.key_id, &ghost_kp, SVC, BODY)
         .await
