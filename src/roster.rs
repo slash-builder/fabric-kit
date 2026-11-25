@@ -31,6 +31,12 @@
 //! module cannot see which one a caller is doing, so the rule is on the
 //! caller, same as the spec states it.)
 //!
+//! **One sanctioned cache, and it is not for wrapping.**
+//! [`crate::frame_sig::FrameAuthenticator`] keeps `device_id -> ed25519_pubkey`
+//! from a verified fetch for at most 30 s, to check a sender signature on
+//! incoming frames (S1c). It refetches once on a miss or a failed signature,
+//! and it never feeds a wrap or a seal.
+//!
 //! ## Fail-closed, structurally
 //!
 //! [`RosterFetch::entries`] contains **only** entries that passed every one

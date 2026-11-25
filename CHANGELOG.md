@@ -10,6 +10,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **S1c: sender authentication inside the seal (layer B of the Hearth
+  sender-authentication design), all additive.** The sender signs; the
+  receiver verifies against the verified roster.
+  `FabricClient::publish_signed_typed_no_retain` seals a frame with `flags`
+  bit 1 and a `qr-frame-sig-v1` Ed25519 signature (header, topic, sender,
+  timestamp, `sha256` of the content) by the device identity key.
+  `Subscription::open_authenticated` runs the ten receiver checks of
+  `frame_sig` in a fixed order (sealed, own topic, live, seal opens, signed,
+  not me, sender in the verified roster, signature, +/-120 s window,
+  `(sender, nonce)` replay cache), one typed `AuthError` per step, and returns
+  an `AuthenticatedDelivery` carrying the sender whose signature verified. New:
+  module `frame_sig` (`FrameAuthenticator`, `RosterSource`, `ClientRoster`,
+  `AuthConfig`, `encode_signed_frame`), `Subscription::next_with_origin` +
+  `DeliveryOrigin` (the `retained` bit `Delivery` does not carry). Unchanged:
+  `open_strict`, `decrypt_if_sealed`, `decode_frame*` (which still **deny**
+  bit 1, so an un-upgraded reader fails closed on a signed frame: do not send
+  one toward a reader that has not been upgraded). Needs a spec amendment
+  (QRE1 `flags` bit 1, a new section, an Appendix A row) before it is a
+  protocol feature. Live tests: `tests/live_hearth_signed_frames.rs`; the S1a
+  `#[ignore]`d marker is now `sender_check_plugs_in_at_open_authenticated`.
+
 - **S1a: SDK primitives for the Hearth provider (BenixOS network-transparent
   Venue plan), all additive.**
   `FabricClient::publish_encrypted_no_retain` and

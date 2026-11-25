@@ -20,7 +20,8 @@
 //!    0       4   magic          "QRE1"
 //!    4       1   version        0x01
 //!    5       1   suite_id       0x01 = XChaCha20-Poly1305
-//!    6       2   flags          big-endian u16 (bit 0: inner payload_type present; bits 1-15 MUST be zero)
+//!    6       2   flags          big-endian u16 (bit 0: inner payload_type present; bit 1: sender signature
+//!                              present, see `frame_sig`; bits 2-15 MUST be zero)
 //!    8      16   key_id
 //!   24       4   epoch          big-endian u32 (always 0 at E1)
 //!   28      24   nonce          XChaCha20 192-bit nonce, fresh CSPRNG per frame
@@ -129,17 +130,22 @@ pub const SUITE_XCHACHA20POLY1305: u8 = 0x01;
 /// [`encode_frame_with_payload_type`], never by [`encode_frame`] — see
 /// module docs.
 pub const FLAG_INNER_PAYLOAD_TYPE: u16 = 0x0001;
-/// Bits 1-15 of `flags`, which §6.1 requires to be zero. Any of these set
-/// on a decoded frame is a deny, not an ignore.
-const FLAGS_RESERVED_MASK: u16 = !FLAG_INNER_PAYLOAD_TYPE;
+/// Bit 1 of `flags`: a sender signature (`be64(signed_at_ms) ‖ Ed25519
+/// signature`) sits in front of the inner content, inside the seal. Set only
+/// by [`crate::frame_sig::encode_signed_frame`]. [`decode_frame`] and
+/// [`decode_frame_with_payload_type`] **still deny it** (they allow bit 0
+/// only): a reader that does not verify the signature must not be handed a
+/// frame whose first 72 plaintext bytes are signature material. The
+/// verifying path is [`crate::frame_sig::FrameAuthenticator`].
+pub const FLAG_SENDER_SIGNATURE: u16 = 0x0002;
 /// §3.6: "always `0` at E1."
 const EPOCH_E1: u32 = 0;
 
 /// Fixed header length: magic(4) + version(1) + suite_id(1) + flags(2) +
 /// key_id(16) + epoch(4) + nonce(24).
-const HEADER_LEN: usize = 4 + 1 + 1 + 2 + 16 + 4 + 24;
+pub(crate) const HEADER_LEN: usize = 4 + 1 + 1 + 2 + 16 + 4 + 24;
 const NONCE_OFFSET: usize = 28;
-const NONCE_LEN: usize = 24;
+pub(crate) const NONCE_LEN: usize = 24;
 
 /// Encode `plaintext` as a `QRE1` frame (§6.1) under `content_key`, framed
 /// for `topic`/`sender_device_id` (§6.3's AAD).
@@ -185,6 +191,24 @@ pub fn encode_frame_with_payload_type(
     payload_type: &str,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, FabricError> {
+    let inner = join_inner_payload_type(payload_type, plaintext)?;
+
+    seal_frame(
+        content_key,
+        key_id,
+        topic,
+        sender_device_id,
+        FLAG_INNER_PAYLOAD_TYPE,
+        &inner,
+    )
+}
+
+/// The §6.5 inner header followed by the payload: `payload_type_len (u8) ‖
+/// payload_type_utf8 ‖ plaintext`. Rejects a type over 255 UTF-8 bytes.
+pub(crate) fn join_inner_payload_type(
+    payload_type: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, FabricError> {
     let payload_type_bytes = payload_type.as_bytes();
     let payload_type_len: u8 = payload_type_bytes.len().try_into().map_err(|_| {
         FabricError::Protocol(
@@ -196,15 +220,7 @@ pub fn encode_frame_with_payload_type(
     inner.push(payload_type_len);
     inner.extend_from_slice(payload_type_bytes);
     inner.extend_from_slice(plaintext);
-
-    seal_frame(
-        content_key,
-        key_id,
-        topic,
-        sender_device_id,
-        FLAG_INNER_PAYLOAD_TYPE,
-        &inner,
-    )
+    Ok(inner)
 }
 
 /// Shared header-assembly and sealing path for [`encode_frame`] and
@@ -219,6 +235,25 @@ fn seal_frame(
     flags: u16,
     inner_plaintext: &[u8],
 ) -> Result<Vec<u8>, FabricError> {
+    seal_frame_with(content_key, key_id, topic, sender_device_id, flags, |_| {
+        Ok(inner_plaintext.to_vec())
+    })
+}
+
+/// [`seal_frame`] with the inner plaintext computed **from the finished
+/// 52-byte header**. A sender signature (`flags` bit 1) covers the header,
+/// and the header contains the nonce, so the signer has to see the header
+/// before the plaintext it will seal exists; `build_inner` is that hook. For
+/// the unsigned paths the closure ignores its argument and this is
+/// byte-for-byte what `seal_frame` always did.
+pub(crate) fn seal_frame_with(
+    content_key: &SymmetricKey,
+    key_id: [u8; 16],
+    topic: &str,
+    sender_device_id: &str,
+    flags: u16,
+    build_inner: impl FnOnce(&[u8]) -> Result<Vec<u8>, FabricError>,
+) -> Result<Vec<u8>, FabricError> {
     let mut nonce = [0u8; NONCE_LEN];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
 
@@ -232,8 +267,9 @@ fn seal_frame(
     header.extend_from_slice(&nonce);
     debug_assert_eq!(header.len(), HEADER_LEN);
 
+    let inner_plaintext = build_inner(&header)?;
     let aad = frame_aad(&header, topic, sender_device_id)?;
-    let ciphertext = sealing::encrypt_with_nonce(content_key, &nonce, inner_plaintext, &aad)?;
+    let ciphertext = sealing::encrypt_with_nonce(content_key, &nonce, &inner_plaintext, &aad)?;
 
     let mut frame = header;
     frame.extend_from_slice(&ciphertext);
@@ -324,6 +360,18 @@ pub fn decode_frame_with_payload_type(
         });
     }
 
+    let (payload_type, inner_plaintext) = split_inner_payload_type(&plaintext)?;
+
+    Ok(DecodedPayload {
+        payload_type: Some(payload_type),
+        plaintext: inner_plaintext,
+    })
+}
+
+/// Split the §6.5 inner header — `payload_type_len (u8) ‖ payload_type_utf8 ‖
+/// payload` — off decrypted bytes. Denies on an empty input, a length that
+/// overruns the bytes, or a non-UTF-8 type.
+pub(crate) fn split_inner_payload_type(plaintext: &[u8]) -> Result<(String, Vec<u8>), FabricError> {
     if plaintext.is_empty() {
         return Err(FabricError::Protocol(
             "QRE1 frame signals an inner payload_type (flags bit 0) but decrypted to an \
@@ -341,12 +389,7 @@ pub fn decode_frame_with_payload_type(
         String::from_utf8(plaintext[1..1 + payload_type_len].to_vec()).map_err(|_| {
             FabricError::Protocol("QRE1 frame's inner payload_type is not valid UTF-8".into())
         })?;
-    let inner_plaintext = plaintext[1 + payload_type_len..].to_vec();
-
-    Ok(DecodedPayload {
-        payload_type: Some(payload_type),
-        plaintext: inner_plaintext,
-    })
+    Ok((payload_type, plaintext[1 + payload_type_len..].to_vec()))
 }
 
 /// Shared decode/validate path for [`decode_frame`] and
@@ -359,6 +402,37 @@ fn decode_frame_raw(
     topic: &str,
     sender_device_id: &str,
 ) -> Result<(u16, Vec<u8>), FabricError> {
+    let opened = open_frame(
+        frame,
+        content_key,
+        topic,
+        sender_device_id,
+        FLAG_INNER_PAYLOAD_TYPE,
+    )?;
+    Ok((opened.flags, opened.plaintext))
+}
+
+/// A frame that passed header validation and the AEAD, with the header bytes
+/// the AEAD (and a sender signature) were bound to.
+pub(crate) struct OpenedFrame {
+    pub(crate) flags: u16,
+    /// Header bytes `0..52`, exactly as received.
+    pub(crate) header: [u8; HEADER_LEN],
+    pub(crate) nonce: [u8; NONCE_LEN],
+    pub(crate) plaintext: Vec<u8>,
+}
+
+/// Validate and open a frame, allowing only the `flags` bits in
+/// `allowed_flags` (every other bit denies). The unsigned decode paths pass
+/// [`FLAG_INNER_PAYLOAD_TYPE`]; the verifying path in
+/// [`crate::frame_sig`] also passes [`FLAG_SENDER_SIGNATURE`].
+pub(crate) fn open_frame(
+    frame: &[u8],
+    content_key: &SymmetricKey,
+    topic: &str,
+    sender_device_id: &str,
+    allowed_flags: u16,
+) -> Result<OpenedFrame, FabricError> {
     if frame.len() < HEADER_LEN {
         return Err(FabricError::Protocol(
             "QRE1 frame is shorter than its fixed header".into(),
@@ -382,7 +456,7 @@ fn decode_frame_raw(
         )));
     }
     let flags = u16::from_be_bytes(frame[6..8].try_into().expect("slice of exactly 2 bytes"));
-    if flags & FLAGS_RESERVED_MASK != 0 {
+    if flags & !allowed_flags != 0 {
         // §6.1: "bits 1-15 — MUST be zero; a set bit denies." Never
         // ignored, never masked off silently.
         return Err(FabricError::Protocol(
@@ -397,12 +471,19 @@ fn decode_frame_raw(
     let nonce: [u8; NONCE_LEN] = frame[NONCE_OFFSET..NONCE_OFFSET + NONCE_LEN]
         .try_into()
         .expect("slice of exactly 24 bytes");
-    let header = &frame[0..HEADER_LEN];
-    let aad = frame_aad(header, topic, sender_device_id)?;
+    let header: [u8; HEADER_LEN] = frame[0..HEADER_LEN]
+        .try_into()
+        .expect("slice of exactly 52 bytes");
+    let aad = frame_aad(&header, topic, sender_device_id)?;
     let ciphertext = &frame[HEADER_LEN..];
 
     let plaintext = sealing::decrypt(content_key, &nonce, ciphertext, &aad)?;
-    Ok((flags, plaintext))
+    Ok(OpenedFrame {
+        flags,
+        header,
+        nonce,
+        plaintext,
+    })
 }
 
 /// §6.3's AAD: `header ‖ len16(topic) ‖ topic_utf8 ‖ len16(sender_device_id) ‖ sender_device_id_utf8`.
@@ -410,7 +491,11 @@ fn decode_frame_raw(
 /// `header` MUST be exactly the 52-byte `QRE1` header (bytes `0..52`) — the
 /// two call sites in this module both build it that way; this function does
 /// not itself validate its length beyond what `extend_from_slice` implies.
-fn frame_aad(header: &[u8], topic: &str, sender_device_id: &str) -> Result<Vec<u8>, FabricError> {
+pub(crate) fn frame_aad(
+    header: &[u8],
+    topic: &str,
+    sender_device_id: &str,
+) -> Result<Vec<u8>, FabricError> {
     let topic_bytes = topic.as_bytes();
     let topic_len: u16 = topic_bytes
         .len()

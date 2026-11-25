@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::error::FabricError;
+use crate::frame_sig::{AuthError, AuthenticatedDelivery, DeliveryOrigin, FrameAuthenticator};
 use crate::pairing::DeviceKeypair;
 use crate::raw::{RawFrame, StrictOpenError, SESSION_TAG_MIN};
 use crate::transport::{self, TransportRx, TransportTx};
@@ -161,13 +162,37 @@ pub struct PublishReceipt {
 pub struct Subscription {
     pub subscription_id: String,
     pub topic: String,
-    rx: mpsc::Receiver<Delivery>,
+    rx: mpsc::Receiver<Inbound>,
+}
+
+/// What the read task hands a subscription: the delivery and the one wire
+/// fact `Delivery` does not carry (`DDeliver.retained`).
+struct Inbound {
+    delivery: Delivery,
+    retained: bool,
 }
 
 impl Subscription {
     /// Receive next delivery from subscription.
     pub async fn next(&mut self) -> Option<Delivery> {
-        self.rx.recv().await
+        self.rx.recv().await.map(|i| i.delivery)
+    }
+
+    /// [`next`](Self::next), plus how the delivery arrived: a live publish
+    /// ([`DeliveryOrigin::Live`]) or a retained last value replayed at
+    /// subscribe time ([`DeliveryOrigin::RetainedReplay`], from
+    /// `DDeliver.retained`). `Delivery` itself does not carry that bit, so the
+    /// authenticated receive path needs this method to tell the two apart
+    /// ([`open_authenticated`](Self::open_authenticated), step 3).
+    pub async fn next_with_origin(&mut self) -> Option<(Delivery, DeliveryOrigin)> {
+        self.rx.recv().await.map(|i| {
+            let origin = if i.retained {
+                DeliveryOrigin::RetainedReplay
+            } else {
+                DeliveryOrigin::Live
+            };
+            (i.delivery, origin)
+        })
     }
 
     /// Decrypt a sealed delivery (E1) if encrypted with qr.seal/box sentinel.
@@ -259,12 +284,11 @@ impl Subscription {
     /// sibling's id and the stamp follows. Sender authentication is a
     /// separate piece of work.
     ///
-    // TODO(sender-auth): the sender check plugs in HERE, after the seal opens
-    // and before the plaintext is returned: verify an in-seal signature by
-    // `delivery.sender_device_id` against a roster-verified key (or rely on a
-    // hub that mandates proof-of-possession). Deliberately not done in S1a.
-    // The marker test is `sender_check_plugs_in_at_open_strict` in
-    // tests/live_hearth_sdk_primitives.rs.
+    /// **Sender authentication is
+    /// [`open_authenticated`](Self::open_authenticated)** (S1c), a separate
+    /// method: this one is unchanged and still proves only "some household
+    /// member sealed it". A receiver that acts on *who* sent a frame must use
+    /// `open_authenticated`.
     pub fn open_strict(
         &self,
         delivery: Delivery,
@@ -288,6 +312,37 @@ impl Subscription {
             payload_type: Some(inner),
             ..delivery
         })
+    }
+
+    /// Open a sealed delivery **and authenticate who sent it** (S1c, layer B
+    /// of the Hearth sender-authentication design): the sealed frame must
+    /// carry an Ed25519 signature by `delivery.sender_device_id` that verifies
+    /// against the **verified roster**, inside the freshness window, and not
+    /// seen before. Ten checks, in a fixed order, each failing closed with its
+    /// own [`AuthError`] variant: see [`crate::frame_sig`] for the table.
+    ///
+    /// `origin` says how `delivery` arrived: pass what
+    /// [`next_with_origin`](Self::next_with_origin) returned, or
+    /// [`DeliveryOrigin::CatchUp`] for a member of a
+    /// [`FabricClient::catch_up`] page. Anything but `Live` is refused.
+    ///
+    /// Unlike [`open_strict`](Self::open_strict) this is `async` (a miss in the
+    /// roster cache refetches the roster) and needs a
+    /// [`FrameAuthenticator`], which owns the roster cache and the replay
+    /// memory. Pair it with
+    /// [`FabricClient::publish_signed_typed_no_retain`] on the sending side.
+    ///
+    /// `open_strict` and `decrypt_if_sealed` are unchanged.
+    pub async fn open_authenticated(
+        &self,
+        delivery: Delivery,
+        origin: DeliveryOrigin,
+        content_key: &crate::sealing::SymmetricKey,
+        authenticator: &FrameAuthenticator,
+    ) -> Result<AuthenticatedDelivery, AuthError> {
+        authenticator
+            .authenticate(delivery, origin, &self.topic, content_key)
+            .await
     }
 }
 
@@ -763,9 +818,9 @@ struct Shared {
     /// Outstanding request tags → reply channels.
     pending: Mutex<HashMap<u32, ReplyTx>>,
     /// Subscribes in flight: tag → the delivery channel to register on RSubscribe.
-    pending_subs: Mutex<HashMap<u32, mpsc::Sender<Delivery>>>,
+    pending_subs: Mutex<HashMap<u32, mpsc::Sender<Inbound>>>,
     /// Live subscriptions: subscription_id → delivery channel.
-    subs: Mutex<HashMap<String, mpsc::Sender<Delivery>>>,
+    subs: Mutex<HashMap<String, mpsc::Sender<Inbound>>>,
     /// `TPair(INITIATE)`/`TPair(CLAIM)` in flight: tag → the waiter to
     /// rekey into `pending_pair_events` once the reply reveals the
     /// hub-generated `pair_session_id`. Mirrors `pending_subs`'s
@@ -1578,6 +1633,43 @@ impl FabricClient {
             plaintext,
         )?;
         self.publish_no_retain(topic, encrypted_frame, Some("qr.seal/box".to_string()))
+            .await
+    }
+
+    /// Sealed, **signed**, and not retained (S1c): the sending half of sender
+    /// authentication. Like
+    /// [`publish_encrypted_typed_no_retain`](Self::publish_encrypted_typed_no_retain),
+    /// but the frame carries `flags` bit 1 and a signature by `identity` over
+    /// the header, topic, this session's device id, a timestamp and a digest of
+    /// the content (`qr-frame-sig-v1`, [`crate::frame_sig`]). The receiver
+    /// checks it with [`Subscription::open_authenticated`].
+    ///
+    /// `identity` MUST be the key registered for this session's device id.
+    /// There is deliberately no retained variant: a signed request is
+    /// ephemeral traffic.
+    ///
+    /// **Never send this toward a reader that has not been upgraded.** An
+    /// older `decode_frame` denies bit 1 (fail closed, by design), so such a
+    /// reader drops the frame, and the typed/untyped decrypt paths in this
+    /// crate that predate S1c do the same.
+    pub async fn publish_signed_typed_no_retain(
+        &self,
+        topic: &str,
+        content_key: &crate::sealing::SymmetricKey,
+        key_id: [u8; 16],
+        identity: &DeviceKeypair,
+        payload_type: &str,
+        plaintext: &[u8],
+    ) -> Result<PublishReceipt, FabricError> {
+        let frame = crate::frame_sig::encode_signed_frame(
+            content_key,
+            key_id,
+            topic,
+            &crate::frame_sig::FrameSigner::new(&self.session.device_id, identity, now_ms()),
+            Some(payload_type),
+            plaintext,
+        )?;
+        self.publish_no_retain(topic, frame, Some("qr.seal/box".to_string()))
             .await
     }
 
@@ -2409,16 +2501,9 @@ async fn dispatch(env: Envelope, shared: &Arc<Shared>) {
                     .cloned()
             };
             if let Some(tx) = tx {
-                let delivery = Delivery {
-                    topic: d.topic,
-                    message_id: d.message_id,
-                    sender_device_id: d.sender_device_id,
-                    sender_account_id: d.sender_account_id,
-                    server_time_ms: d.server_time_ms,
-                    payload: d.payload,
-                    payload_type: d.payload_type,
-                };
-                let _ = tx.send(delivery).await;
+                let retained = d.retained;
+                let delivery = delivery_from_wire(d);
+                let _ = tx.send(Inbound { delivery, retained }).await;
             } else {
                 tracing::debug!("delivery for unknown subscription (ignored)");
             }
@@ -2768,6 +2853,9 @@ mod tests {
                         let _ = hub_out_tx.send(r).await;
                         // Push a delivery in the very next frame — exercises the
                         // race-free registration path.
+                        // A topic containing "retained-replay" gets a retained
+                        // last-value delivery, so the origin bit can be tested.
+                        let retained = ts.topic.contains("retained-replay");
                         let d = env_of(
                             0,
                             Body::DDeliver(v1::DDeliver {
@@ -2776,7 +2864,7 @@ mod tests {
                                 message_id: "m-1".to_string(),
                                 sender_device_id: "dev-peer".to_string(),
                                 sender_account_id: "acct-mock".to_string(),
-                                retained: false,
+                                retained,
                                 server_time_ms: 2,
                                 payload: b"pushed".to_vec(),
                                 payload_type: None,
@@ -3908,6 +3996,73 @@ mod tests {
             payload,
             payload_type: Some("qr.seal/box".into()),
         }
+    }
+
+    /// `Delivery` has no `retained` field, so `next_with_origin` is how a
+    /// receiver learns that a delivery was a retained replay (S1c step 3).
+    #[tokio::test]
+    async fn next_with_origin_carries_the_wire_retained_bit() {
+        let c = mock_client(false).await;
+        let mut live = c.subscribe("account/acct-mock/device/x").await.unwrap();
+        let (d, origin) = live.next_with_origin().await.expect("delivery");
+        assert_eq!(d.payload, b"pushed");
+        assert_eq!(origin, DeliveryOrigin::Live);
+
+        let mut kept = c
+            .subscribe("account/acct-mock/device/retained-replay")
+            .await
+            .unwrap();
+        let (_, origin) = kept.next_with_origin().await.expect("delivery");
+        assert_eq!(origin, DeliveryOrigin::RetainedReplay);
+        // `next()` is unchanged and still yields the bare delivery.
+        let mut again = c.subscribe("account/acct-mock/device/y").await.unwrap();
+        assert_eq!(again.next().await.expect("delivery").payload, b"pushed");
+    }
+
+    /// The signing publish puts a bit-1 frame on an EPHEMERAL publish with
+    /// the sentinel type and this session's device id bound in the signature.
+    #[tokio::test]
+    async fn publish_signed_typed_no_retain_sends_an_ephemeral_signed_sealed_frame() {
+        let (c, seen) = recording_client().await;
+        let key = crate::sealing::SymmetricKey::from_bytes([3; 32]);
+        let kp = DeviceKeypair::generate();
+        c.publish_signed_typed_no_retain("account/a/device/z", &key, [4; 16], &kp, "svc/1", b"hi")
+            .await
+            .expect("publish");
+        let pubs: Vec<v1::TPublish> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(
+                |f| match decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap().body {
+                    Some(Body::TPublish(t)) => Some(t),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(pubs.len(), 1);
+        let p = &pubs[0];
+        assert_eq!(
+            p.retention_class,
+            v1::RetentionClass::Ephemeral as i32,
+            "never retained"
+        );
+        assert_eq!(p.payload_type.as_deref(), Some("qr.seal/box"));
+        // bits 0 and 1 set, and the older decode path refuses it.
+        assert_eq!(&p.payload[6..8], &3u16.to_be_bytes());
+        assert!(
+            crate::payload::decode_frame(&p.payload, &key, "account/a/device/z", "dev-test")
+                .is_err()
+        );
+        let opened =
+            crate::payload::open_frame(&p.payload, &key, "account/a/device/z", "dev-test", 0x0003)
+                .expect("opens for this session's device id");
+        let now = now_ms();
+        let signed_at = i64::from_be_bytes(opened.plaintext[0..8].try_into().unwrap());
+        assert!(
+            (now - signed_at).abs() < 5_000,
+            "stamped with the current time"
+        );
     }
 
     fn bare_subscription(topic: &str) -> Subscription {
