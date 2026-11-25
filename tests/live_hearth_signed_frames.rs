@@ -183,6 +183,8 @@ impl Member {
 struct World {
     account: String,
     authority_root: [u8; 32],
+    /// device-0's identity key seed (device-0 is the household root).
+    device0_seed: [u8; 32],
     a: Member,
     b: Member,
     c: Member,
@@ -305,6 +307,7 @@ async fn setup() -> World {
     World {
         account,
         authority_root,
+        device0_seed: device0_kp.to_bytes(),
         a,
         b,
         c,
@@ -847,4 +850,111 @@ async fn plaintext_and_unsigned_seals_are_refused() {
     assert_refused!(c_opens(&w, &sub_c, d, origin).await, AuthError::Unsigned);
     expect_silence(&mut sub_c, "nothing else queued").await;
     let _ = w.authority_root;
+}
+
+/// XREVIEW-7 R1, against the real hub. The hub mints `new_device_id` at CLAIM
+/// and relays it in `DPairClaim`. A hostile hub that rewrites it to an existing
+/// device's id, to get the user's approval of an attacker's device attested
+/// under that id, is simulated by a relay between device-0 and the hub that
+/// rewrites the relayed claim. `pair_approve` must refuse (the real roster
+/// serves an entry for A's id), sign nothing, and the claimant must not be
+/// paired; A's roster entry is unchanged.
+#[tokio::test]
+async fn a_claim_relayed_with_an_existing_device_id_is_not_approved() {
+    use async_trait::async_trait;
+    use fabric_kit::transport::{ws_connect, TransportRx};
+    use message_kit::{decode, encode, Body, Envelope, MAX_ENVELOPE_BYTES};
+
+    struct RewriteClaimId {
+        inner: Box<dyn TransportRx>,
+        to: String,
+    }
+    #[async_trait]
+    impl TransportRx for RewriteClaimId {
+        async fn recv(&mut self) -> Option<Result<Vec<u8>, fabric_kit::FabricError>> {
+            let frame = match self.inner.recv().await? {
+                Ok(f) => f,
+                Err(e) => return Some(Err(e)),
+            };
+            let Ok(mut env) = decode(frame.as_slice(), MAX_ENVELOPE_BYTES) else {
+                return Some(Ok(frame));
+            };
+            if let Some(Body::DPairClaim(c)) = env.body.as_mut() {
+                c.new_device_id = self.to.clone();
+                let rewritten: Envelope = env;
+                return Some(Ok(encode(&rewritten).expect("encode").to_vec()));
+            }
+            Some(Ok(frame))
+        }
+    }
+
+    let _serial = serial_guard().await;
+    if !stack_available().await {
+        return;
+    }
+    let w = setup().await;
+    let device0_kp = DeviceKeypair::from_bytes(w.device0_seed);
+
+    // device-0, reached through the hostile relay.
+    let (tx, rx) = ws_connect(&hub_url()).await.expect("ws");
+    let relayed = FabricClient::connect_signed_over(
+        tx,
+        Box::new(RewriteClaimId {
+            inner: rx,
+            to: w.a.id().to_string(),
+        }),
+        "dev-token",
+        "device-0",
+        "acct-dev",
+        &device0_kp,
+    )
+    .await
+    .expect("device-0 connects through the relay");
+
+    let (initiated, waiter) = relayed
+        .pair_initiate("r1 evil tablet")
+        .await
+        .expect("initiate");
+    let evil = DeviceKeypair::generate();
+    let (_acked, pending) =
+        FabricClient::pair_claim(&hub_url(), &initiated.pair_session_id, &evil, "evil tablet")
+            .await
+            .expect("claim");
+    let notice = waiter.wait(Duration::from_secs(5)).await.expect("notice");
+    assert_eq!(
+        notice.new_device_id,
+        w.a.id(),
+        "the relay put A's id on the claim"
+    );
+
+    let res = relayed
+        .pair_approve(&initiated.pair_session_id, &device0_kp, &notice)
+        .await;
+    match res {
+        Err(fabric_kit::FabricError::Protocol(m)) => {
+            assert!(m.contains("already in use"), "{m}")
+        }
+        Err(other) => panic!("expected a Protocol refusal, got {other:?}"),
+        Ok(_) => panic!("device-0 approved an attacker's device under A's id"),
+    }
+    // The claimant was not paired.
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(1500),
+        pending.wait_for_result(Duration::from_secs(1)),
+    )
+    .await;
+    assert!(
+        !matches!(outcome, Ok(Ok(PairOutcome::Approved(_)))),
+        "the attacker's device must not be approved"
+    );
+    // A's roster entry is still A's.
+    let fetched =
+        w.c.client
+            .fetch_roster(&[w.a.id().to_string()], &w.authority_root)
+            .await
+            .expect("roster");
+    assert_eq!(
+        fetched.entries.get(w.a.id()).map(|e| e.ed25519_pubkey),
+        Some(w.a.identity.public_key_bytes())
+    );
 }

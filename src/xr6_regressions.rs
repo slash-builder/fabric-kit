@@ -36,6 +36,8 @@ struct Roster {
     /// Serve entries as v1-attested (no sealing key), as a hub relabelling a
     /// v1 attestation would.
     v1_only: std::sync::atomic::AtomicBool,
+    /// Make every fetch fail (after `delay_ms`).
+    fail: std::sync::atomic::AtomicBool,
 }
 
 struct R(Arc<Roster>);
@@ -46,6 +48,9 @@ impl RosterSource for R {
         self.0.fetches.fetch_add(1, Ordering::SeqCst);
         if self.0.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.0.delay_ms)).await;
+        }
+        if self.0.fail.load(Ordering::SeqCst) {
+            return Err(FabricError::Transport("roster withheld".into()));
         }
         let entries = self
             .0
@@ -87,6 +92,7 @@ fn roster(keys: &[(&str, [u8; 32])], delay_ms: u64) -> Arc<Roster> {
         fetches: AtomicUsize::new(0),
         delay_ms,
         v1_only: std::sync::atomic::AtomicBool::new(false),
+        fail: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
@@ -206,8 +212,8 @@ async fn xr_f7_one_sender_cannot_fill_the_replay_memory_and_starve_the_rest() {
         clock.clone(),
         AuthConfig::default().replay_capacity(8),
     );
-    // capacity 8 => B's default share is 4.
-    for _ in 0..4 {
+    // capacity 8 => B's default share is a quarter, 2.
+    for _ in 0..2 {
         let f = signed(&key, &b, "dev-b", T0);
         au.authenticate(
             delivery(f, "dev-b", T0),
@@ -232,7 +238,7 @@ async fn xr_f7_one_sender_cannot_fill_the_replay_memory_and_starve_the_rest() {
         "B past its share: {r:?}"
     );
     // A is unaffected, up to its own share.
-    for _ in 0..4 {
+    for _ in 0..2 {
         let honest = signed(&key, &a, "dev-a", T0);
         let r = au
             .authenticate(
@@ -570,6 +576,21 @@ impl TransportRx for Rx {
 /// A mock hub that completes the handshake and records every frame the client
 /// sends, so a test can say what did and did not go out.
 async fn recording_hub() -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
+    recording_hub_with(HubRoster::Empty).await
+}
+
+/// How the mock hub answers `TRoster`.
+#[derive(Clone)]
+enum HubRoster {
+    /// A roster with no entry for what is asked.
+    Empty,
+    /// A roster that serves an entry for each of these ids when asked.
+    Has(Vec<String>),
+    /// `RError`.
+    Fails,
+}
+
+async fn recording_hub_with(roster_mode: HubRoster) -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
     let (c_tx, mut hub_rx) = mpsc::channel::<Vec<u8>>(32);
     let (hub_tx, c_rx) = mpsc::channel::<Vec<u8>>(32);
     let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
@@ -591,6 +612,26 @@ async fn recording_hub() -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
                     server_time_ms: 1,
                     ..Default::default()
                 })),
+                Body::TRoster(t) => Some(match &roster_mode {
+                    HubRoster::Fails => Body::RError(v1::RError {
+                        code: 91,
+                        message: "roster unavailable".into(),
+                        details: Vec::new(),
+                    }),
+                    HubRoster::Empty => Body::RRoster(v1::RRoster::default()),
+                    HubRoster::Has(ids) => Body::RRoster(v1::RRoster {
+                        entries: t
+                            .device_ids
+                            .iter()
+                            .filter(|id| ids.contains(id))
+                            .map(|id| v1::RosterEntry {
+                                device_id: id.clone(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }),
+                }),
                 _ => None,
             };
             if let Some(b) = reply {
@@ -814,4 +855,253 @@ fn xr_fuzz_inner_parsers_never_panic() {
         let _ = crate::raw::RawFrame::parse(b.clone());
         let _ = crate::payload::split_inner_payload_type(&b);
     }
+}
+
+// ---------------------------------------------------------------------------
+// XREVIEW-7 (R1 to R4), the second round.
+// ---------------------------------------------------------------------------
+
+/// R2. With the default share (a quarter of the bound) two colluding roster
+/// members cannot fill the replay memory and starve a third sender; it takes
+/// four. The reviewer's variant (two senders at capacity 8) now leaves room.
+#[tokio::test]
+async fn xr7_r2_two_senders_cannot_fill_the_replay_memory() {
+    let key = SymmetricKey::from_bytes([9; 32]);
+    let (a, b, c) = (
+        DeviceKeypair::generate(),
+        DeviceKeypair::generate(),
+        DeviceKeypair::generate(),
+    );
+    let roster_of = || {
+        roster(
+            &[
+                ("dev-a", a.public_key_bytes()),
+                ("dev-b", b.public_key_bytes()),
+                ("dev-x", c.public_key_bytes()),
+                ("dev-y", DeviceKeypair::generate().public_key_bytes()),
+            ],
+            0,
+        )
+    };
+    let clock = Arc::new(AtomicI64::new(T0));
+    let au = authn(roster_of(), clock, AuthConfig::default().replay_capacity(8));
+    for (kp, id) in [(&b, "dev-b"), (&c, "dev-x")] {
+        // Each tries four; a quarter of the bound (2) is all it gets.
+        let mut accepted = 0;
+        for _ in 0..4 {
+            let f = signed(&key, kp, id, T0);
+            let r = au
+                .authenticate(
+                    delivery(f, id, T0),
+                    DeliveryOrigin::Live,
+                    &own_topic(),
+                    &key,
+                )
+                .await;
+            match r {
+                Ok(_) => accepted += 1,
+                Err(AuthError::SenderReplayQuota { .. }) => {}
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(accepted, 2, "{id} may hold a quarter of the memory");
+    }
+    let r = au
+        .authenticate(
+            delivery(signed(&key, &a, "dev-a", T0), "dev-a", T0),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(r.is_ok(), "two senders at their share leave room: {r:?}");
+    // The defaults: a quarter of the bound is 16 384, which covers a sender at
+    // the hub's whole account cap (50/s x 240 s = 12 000) over the retention.
+    let cfg = AuthConfig::default();
+    assert_eq!(cfg.effective_per_sender_for_tests(), 16_384);
+    // (A compile-time check: a share covers the hub's whole account cap.)
+    const HUB_ACCOUNT_CAP_OVER_RETENTION: usize = 50 * 240;
+    const _: () = assert!(DEFAULT_REPLAY_CAPACITY / 4 >= HUB_ACCOUNT_CAP_OVER_RETENTION);
+}
+
+/// R3. A roster fetch that FAILS (after a long wait) must not be retried by
+/// every task that waited behind it. 32 concurrent unknown senders, a roster
+/// that withholds its reply for 300 ms and then errors: one fetch, and all 32
+/// come back at about the cost of one, not 32 in series.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xr7_r3_a_failing_roster_fetch_is_shared_by_the_waiters() {
+    let key = SymmetricKey::from_bytes([9; 32]);
+    let r = roster(&[], 300);
+    r.fail.store(true, Ordering::SeqCst);
+    let clock = Arc::new(AtomicI64::new(T0));
+    let au = Arc::new(authn(r.clone(), clock.clone(), AuthConfig::default()));
+    let started = std::time::Instant::now();
+    let mut hs = Vec::new();
+    for i in 0..32 {
+        let au = au.clone();
+        let key = SymmetricKey::from_bytes([9; 32]);
+        let kp = DeviceKeypair::generate();
+        hs.push(tokio::spawn(async move {
+            let id = format!("ghost-{i}");
+            let f = signed(&key, &kp, &id, T0);
+            au.authenticate(
+                delivery(f, &id, T0),
+                DeliveryOrigin::Live,
+                &own_topic(),
+                &key,
+            )
+            .await
+        }));
+    }
+    for h in hs {
+        assert!(matches!(
+            h.await.unwrap(),
+            Err(AuthError::RosterUnavailable(_))
+        ));
+    }
+    assert_eq!(
+        r.fetches.load(Ordering::SeqCst),
+        1,
+        "one failed fetch, shared"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "32 waiters took {:?}; they retried in series",
+        started.elapsed()
+    );
+    // After the backoff window the next miss fetches again, and a recovered
+    // roster is used.
+    r.fail.store(false, Ordering::SeqCst);
+    clock.fetch_add(DEFAULT_ROSTER_FAILURE_BACKOFF_MS + 1, Ordering::SeqCst);
+    let kp = DeviceKeypair::generate();
+    r.keys
+        .lock()
+        .unwrap()
+        .insert("dev-n".into(), kp.public_key_bytes());
+    let now = clock.load(Ordering::SeqCst);
+    let f = signed(&key, &kp, "dev-n", now);
+    let res = au
+        .authenticate(
+            delivery(f, "dev-n", now),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(r.fetches.load(Ordering::SeqCst), 2);
+}
+
+/// A v2 claim by an attacker-held device, carrying `new_device_id` as relayed
+/// by the hub (the reviewer's builder).
+fn v2_notice(new_device_id: &str) -> PairClaimNotice {
+    use crate::client::PairClaimSealing;
+    let evil = DeviceKeypair::generate();
+    let x = sealing::SealingKeypair::generate().public_key_bytes();
+    let bind = sealing::cross_sign_sealing_key(&evil, &x, T0);
+    PairClaimNotice {
+        new_device_pubkey: evil.public_key_bytes().to_vec(),
+        proposed_device_name: "Kitchen tablet".into(),
+        new_device_id: new_device_id.into(),
+        sealing: Some(PairClaimSealing {
+            x25519_pubkey: x.to_vec(),
+            binding_sig: bind.to_vec(),
+            created_at_ms: T0,
+        }),
+    }
+}
+
+/// R1 (the reviewer's `xr7_pair_approve_signs_v2_for_an_existing_device_id`,
+/// converted). The hub mints `new_device_id` and relays it, and a v2
+/// attestation binds that id. Before the fix `pair_approve` signed for any id,
+/// including an existing device's, so a hub could later serve only the
+/// attacker's entry for it (one copy: no duplicate-id rule fires). Now it signs
+/// only for an unused canonical UUIDv4, and refuses, signing nothing, when the
+/// id is a human label or a fixed id (`dev-a`, `device-0`: the reviewer's exact
+/// attack), the roster serves an entry for it, this client already knows it, or
+/// the roster question cannot be answered.
+#[tokio::test]
+async fn xr7_r1_pair_approve_refuses_an_id_that_exists_or_may_exist() {
+    let approver = DeviceKeypair::generate();
+    let taken = "5d0f6f0e-4b5e-4f0a-9a52-6a7b8c9d0e1f";
+    let fresh = "0b6ea5c4-1c4e-4f43-8f43-2f3c1d5a7e90";
+
+    // The reviewer's attack: the hub reuses an existing device's id; plus
+    // non-canonical forms.
+    for bad_id in [
+        "dev-a",
+        "device-0",
+        "",
+        "5D0F6F0E-4B5E-4F0A-9A52-6A7B8C9D0E1F",
+    ] {
+        let (client, seen) = recording_hub().await;
+        let res = client
+            .pair_approve("ps-1", &approver, &v2_notice(bad_id))
+            .await;
+        assert!(matches!(res, Err(FabricError::Protocol(_))), "{bad_id:?}");
+        assert!(
+            approvals_seen(&seen).is_empty(),
+            "{bad_id:?}: nothing signed"
+        );
+    }
+    // A well-formed id the roster says exists.
+    let (client, seen) = recording_hub_with(HubRoster::Has(vec![taken.into()])).await;
+    let res = client
+        .pair_approve("ps-1", &approver, &v2_notice(taken))
+        .await;
+    assert!(matches!(res, Err(FabricError::Protocol(_))));
+    assert!(approvals_seen(&seen).is_empty());
+    // The hub omits it from the reply, but this client already knows the id
+    // (seeded from its own device list): the approver's own view wins.
+    let (client, seen) = recording_hub().await;
+    client.note_known_devices([taken.to_string()]);
+    let res = client
+        .pair_approve("ps-1", &approver, &v2_notice(taken))
+        .await;
+    assert!(matches!(res, Err(FabricError::Protocol(_))));
+    assert!(approvals_seen(&seen).is_empty());
+    // Fail closed: a roster that cannot be fetched is a refusal.
+    let (client, seen) = recording_hub_with(HubRoster::Fails).await;
+    let res = client
+        .pair_approve("ps-1", &approver, &v2_notice(fresh))
+        .await;
+    assert!(matches!(res, Err(FabricError::Protocol(_))));
+    assert!(approvals_seen(&seen).is_empty());
+
+    // Control: an unused canonical UUIDv4 is signed, and the attestation binds
+    // exactly that id.
+    let (client, seen) = recording_hub().await;
+    let notice = v2_notice(fresh);
+    let _ = tokio::time::timeout(
+        Duration::from_millis(400),
+        client.pair_approve("ps-1", &approver, &notice),
+    )
+    .await;
+    let sent = seen.lock().unwrap().iter().find_map(|f| {
+        match decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap().body {
+            Some(Body::TPair(v1::TPair {
+                step_body: Some(v1::t_pair::StepBody::Approve(a)),
+                ..
+            })) => Some((a.signature, a.signed_at_ms)),
+            _ => None,
+        }
+    });
+    let (sig, signed_at) = sent.expect("an unused id is approved");
+    let ed: [u8; 32] = notice.new_device_pubkey.clone().try_into().unwrap();
+    let x: [u8; 32] = notice
+        .sealing
+        .as_ref()
+        .unwrap()
+        .x25519_pubkey
+        .clone()
+        .try_into()
+        .unwrap();
+    assert!(crate::attestation::verify_attestation_v2(
+        &approver.public_key_bytes(),
+        &sig.try_into().unwrap(),
+        fresh,
+        &ed,
+        &x,
+        signed_at,
+    ));
 }

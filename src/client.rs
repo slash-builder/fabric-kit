@@ -1121,6 +1121,13 @@ fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn Transpo
 pub struct FabricClient {
     core: Core,
     session: SessionInfo,
+    /// Device ids this client has seen vouched for in this session: its own,
+    /// every id in a verified roster it fetched, every device it approved, and
+    /// whatever the application seeded ([`FabricClient::note_known_devices`]).
+    /// `pair_approve` refuses to sign an attestation for any of them
+    /// (XREVIEW-7 R1): it is the approver's own view, which a hub that can
+    /// omit a device from one roster reply cannot rewrite.
+    known_devices: Mutex<std::collections::HashSet<String>>,
 }
 
 impl FabricClient {
@@ -1171,6 +1178,25 @@ impl FabricClient {
         Self::connect_over_inner(tx, rx, bearer_token, device_id, Some(signer)).await
     }
 
+    /// [`connect_signed`](Self::connect_signed) over any transport pair: the
+    /// signed counterpart of [`connect_over`](Self::connect_over), for in-memory
+    /// mocks and for tests that put a hostile relay between a device and the
+    /// hub.
+    pub async fn connect_signed_over(
+        tx_half: Box<dyn TransportTx>,
+        rx_half: Box<dyn TransportRx>,
+        bearer_token: &str,
+        device_id: &str,
+        account_id: &str,
+        keypair: &DeviceKeypair,
+    ) -> Result<Self, FabricError> {
+        let signer = DeviceSigner {
+            account_id,
+            keypair,
+        };
+        Self::connect_over_inner(tx_half, rx_half, bearer_token, device_id, Some(signer)).await
+    }
+
     async fn connect_over_inner(
         tx_half: Box<dyn TransportTx>,
         rx_half: Box<dyn TransportRx>,
@@ -1208,6 +1234,18 @@ impl FabricClient {
         // Device proof-of-possession: sign (challenge ‖ account_id ‖ device_id)
         // with the device key, when both a signer and a challenge are present.
         // No challenge → no signature (graceful fallback to bearer-only).
+        // XREVIEW-7 R4: a challenge is exactly 32 bytes (what the hub issues).
+        // The signed material is `challenge ‖ account ‖ device` with no
+        // context string and no length prefix, so a hub that picked a longer
+        // or shorter "challenge" would choose how that message divides into
+        // fields. Anything but empty (no proof asked for) or 32 bytes is
+        // refused when this client is going to sign.
+        if signer.is_some() && !hello_challenge.is_empty() && hello_challenge.len() != 32 {
+            return Err(FabricError::Protocol(format!(
+                "refusing to sign a Hello challenge of {} bytes (a challenge is 32 bytes)",
+                hello_challenge.len()
+            )));
+        }
         let device_key_signature = match &signer {
             Some(s) if !hello_challenge.is_empty() => {
                 let mut msg = Vec::with_capacity(
@@ -1278,7 +1316,12 @@ impl FabricClient {
             }
         });
 
-        Ok(Self { core, session })
+        let known_devices = Mutex::new(std::collections::HashSet::from([device_id.to_string()]));
+        Ok(Self {
+            core,
+            session,
+            known_devices,
+        })
     }
 
     /// Facts about this session (account, other devices' presence at Hello).
@@ -1854,11 +1897,94 @@ impl FabricClient {
                 )))
             }
         };
-        crate::roster::verify_roster(
+        let verified = crate::roster::verify_roster(
             &reply,
             known_authority_root_pubkey,
             &self.session.account_id,
-        )
+        )?;
+        self.note_known_devices(verified.entries.keys().cloned());
+        Ok(verified)
+    }
+
+    /// Record device ids this application knows to exist (for example from its
+    /// own persisted device list), so [`pair_approve`](Self::pair_approve)
+    /// will never sign a v2 attestation that gives a new device one of them.
+    /// A client also learns ids by itself: its own, those in a verified
+    /// [`fetch_roster`](Self::fetch_roster), and those it approves.
+    pub fn note_known_devices<I>(&self, ids: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        if let Ok(mut known) = self.known_devices.lock() {
+            known.extend(ids);
+        }
+    }
+
+    /// XREVIEW-7 R1. The hub mints the new device's id at CLAIM and relays it,
+    /// and a v2 attestation binds that id to the claimant's keys. An id the
+    /// hub reuses from an existing device would let it later serve only the
+    /// new, attacker-held entry for that device, with one copy so no
+    /// duplicate-id rule could notice. So before signing, the approver
+    /// establishes that the id is unused:
+    ///
+    /// 1. it is a canonical UUIDv4 (what the hub mints), which rules out the
+    ///    fixed ids (`device-0`) and every human-chosen label;
+    /// 2. it is not an id this client already knows (its own, a verified roster
+    ///    entry seen earlier, a device it approved, a seeded id);
+    /// 3. the hub's roster, asked for that id, serves **no entry for it**,
+    ///    verified or not (presence is all that matters: an entry that would
+    ///    not verify still means the id is taken). If the roster cannot be
+    ///    fetched the approval is refused: fail closed.
+    ///
+    /// This is not airtight against a hub that **omits** an existing device
+    /// from this one reply and whose id this client has never seen; no check
+    /// that asks the hub can be, and verifying the entries would not help (it
+    /// authenticates what is served, not what is left out). Seeding the
+    /// application's own device list with
+    /// [`note_known_devices`](Self::note_known_devices) is what closes that.
+    async fn ensure_new_device_id_is_unused(&self, new_device_id: &str) -> Result<(), FabricError> {
+        let canonical = uuid::Uuid::parse_str(new_device_id)
+            .ok()
+            .filter(|u| u.get_version_num() == 4 && u.hyphenated().to_string() == new_device_id);
+        if canonical.is_none() {
+            return Err(FabricError::Protocol(format!(
+                "refusing to approve: new_device_id {new_device_id:?} is not a canonical UUIDv4 \
+                 (the hub mints these; anything else may be an existing device's id)"
+            )));
+        }
+        let taken = |why: &str| {
+            FabricError::Protocol(format!(
+                "refusing to approve: new_device_id {new_device_id} is already in use ({why})"
+            ))
+        };
+        if self
+            .known_devices
+            .lock()
+            .map_err(|_| FabricError::Protocol("known-devices lock poisoned".into()))?
+            .contains(new_device_id)
+        {
+            return Err(taken("this device already knows it"));
+        }
+        let body = self
+            .core
+            .request(Body::TRoster(v1::TRoster {
+                device_ids: vec![new_device_id.to_string()],
+            }))
+            .await
+            .map_err(|e| {
+                FabricError::Protocol(format!(
+                    "refusing to approve: could not establish that new_device_id is unused: {e}"
+                ))
+            })?;
+        match body {
+            Body::RRoster(r) if r.entries.iter().any(|e| e.device_id == new_device_id) => {
+                Err(taken("the roster serves an entry for it"))
+            }
+            Body::RRoster(_) => Ok(()),
+            other => Err(FabricError::Protocol(format!(
+                "refusing to approve: expected RRoster, got {other:?}"
+            ))),
+        }
     }
 
     /// Seal a household content key to every eligible device on a
@@ -2218,6 +2344,12 @@ impl FabricClient {
     /// `notice.new_device_id`, the claimed Ed25519 identity key, and the
     /// claimed X25519 sealing key. `None` → the pre-F7 bare-pubkey v1
     /// signature, unchanged.
+    ///
+    /// **Refused before anything is signed** (XREVIEW-6 F1, XREVIEW-7 R1): a
+    /// `new_device_pubkey` that is not 32 bytes; and, on the v2 branch, a
+    /// `new_device_id` that is not a canonical UUIDv4 or that is already in use
+    /// (see [`note_known_devices`](Self::note_known_devices); the roster is
+    /// asked, and an unanswered question is a refusal).
     pub async fn pair_approve(
         &self,
         pair_session_id: &str,
@@ -2252,6 +2384,13 @@ impl FabricClient {
                 "refusing to approve: new_device_pubkey is {} bytes, not a 32-byte Ed25519 key",
                 notice.new_device_pubkey.len()
             )));
+        }
+
+        // XREVIEW-7 R1: a v2 attestation binds `new_device_id`; make sure it is
+        // not an existing device's. (v1 binds no id.)
+        if notice.sealing.is_some() {
+            self.ensure_new_device_id_is_unused(&notice.new_device_id)
+                .await?;
         }
 
         let signed_at_ms = now_ms();
@@ -2309,10 +2448,13 @@ impl FabricClient {
             Body::RPair(v1::RPair {
                 step_body: Some(v1::r_pair::StepBody::Complete(c)),
                 ..
-            }) => Ok(PairApproved {
-                new_device_id: c.new_device_id,
-                new_device_name: c.new_device_name,
-            }),
+            }) => {
+                self.note_known_devices([c.new_device_id.clone()]);
+                Ok(PairApproved {
+                    new_device_id: c.new_device_id,
+                    new_device_name: c.new_device_name,
+                })
+            }
             other => Err(FabricError::Protocol(format!(
                 "expected RPair(Complete), got {other:?}"
             ))),
@@ -3049,6 +3191,41 @@ mod tests {
         let sig = Signature::from_bytes(&sig.try_into().expect("64-byte sig"));
         vk.verify(&expected_msg, &sig)
             .expect("client signed the right bytes with its device key");
+    }
+
+    /// XREVIEW-7 R4. The signed Hello message is `challenge ‖ account ‖ device`
+    /// with no length prefixes and no context, so a client that is about to
+    /// sign refuses a challenge that is not the 32 bytes a hub issues, before
+    /// anything is signed or sent. (The hub needs no matching check: it signs
+    /// nothing and verifies against the challenge it issued itself.) An empty
+    /// challenge (no proof asked for) still falls back to bearer-only, and a
+    /// client that is not signing does not care what the challenge is.
+    #[tokio::test]
+    async fn connect_signed_refuses_a_challenge_that_is_not_32_bytes() {
+        for len in [1usize, 31, 33, 64] {
+            let kp = DeviceKeypair::generate();
+            let (report_tx, mut report_rx) = mpsc::channel(1);
+            let (tx, rx) = spawn_challenge_hub(vec![0x5A; len], report_tx);
+            let signer = DeviceSigner {
+                account_id: "acct-paired",
+                keypair: &kp,
+            };
+            match FabricClient::connect_over_inner(tx, rx, "tok", "dev-42", Some(signer)).await {
+                Err(FabricError::Protocol(_)) => {}
+                Err(other) => panic!("{len} bytes: expected a Protocol refusal, got {other:?}"),
+                Ok(_) => panic!("{len} bytes: a client signed against an odd-length challenge"),
+            }
+            assert!(
+                report_rx.try_recv().is_err(),
+                "{len} bytes: THello must never have been sent"
+            );
+        }
+        // A plain (non-signing) connect ignores the challenge's length.
+        let (report_tx, _report_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_challenge_hub(vec![0x5A; 7], report_tx);
+        FabricClient::connect_over_inner(tx, rx, "tok", "dev-42", None)
+            .await
+            .expect("plain connect");
     }
 
     #[tokio::test]
