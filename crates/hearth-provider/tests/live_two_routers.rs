@@ -1525,10 +1525,12 @@ async fn a_signed_reply_from_the_right_device_with_the_wrong_request_id_is_dropp
     assert_eq!(a.provider.stats().replies_accepted, 1);
 }
 
-/// F3 (a). A request captured before B restarted is re-delivered to the
-/// restarted B. The replay memory is per process, so without a hold-off the new
-/// process serves it a second time; with the hold-off it does not, and it
-/// serves fresh requests once the hold-off has passed.
+/// F3 (a), R5. A request captured before B restarted is re-delivered to the
+/// restarted B. The replay memory is per process, so without the post-start
+/// gate the new process serves it a second time; with it the replay is refused
+/// (its signed time is before start + the cutoff) and a fresh request is served
+/// as soon as it is stamped after the cutoff, which is earlier than the long
+/// hold-off ends.
 #[tokio::test]
 async fn a_request_captured_before_a_restart_is_not_served_again_during_the_holdoff() {
     let _serial = serial_guard().await;
@@ -1577,15 +1579,19 @@ async fn a_request_captured_before_a_restart_is_not_served_again_during_the_hold
     .await;
     drop(b1); // the process restarts: replay memory gone
 
-    // Life 2, with a hold-off: the replay is dropped and counted, not served.
+    // Life 2, with the gate (hold-off 8 s, cutoff 1 s + the 5 s clock
+    // tolerance): the replay, stamped before this process started, is dropped
+    // and counted, not served.
+    let life2_started = Instant::now();
     let mut b2 = Node::start_with(&w, 1, allow(&[&a_id]), Duration::from_secs(10), |c| {
-        c.serve_holdoff = Duration::from_millis(2500)
+        c.serve_holdoff = Duration::from_secs(8);
+        c.serve_cutoff = Duration::from_secs(1);
     })
     .await;
     let (calls2, _) = b2.echo(&w);
     deliver(captured.clone()).await;
     let pb = b2.provider.clone();
-    wait_until("the replay to hit the hold-off", move || {
+    wait_until("the replay to hit the gate", move || {
         pb.stats().dropped_holdoff == 1
     })
     .await;
@@ -1594,14 +1600,15 @@ async fn a_request_captured_before_a_restart_is_not_served_again_during_the_hold
         0,
         "the replay was not served"
     );
-    // A fresh request after the hold-off is served.
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+    // R5: a FRESH request is served as soon as it is stamped after the cutoff
+    // (start + 1 s + 5 s tolerance), before the long hold-off (8 s) has passed.
+    tokio::time::sleep(Duration::from_millis(7000).saturating_sub(life2_started.elapsed())).await;
     let reply = a
         .router
         .messenger(a.provider.node_address(&b_id))
         .request(t_publish(&b_topic, SVC_ECHO, b"fresh"))
         .await
-        .expect("served after the hold-off");
+        .expect("served once stamped after the cutoff");
     assert_eq!(echoed(&reply), b"fresh");
     assert_eq!(calls2.load(Ordering::SeqCst), 1);
     drop(b2);

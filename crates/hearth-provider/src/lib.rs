@@ -53,10 +53,15 @@
 //! 3. a `DDeliver`'s `sender_device_id` is the authenticated sender;
 //! 4. a terminal reply answers a request this node sent **to that sender**,
 //!    with that request's `request_id`;
-//! 5. a request or delivery is not inside the **post-start hold-off**
-//!    ([`ProviderConfig::serve_holdoff`], default [`DEFAULT_SERVE_HOLDOFF`]):
-//!    the replay memory is per process, so for a while after a restart a frame
-//!    the previous process already served could be admitted again;
+//! 5. a request or delivery passes the **post-start gate**: the replay memory is
+//!    per process, so right after a restart a frame the previous process
+//!    already served could be admitted again. A request signed at or before
+//!    `start + `[`ProviderConfig::serve_cutoff`] (one window, 120 s) is
+//!    refused: every frame the previous process could have served is. That
+//!    makes a restarted node serve accurate senders after about 2 minutes. If
+//!    the wall clock steps after start, everything is refused until
+//!    [`ProviderConfig::serve_holdoff`] ([`DEFAULT_SERVE_HOLDOFF`], about 4
+//!    minutes) has passed;
 //! 6. the [`PeerPolicy`] admits the authenticated sender ([`DenyAll`] is the
 //!    default: a provider with no policy serves no one);
 //! 7. the sender is under its share of the **serving** slots
@@ -109,6 +114,7 @@ pub mod envelope;
 mod policy;
 mod provider;
 mod routes;
+mod serve_gate;
 mod slots;
 
 pub use addr::{device_topic, parse_device_topic};

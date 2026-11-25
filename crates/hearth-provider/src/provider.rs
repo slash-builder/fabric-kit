@@ -21,6 +21,7 @@ use crate::addr::{device_topic, parse_device_topic};
 use crate::envelope::{self, Kind as FrameKind, RequestId};
 use crate::policy::{PeerPolicy, PolicyRequest};
 use crate::routes::Routes;
+use crate::serve_gate::ServeGate;
 use crate::slots::{PeerSlots, SlotGuard};
 use crate::REPLY_PAYLOAD_TYPE;
 
@@ -38,14 +39,17 @@ pub const HUB_PUBLISH_PAYLOAD_MAX: usize = 64 * 1024;
 /// sealed.
 const SEAL_OVERHEAD_BUDGET: usize = 512;
 
-/// How long after start a provider does not serve: two freshness windows plus a
-/// millisecond. The replay memory is per process, so right after a restart a
-/// frame the previous process already served can be admitted once more; a frame
-/// stamped the full window ahead by a fast-clocked sender stays acceptable for
-/// two windows after it was first accepted (the S1c retention rule), so that is
-/// the longest a captured frame can still be replayed after the restart.
-/// Shorten it with [`ProviderConfig::serve_holdoff`] only if every sender's
-/// clock is known to be close (then one window is enough).
+/// The longest a freshly started provider refuses requests: two freshness
+/// windows plus a millisecond, on the monotonic clock. The replay memory is per
+/// process, so right after a restart a frame the previous process already
+/// served can be admitted once more; a frame stamped the full window ahead by a
+/// fast-clocked sender stays acceptable for two windows after it was first
+/// accepted (the S1c retention rule), so that is the longest a captured frame
+/// can still be replayed.
+///
+/// This is the **fallback** and the ceiling. Normally the timestamp cutoff
+/// ([`ProviderConfig::serve_cutoff`], one window) decides much sooner: see the
+/// `serve_gate` module for why it is sound and when it falls back to this.
 pub const DEFAULT_SERVE_HOLDOFF: Duration =
     Duration::from_millis((2 * fabric_kit::frame_sig::FRAME_SIG_WINDOW_MS + 1) as u64);
 
@@ -99,13 +103,24 @@ pub struct ProviderConfig {
     /// Requests being **served** at once (a handler is running, or its reply is
     /// being sent). Replies to this node's own requests never use these slots.
     pub max_serving: usize,
-    /// Do not serve requests or deliveries for this long after
+    /// The longest to refuse requests and deliveries after
     /// [`HearthProvider::start`] (frames are dropped and counted as
     /// `dropped_holdoff`); replies to this node's own requests are accepted
-    /// from the start. See [`DEFAULT_SERVE_HOLDOFF`] for why, and the default.
-    /// `Duration::ZERO` serves immediately (tests, or a node that accepts the
-    /// replay exposure).
+    /// from the start. This is the monotonic-clock fallback and ceiling; what
+    /// normally decides is `serve_cutoff`. Default [`DEFAULT_SERVE_HOLDOFF`].
+    /// `Duration::ZERO` disables the whole gate (tests, or a node that accepts
+    /// the replay exposure).
     pub serve_holdoff: Duration,
+    /// Refuse a request or delivery whose **signed** timestamp is at or before
+    /// `start + serve_cutoff` (plus a 5 s clock tolerance), for as long as the
+    /// `serve_holdoff` has not passed. Every frame the previous process could
+    /// have served was stamped no later than one freshness window after this
+    /// process started, so one window (the default, 120 s) closes the replay
+    /// gap; the node then serves accurate senders after about 2 minutes instead
+    /// of about 4. If the wall clock steps after start the cutoff is not
+    /// trusted and `serve_holdoff` applies in full. Do not set this below one
+    /// window unless every sender's clock is known to be close.
+    pub serve_cutoff: Duration,
     /// Largest message-kit frame (the whole envelope, not the application
     /// payload) this node will send or answer with. Defaults to
     /// [`DEFAULT_MAX_FRAME`]; never raise it above the hub's own publish cap.
@@ -136,6 +151,7 @@ impl ProviderConfig {
             max_in_flight_per_peer: 16,
             max_serving: 64,
             serve_holdoff: DEFAULT_SERVE_HOLDOFF,
+            serve_cutoff: Duration::from_millis(fabric_kit::frame_sig::FRAME_SIG_WINDOW_MS as u64),
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -315,9 +331,9 @@ struct Inner {
     auth_slots: Arc<PeerSlots>,
     /// Requests being served, per authenticated sender. Replies never use it.
     serve_slots: Arc<PeerSlots>,
-    /// Requests and deliveries are dropped until this instant (post-start
-    /// hold-off).
-    serve_from: Instant,
+    /// The post-start gate: refuses requests and deliveries a previous process
+    /// could have served (`serve_gate`).
+    gate: ServeGate,
     max_frame: usize,
     request_timeout: Duration,
 }
@@ -412,7 +428,12 @@ impl HearthProvider {
             stats: Stats::default(),
             auth_slots: PeerSlots::new(config.max_in_flight, config.max_in_flight_per_peer),
             serve_slots: PeerSlots::new(config.max_serving, config.max_in_flight_per_peer),
-            serve_from: Instant::now() + config.serve_holdoff,
+            gate: ServeGate::new(
+                config.serve_holdoff,
+                config.serve_cutoff,
+                now_ms(),
+                Instant::now(),
+            ),
             max_frame,
             request_timeout: config.request_timeout,
             client,
@@ -854,10 +875,16 @@ async fn handle_delivery(
         return;
     }
 
-    // HOLD-OFF. The replay memory is per process; for a while after start a
-    // frame the previous process served could be admitted again (XREVIEW-6 F3).
-    // Nothing is served until it has passed. (Its nonce is already recorded.)
-    if Instant::now() < inner.serve_from {
+    // POST-START GATE. The replay memory is per process; for a while after
+    // start a frame the previous process served could be admitted again
+    // (XREVIEW-6 F3). A request signed at or before start + one window is
+    // refused (every frame the previous process could have served is), and all
+    // requests are while the wall clock cannot be trusted (XREVIEW-7 R5). Its
+    // nonce is already recorded.
+    if inner
+        .gate
+        .refuses(now_ms(), Instant::now(), authed.signed_at_ms)
+    {
         bump(&inner.stats.dropped_holdoff);
         return;
     }

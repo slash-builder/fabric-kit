@@ -18,10 +18,26 @@
 //! process sent and has not yet seen answered, so a reply captured from before a
 //! restart or reconnect cannot answer a different question that reused the tag.
 //!
+//! ## Layout version (XREVIEW-7 R6)
+//!
+//! This is **layout version 1** and it is **not specified anywhere yet**: it is
+//! defined by this module and by nothing else. An old node (no header) and a new
+//! one (this header) drop each other's frames as malformed and the caller sees
+//! its own timeout; the sealed inner type does not change, so nothing tells the
+//! two apart on the wire. That is acceptable only while the provider is
+//! unreleased. **Before a release this needs either a spec section** (the
+//! provider's sealed-plaintext layout, owned by messaging-architect) **or a
+//! version bump that the peers can see** (for example the reply type
+//! `hearth.reply/2`, and a distinct service-type suffix for requests), and a
+//! decision on whether version 1 stays readable. `version` is the first byte and
+//! an unknown value is refused, never guessed, so a later layout can be told
+//! from this one; `kind` has two values and any other is refused.
+//!
 //! The header is inside the signature (the S1c signed `rest` covers the inner
 //! type and the whole plaintext), so a hub cannot rewrite it.
 
-/// Layout version of this envelope.
+/// Layout version of this envelope: **1**, unspecified outside this module. See
+/// the module docs ("Layout version") for what must happen before a release.
 pub const VERSION: u8 = 1;
 /// Bytes the header adds to every provider frame.
 pub const HEADER_LEN: usize = 18;
