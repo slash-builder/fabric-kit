@@ -112,10 +112,20 @@
 //!   window can be admitted once more. A provider that cares should not serve
 //!   until one window has passed since it started.
 //! - **The replay memory is shared, with a per-sender share.** The global bound
-//!   is [`DEFAULT_REPLAY_CAPACITY`]; one sender may hold at most half of it
-//!   ([`AuthConfig::replay_per_sender`]), so one device cannot make the memory
-//!   refuse everyone else. A flood past its share is refused as
-//!   [`AuthError::SenderReplayQuota`].
+//!   is [`DEFAULT_REPLAY_CAPACITY`] (65 536 entries, on the order of 16 MB when full) and one sender
+//!   may hold at most a quarter of it, 16 384 ([`AuthConfig::replay_per_sender`]);
+//!   a flood past a share is refused as [`AuthError::SenderReplayQuota`].
+//!   Entries live 240 s. **The argument that this is enough** (XREVIEW-7 R2):
+//!   an entry is recorded only for a frame that already verified, and a hub
+//!   with the default publish caps (50 per second per account, shared by every
+//!   device, replies included) cannot deliver more than 12 000 frames in 240 s
+//!   to anyone. That is below one sender's share and far below the global
+//!   bound, so on such a hub neither one device nor all of them together can
+//!   fill the memory, and a busy honest sender is never refused. Past that
+//!   (a self-hosted hub with relaxed caps) it takes **four colluding roster
+//!   members** to fill it, because a share is a quarter; any one or two cannot.
+//!   Tune `replay_capacity` and `replay_per_sender` together if a hub's caps
+//!   are higher, and keep the share at or below a quarter of the bound.
 //! - **Roster refetches are single-flight.** Concurrent misses wait for the one
 //!   fetch in progress and use its result, so a flood of frames from unknown
 //!   ids costs one `TRoster` per interval, whether the frames arrive one after
@@ -155,12 +165,18 @@ pub const SIGNATURE_BLOCK_LEN: usize = 8 + 64;
 pub const FRAME_SIG_WINDOW_MS: i64 = 120_000;
 /// The longest a verified roster may be reused to check signatures (30 s).
 pub const ROSTER_CACHE_TTL_MS: i64 = 30_000;
+/// After a roster fetch fails, further misses are refused with the same error,
+/// without another fetch, for this long (XREVIEW-7 R3). Without it every task
+/// that was waiting behind the failed fetch would run its own, one after
+/// another, each up to the 10 s request timeout.
+pub const DEFAULT_ROSTER_FAILURE_BACKOFF_MS: i64 = 2_000;
 /// By default a roster fetched less than this long ago is treated as already
 /// fresh, so a flood of frames from unknown ids costs at most one `TRoster`
 /// per interval rather than one per frame.
 pub const DEFAULT_REFETCH_MIN_INTERVAL_MS: i64 = 1_000;
-/// Default bound on remembered `(sender, nonce)` pairs.
-pub const DEFAULT_REPLAY_CAPACITY: usize = 16_384;
+/// Default bound on remembered `(sender, nonce)` pairs. See "The replay memory
+/// is shared" in the module docs for why this number and the per-sender share.
+pub const DEFAULT_REPLAY_CAPACITY: usize = 65_536;
 /// How long a `(sender, nonce)` is remembered: 2 x the window **plus one**
 /// millisecond. A frame stamped the full window ahead stays acceptable until
 /// `signed_at + window`, i.e. `2 x window` after it was first accepted, and
@@ -515,6 +531,7 @@ pub struct AuthConfig {
     refetch_min_interval_ms: i64,
     replay_capacity: usize,
     replay_per_sender: Option<usize>,
+    roster_failure_backoff_ms: i64,
 }
 
 impl Default for AuthConfig {
@@ -524,6 +541,7 @@ impl Default for AuthConfig {
             refetch_min_interval_ms: DEFAULT_REFETCH_MIN_INTERVAL_MS,
             replay_capacity: DEFAULT_REPLAY_CAPACITY,
             replay_per_sender: None,
+            roster_failure_backoff_ms: DEFAULT_ROSTER_FAILURE_BACKOFF_MS,
         }
     }
 }
@@ -550,18 +568,31 @@ impl AuthConfig {
         self
     }
 
+    /// How long after a failed roster fetch further misses share its error
+    /// instead of fetching again. `0` disables the negative cache (every miss
+    /// fetches, serialised by the single-flight gate).
+    pub fn roster_failure_backoff_ms(mut self, ms: i64) -> Self {
+        self.roster_failure_backoff_ms = ms.max(0);
+        self
+    }
+
     /// Bound on remembered nonces **per sender**, under the global
-    /// [`replay_capacity`](Self::replay_capacity). Default: half the global
-    /// bound (at least 1), so no single device can fill the memory and starve
-    /// the rest (XREVIEW-6 F7). Must be at least 1.
+    /// [`replay_capacity`](Self::replay_capacity). Default: a quarter of the global
+    /// bound (at least 1), so no fewer than four devices can fill the memory
+    /// and starve the rest (XREVIEW-6 F7, XREVIEW-7 R2). Must be at least 1.
     pub fn replay_per_sender(mut self, n: usize) -> Self {
         self.replay_per_sender = Some(n.max(1));
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn effective_per_sender_for_tests(&self) -> usize {
+        self.effective_per_sender()
+    }
+
     fn effective_per_sender(&self) -> usize {
         self.replay_per_sender
-            .unwrap_or_else(|| (self.replay_capacity / 2).max(1))
+            .unwrap_or_else(|| (self.replay_capacity / 4).max(1))
     }
 }
 
@@ -579,6 +610,10 @@ struct State {
     /// Incremented each time a roster fetch completes; lets a task that waited
     /// for the fetch gate see that someone else fetched while it waited.
     roster_gen: u64,
+    /// The last failed roster fetch: when it failed (this clock), its text, and
+    /// a counter so a task that waited behind it can tell it happened.
+    last_failure: Option<(i64, String)>,
+    failure_gen: u64,
     replay: ReplayCache,
 }
 
@@ -893,10 +928,26 @@ impl FrameAuthenticator {
     /// sealing key) are kept: a v1 attestation does not bind the device id
     /// (XREVIEW-6 F2).
     async fn refresh(&self, sender: &str) -> Result<(Option<[u8; 32]>, bool), AuthError> {
-        let gen_before = self.state.lock().expect("frame auth state lock").roster_gen;
+        let (gen_before, failure_gen_before) = {
+            let state = self.state.lock().expect("frame auth state lock");
+            (state.roster_gen, state.failure_gen)
+        };
         let _single_flight = self.fetch_gate.lock().await;
         {
             let state = self.state.lock().expect("frame auth state lock");
+            // A fetch that failed while this task waited, or within the
+            // backoff window, is this task's answer too (XREVIEW-7 R3): the
+            // waiters must not each retry in turn.
+            if let Some((failed_at, why)) = state.last_failure.as_ref() {
+                let age = (self.clock)().saturating_sub(*failed_at);
+                if state.failure_gen != failure_gen_before
+                    || (0..self.cfg.roster_failure_backoff_ms).contains(&age)
+                {
+                    return Err(AuthError::RosterUnavailable(FabricError::Transport(
+                        format!("roster fetch failed {age} ms ago, not retried yet: {why}"),
+                    )));
+                }
+            }
             if let Some(cached) = state.roster.as_ref() {
                 let age = (self.clock)().saturating_sub(cached.fetched_at_ms);
                 if state.roster_gen != gen_before
@@ -907,11 +958,10 @@ impl FrameAuthenticator {
             }
         }
         let started_at_ms = (self.clock)();
-        let fetched = self
-            .roster
-            .fetch_verified_roster(&[])
-            .await
-            .map_err(AuthError::RosterUnavailable)?;
+        let fetched = match self.roster.fetch_verified_roster(&[]).await {
+            Ok(f) => f,
+            Err(e) => return Err(self.record_fetch_failure(e)),
+        };
         let truncated = fetched.truncated;
         let mut keys = frame_sender_keys(fetched.entries);
         // The hub cuts a whole-roster reply at a cap. Absence from a cut reply
@@ -919,11 +969,14 @@ impl FrameAuthenticator {
         // reply verifies only the entries whose approver chain resolves inside
         // it; anything else stays absent, and absent is a refusal.
         if truncated && !keys.contains_key(sender) {
-            let scoped = self
+            let scoped = match self
                 .roster
                 .fetch_verified_roster(&[sender.to_string()])
                 .await
-                .map_err(AuthError::RosterUnavailable)?;
+            {
+                Ok(f) => f,
+                Err(e) => return Err(self.record_fetch_failure(e)),
+            };
             keys.extend(frame_sender_keys(scoped.entries));
         }
         let result = (keys.get(sender).copied(), truncated);
@@ -934,7 +987,19 @@ impl FrameAuthenticator {
             truncated,
         });
         state.roster_gen += 1;
+        state.last_failure = None;
         Ok(result)
+    }
+}
+
+impl FrameAuthenticator {
+    /// Remember that a roster fetch failed, for the tasks waiting behind it and
+    /// for the backoff window, and return the error for the task that ran it.
+    fn record_fetch_failure(&self, e: FabricError) -> AuthError {
+        let mut state = self.state.lock().expect("frame auth state lock");
+        state.last_failure = Some(((self.clock)(), e.to_string()));
+        state.failure_gen += 1;
+        AuthError::RosterUnavailable(e)
     }
 }
 
