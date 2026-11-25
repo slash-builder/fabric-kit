@@ -32,15 +32,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `#[ignore]`d marker is now `sender_check_plugs_in_at_open_authenticated`.
 
 - **S1d: the Hearth provider, as a separate workspace crate
-  (`crates/hearth-provider`, `publish = false`).** An implementation of
-  message-kit's `RemoteTransport` over a hub session: node address =
-  `account/<a>/device/<d>`, the message-kit frame carried inside the E1 seal as
-  a sealed `EPHEMERAL` publish, service selected by `payload_type`, strict open
-  and a verified-roster check on receive, and a `SenderAuth` hook that denies by
-  default (the signed-frame check plugs in there). The root `Cargo.toml` becomes
-  a workspace root with `default-members` covering both crates; **the SDK crate
-  itself is unchanged** (no source or API change in `fabric-kit`). Live test:
-  `crates/hearth-provider/tests/live_two_routers.rs`.
+  (`crates/hearth-provider`, `publish = false`), stacked on S1c.** An
+  implementation of message-kit's `RemoteTransport` over a hub session: node
+  address = `account/<a>/device/<d>`, the message-kit frame carried inside the
+  E1 seal as a signed, `EPHEMERAL` publish, service selected by `payload_type`,
+  every inbound frame authenticated with S1c's `FrameAuthenticator`, and a
+  deny-by-default `PeerPolicy` for what an authenticated device may call. The
+  root `Cargo.toml` becomes a workspace root with `default-members` covering
+  both crates; **the SDK crate itself is unchanged** (no source or API change in
+  `fabric-kit`). Live test: `crates/hearth-provider/tests/live_two_routers.rs`.
 
 - **S1a: SDK primitives for the Hearth provider (BenixOS network-transparent
   Venue plan), all additive.**

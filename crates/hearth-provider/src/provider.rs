@@ -6,7 +6,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::Bytes;
 use fabric_kit::sealing::SymmetricKey;
-use fabric_kit::{Delivery, FabricClient, FabricError, Subscription};
+use fabric_kit::{
+    AuthConfig, AuthError, ClientRoster, DeliveryOrigin, DeviceKeypair, FabricClient, FabricError,
+    FrameAuthenticator, Subscription,
+};
 use message_kit::messages::DSessionRevoked;
 use message_kit::{
     decode, encode, Address, Body, Endpoint, EndpointId, Envelope, ErrorCode, Handler, InboundSink,
@@ -16,9 +19,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::addr::{device_topic, parse_device_topic};
-use crate::auth::{AuthRequest, SenderAuth};
-use crate::replay::ReplayCache;
-use crate::roster::RosterCache;
+use crate::policy::{PeerPolicy, PolicyRequest};
 use crate::routes::Routes;
 use crate::REPLY_PAYLOAD_TYPE;
 
@@ -61,17 +62,12 @@ pub struct ProviderConfig {
     /// The household authority root this node already holds and trusts; the
     /// roster check verifies against it, never against the hub's word.
     pub authority_root: [u8; 32],
-    /// How long a verified roster is reused. Design value: 30 s.
-    pub roster_ttl: Duration,
-    /// Oldest (and furthest-in-the-future) `server_time_ms` a delivery may
-    /// have, measured against this node's clock. Design value: 120 s. A node
-    /// whose clock is further off than this serves nobody (fail closed).
-    ///
-    /// This also stands in for the missing `retained` flag: `fabric_kit::Delivery`
-    /// drops it, so a retained last-value replayed at subscribe time cannot be
-    /// told from a live one, but its `server_time_ms` is the original publish
-    /// time and falls outside the window.
-    pub max_age: Duration,
+    /// This device's identity key: the key registered for this session's
+    /// device id, which signs every frame the provider sends.
+    pub identity: DeviceKeypair,
+    /// Tuning for the SDK's receiver (roster cache, refetch interval, replay
+    /// memory). The 120 s freshness window is not tunable.
+    pub auth: AuthConfig,
     /// How long this node waits for the reply to a request it sent before it
     /// answers the caller with an `RError` itself. `Messenger::request` has a
     /// fixed 30 s timeout, and an ephemeral request to an offline device is
@@ -79,8 +75,6 @@ pub struct ProviderConfig {
     pub request_timeout: Duration,
     /// Inbound frames being processed at once; beyond this they are dropped.
     pub max_in_flight: usize,
-    /// Sealed frames remembered for replay detection.
-    pub replay_capacity: usize,
     /// Largest message-kit frame (the whole envelope, not the application
     /// payload) this node will send or answer with. Defaults to
     /// [`DEFAULT_MAX_FRAME`]; never raise it above the hub's own publish cap.
@@ -91,18 +85,22 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
-    /// Defaults per the sender-authentication design: 30 s roster, 120 s
-    /// window, 20 s request timeout, 64 in flight, 8192 remembered frames.
-    pub fn new(content_key: SymmetricKey, key_id: [u8; 16], authority_root: [u8; 32]) -> Self {
+    /// Defaults: the SDK's authenticator tuning, a 20 s request timeout, 64
+    /// inbound frames in flight, [`DEFAULT_MAX_FRAME`].
+    pub fn new(
+        content_key: SymmetricKey,
+        key_id: [u8; 16],
+        authority_root: [u8; 32],
+        identity: DeviceKeypair,
+    ) -> Self {
         Self {
             content_key,
             key_id,
             authority_root,
-            roster_ttl: Duration::from_secs(30),
-            max_age: Duration::from_secs(120),
+            identity,
+            auth: AuthConfig::default(),
             request_timeout: Duration::from_secs(20),
             max_in_flight: 64,
-            replay_capacity: 8192,
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -116,12 +114,15 @@ pub struct Stats {
     requests_served: AtomicU64,
     replies_sent: AtomicU64,
     replies_accepted: AtomicU64,
-    dropped_own_or_foreign: AtomicU64,
-    dropped_stale: AtomicU64,
+    dropped_audience: AtomicU64,
+    dropped_not_live: AtomicU64,
     dropped_seal: AtomicU64,
+    dropped_unsigned: AtomicU64,
     dropped_not_in_roster: AtomicU64,
-    dropped_auth: AtomicU64,
+    dropped_bad_signature: AtomicU64,
+    dropped_stale: AtomicU64,
     dropped_replay: AtomicU64,
+    dropped_policy: AtomicU64,
     dropped_malformed: AtomicU64,
     dropped_spoofed_sender: AtomicU64,
     dropped_unsolicited_reply: AtomicU64,
@@ -143,18 +144,25 @@ pub struct StatsSnapshot {
     pub replies_sent: u64,
     /// Replies from peers handed to the router.
     pub replies_accepted: u64,
-    /// Sender is this node, or on another account.
-    pub dropped_own_or_foreign: u64,
-    /// Outside the `max_age` window.
-    pub dropped_stale: u64,
-    /// Not sealed, untyped, or did not open (wrong key, topic or sender).
+    /// Not this node's own topic or account, or this node is the sender.
+    pub dropped_audience: u64,
+    /// A retained replay or a catch-up copy, not a live frame.
+    pub dropped_not_live: u64,
+    /// Not sealed, did not open (wrong key, topic or sender), untyped, or a
+    /// malformed signature block.
     pub dropped_seal: u64,
+    /// Sealed and opened but not signed.
+    pub dropped_unsigned: u64,
     /// Sender not in the verified roster (or the roster could not be read).
     pub dropped_not_in_roster: u64,
-    /// The [`SenderAuth`] hook denied it.
-    pub dropped_auth: u64,
-    /// The same sealed frame, again.
+    /// The signature did not verify under the roster key.
+    pub dropped_bad_signature: u64,
+    /// Outside the 120 s window, or the hub's clock and this node's disagree.
+    pub dropped_stale: u64,
+    /// The same `(sender, nonce)` again, or the replay memory is full.
     pub dropped_replay: u64,
+    /// The [`PeerPolicy`] denied an authenticated sender.
+    pub dropped_policy: u64,
     /// Not an envelope, not an allowed body, or inner type and frame disagree.
     pub dropped_malformed: u64,
     /// A `DDeliver` claiming a different sender than the authenticated one.
@@ -176,18 +184,42 @@ impl Stats {
             requests_served: g(&self.requests_served),
             replies_sent: g(&self.replies_sent),
             replies_accepted: g(&self.replies_accepted),
-            dropped_own_or_foreign: g(&self.dropped_own_or_foreign),
-            dropped_stale: g(&self.dropped_stale),
+            dropped_audience: g(&self.dropped_audience),
+            dropped_not_live: g(&self.dropped_not_live),
             dropped_seal: g(&self.dropped_seal),
+            dropped_unsigned: g(&self.dropped_unsigned),
             dropped_not_in_roster: g(&self.dropped_not_in_roster),
-            dropped_auth: g(&self.dropped_auth),
+            dropped_bad_signature: g(&self.dropped_bad_signature),
+            dropped_stale: g(&self.dropped_stale),
             dropped_replay: g(&self.dropped_replay),
+            dropped_policy: g(&self.dropped_policy),
             dropped_malformed: g(&self.dropped_malformed),
             dropped_spoofed_sender: g(&self.dropped_spoofed_sender),
             dropped_unsolicited_reply: g(&self.dropped_unsolicited_reply),
             dropped_busy: g(&self.dropped_busy),
             synthesized_errors: g(&self.synthesized_errors),
         }
+    }
+
+    /// Count a refused delivery under the step that refused it.
+    fn count_auth_error(&self, e: &AuthError) {
+        let c = match e {
+            AuthError::WrongAudience { .. } | AuthError::Reflection => &self.dropped_audience,
+            AuthError::NotLive { .. } => &self.dropped_not_live,
+            AuthError::Unsigned => &self.dropped_unsigned,
+            AuthError::UnknownSender { .. } | AuthError::RosterUnavailable(_) => {
+                &self.dropped_not_in_roster
+            }
+            AuthError::BadSignature { .. } => &self.dropped_bad_signature,
+            AuthError::TimestampOutsideWindow { .. } | AuthError::ClockSkew { .. } => {
+                &self.dropped_stale
+            }
+            AuthError::Replay | AuthError::ReplayCacheFull => &self.dropped_replay,
+            // NotSealed, Decrypt, Malformed, NoInnerType, and anything the SDK
+            // adds later: refused, and counted with the seal failures.
+            _ => &self.dropped_seal,
+        };
+        bump(c);
     }
 }
 
@@ -221,8 +253,10 @@ struct Inner {
     own_topic: String,
     key: SymmetricKey,
     key_id: [u8; 16],
-    roster: RosterCache,
-    auth: Arc<dyn SenderAuth>,
+    identity: DeviceKeypair,
+    /// The S1c receiver: roster cache, signature check, replay memory.
+    authn: FrameAuthenticator,
+    policy: Arc<dyn PeerPolicy>,
     routes: Arc<Routes>,
     sink: InboundSink,
     /// Registered, never exposed. Target for replies and for anything unroutable.
@@ -230,11 +264,9 @@ struct Inner {
     _null_endpoint: Endpoint,
     up: AtomicBool,
     pending: Mutex<HashMap<u32, PendingReq>>,
-    replay: Mutex<ReplayCache>,
     stats: Stats,
     inflight: Arc<Semaphore>,
     max_frame: usize,
-    max_age_ms: i64,
     request_timeout: Duration,
 }
 
@@ -266,13 +298,6 @@ pub struct HearthProvider {
     _guard: Arc<TaskGuard>,
 }
 
-/// Whether a delivery stamped `server_time_ms` is inside the window around
-/// `now_ms`. Both directions: a stamp from the future is as suspect as an old
-/// one (a node whose clock is off by more than the window serves nobody).
-fn is_fresh(now_ms: i64, server_time_ms: i64, max_age_ms: i64) -> bool {
-    now_ms.saturating_sub(server_time_ms).abs() <= max_age_ms
-}
-
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -286,8 +311,10 @@ impl HearthProvider {
     ///
     /// Subscribes to this node's own device topic, registers the never-exposed
     /// null endpoint on `router`, and spawns the receive loop, the
-    /// request-timeout sweeper and a revocation watcher. `auth` decides who may
-    /// call anything; pass [`DenyAll`](crate::DenyAll) to serve no one.
+    /// request-timeout sweeper and a revocation watcher. Every inbound frame is
+    /// authenticated by the SDK's signed-frame check; `policy` then decides
+    /// which authenticated devices may call anything (pass
+    /// [`DenyAll`](crate::DenyAll) to serve no one).
     ///
     /// Bind services with [`routes`](Self::routes) and expose them with
     /// `Router::expose_to_remote`; only the latter makes them reachable.
@@ -295,7 +322,7 @@ impl HearthProvider {
         client: Arc<FabricClient>,
         router: &Router,
         config: ProviderConfig,
-        auth: Arc<dyn SenderAuth>,
+        policy: Arc<dyn PeerPolicy>,
     ) -> Result<Self, ProviderError> {
         let account = client.session().account_id.clone();
         let device = client.session().device_id.clone();
@@ -309,26 +336,30 @@ impl HearthProvider {
         let null_target = null_endpoint.id();
         let sub = client.subscribe(&own_topic).await?;
 
-        let roster = RosterCache::new(client.clone(), config.authority_root, config.roster_ttl);
+        let authn = FrameAuthenticator::new(
+            account.clone(),
+            device.clone(),
+            Box::new(ClientRoster::new(client.clone(), config.authority_root)),
+        )
+        .with_config(config.auth);
         let inner = Arc::new(Inner {
-            roster,
+            authn,
             account,
             device,
             own_topic,
             key: config.content_key,
             key_id: config.key_id,
-            auth,
+            identity: config.identity,
+            policy,
             routes: Arc::new(Routes::default()),
             sink: router.remote_inbound(),
             null_target,
             _null_endpoint: null_endpoint,
             up: AtomicBool::new(true),
             pending: Mutex::new(HashMap::new()),
-            replay: Mutex::new(ReplayCache::new(config.max_age * 2, config.replay_capacity)),
             stats: Stats::default(),
             inflight: Arc::new(Semaphore::new(config.max_in_flight.max(1))),
             max_frame,
-            max_age_ms: i64::try_from(config.max_age.as_millis()).unwrap_or(i64::MAX),
             request_timeout: config.request_timeout,
             client,
         });
@@ -389,11 +420,6 @@ impl HearthProvider {
         self.inner.max_frame
     }
 
-    /// The verified-roster cache, for callers that want to invalidate it.
-    pub fn roster(&self) -> &RosterCache {
-        &self.inner.roster
-    }
-
     /// Stop: not ready, outstanding requests answered with an error, router
     /// death notifications fired. Idempotent. Dropping every clone also stops
     /// the tasks, without the notifications.
@@ -449,14 +475,15 @@ impl RemoteTransport for Inner {
             );
         }
 
-        // The frame is the sealed plaintext, untouched. TODO(signed-frames):
-        // the signing publish replaces this call once it lands.
+        // The frame is the sealed plaintext, untouched, and the seal carries
+        // this device's signature (S1c): sealed, signed, EPHEMERAL.
         let sent = self
             .client
-            .publish_encrypted_typed_no_retain(
+            .publish_signed_typed_no_retain(
                 topic,
                 &self.key,
                 self.key_id,
+                &self.identity,
                 &out.payload_type,
                 &frame,
             )
@@ -628,37 +655,16 @@ async fn sweep_loop(inner: Arc<Inner>) {
     }
 }
 
-/// The inbound loop. Cheap checks and the strict open run here, in order, so a
-/// flood of junk costs one AEAD attempt each and no task; everything that
-/// awaits (roster, authenticator, the router) runs in its own task so that
-/// several `push`es can be in flight at once, as the seam requires.
+/// The inbound loop. Every delivery goes to its own task, bounded by
+/// `max_in_flight`, because authentication can await (a roster refetch) and the
+/// router's `push` must be able to have several calls in flight at once, as the
+/// seam requires. Beyond the bound a delivery is dropped, not queued.
 async fn receive_loop(inner: Arc<Inner>, mut sub: Subscription) {
-    while let Some(d) = sub.next().await {
+    // `next_with_origin`, not `next`: whether a delivery is live or a retained
+    // replay is a fact `Delivery` does not carry, and authentication refuses
+    // anything that is not live (step 3).
+    while let Some((d, origin)) = sub.next_with_origin().await {
         bump(&inner.stats.deliveries_in);
-
-        // 1. Audience and sender: this node's own topic, this account, not us.
-        if d.topic != inner.own_topic
-            || d.sender_account_id != inner.account
-            || d.sender_device_id == inner.device
-        {
-            bump(&inner.stats.dropped_own_or_foreign);
-            continue;
-        }
-        // 2. Freshness (see ProviderConfig::max_age).
-        if !is_fresh(now_ms(), d.server_time_ms, inner.max_age_ms) {
-            bump(&inner.stats.dropped_stale);
-            continue;
-        }
-        // 3. Strict open: sealed, typed, and opens for this topic and sender.
-        let sealed = d.payload.clone();
-        let opened = match sub.open_strict(d, &inner.key) {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::debug!(error = %e, "hearth provider: strict open refused a delivery");
-                bump(&inner.stats.dropped_seal);
-                continue;
-            }
-        };
         let Ok(permit) = inner.inflight.clone().try_acquire_owned() else {
             bump(&inner.stats.dropped_busy);
             continue;
@@ -666,60 +672,39 @@ async fn receive_loop(inner: Arc<Inner>, mut sub: Subscription) {
         let inner2 = inner.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            handle_opened(&inner2, opened, &sealed).await;
+            handle_delivery(&inner2, d, origin).await;
         });
     }
     go_down(&inner, "hub subscription ended").await;
 }
 
-/// Steps 4 onward, for one strictly-opened delivery.
-async fn handle_opened(inner: &Inner, opened: Delivery, sealed: &[u8]) {
-    let sender = opened.sender_device_id.clone();
-    let inner_type = opened.payload_type.clone().unwrap_or_default();
-
-    // 4. The sender is a verified roster device.
-    let entry = match inner.roster.lookup(&sender).await {
-        Ok(Some(e)) => e,
-        Ok(None) => {
-            bump(&inner.stats.dropped_not_in_roster);
-            return;
-        }
+/// One delivery: authenticate, then apply policy and route.
+async fn handle_delivery(inner: &Inner, d: fabric_kit::Delivery, origin: DeliveryOrigin) {
+    // AUTHENTICATION. This is the SDK's `Subscription::open_authenticated`
+    // (it forwards to this call; the subscription is owned by the receive loop,
+    // and `authenticate` needs only its topic). Ten checks, in order, each
+    // failing closed: sealed, own topic and account, live, seal opens, signed,
+    // not a reflection, sender in the VERIFIED roster, signature verifies under
+    // the roster key, +-120 s, `(sender, nonce)` not seen. A refusal is silent
+    // to the sender; here it is counted and logged.
+    let authed = match inner
+        .authn
+        .authenticate(d, origin, &inner.own_topic, &inner.key)
+        .await
+    {
+        Ok(a) => a,
         Err(e) => {
-            tracing::warn!(error = %e, "hearth provider: roster unavailable; denying");
-            bump(&inner.stats.dropped_not_in_roster);
+            tracing::debug!(error = %e, "hearth provider: delivery refused");
+            inner.stats.count_auth_error(&e);
             return;
         }
     };
-
-    // 5. The authentication hook.
-    let req = AuthRequest {
-        sender: &entry,
-        topic: &opened.topic,
-        sender_account_id: &opened.sender_account_id,
-        message_id: &opened.message_id,
-        server_time_ms: opened.server_time_ms,
-        sealed,
-        inner_payload_type: &inner_type,
-        frame: &opened.payload,
-    };
-    if let Err(deny) = inner.auth.authenticate(&req).await {
-        tracing::debug!(%deny, sender = %sender, "hearth provider: authenticator denied");
-        bump(&inner.stats.dropped_auth);
-        return;
-    }
-
-    // 6. Replay: only an authenticated frame is remembered.
-    let fresh = match inner.replay.lock() {
-        Ok(mut r) => r.check_and_insert(&sender, sealed, Instant::now()),
-        Err(_) => false,
-    };
-    if !fresh {
-        bump(&inner.stats.dropped_replay);
-        return;
-    }
+    // The id whose SIGNATURE verified, not merely the id the hub stamped.
+    let sender = authed.sender_device_id.clone();
+    let inner_type = authed.delivery.payload_type.clone().unwrap_or_default();
 
     // 7. The frame itself.
-    let frame = opened.payload.as_slice();
+    let frame = authed.delivery.payload.as_slice();
     let Ok(env) = decode(frame, MAX_ENVELOPE_BYTES) else {
         bump(&inner.stats.dropped_malformed);
         return;
@@ -751,7 +736,7 @@ async fn handle_opened(inner: &Inner, opened: Delivery, sealed: &[u8]) {
             return;
         }
     };
-    // 8. A DDeliver must name the device that authenticated it, as the LAN link
+    // A DDeliver must name the device that authenticated it, as the LAN link
     // requires: checked, never rewritten.
     if claimed_sender.is_some_and(|c| c != sender) {
         bump(&inner.stats.dropped_spoofed_sender);
@@ -764,6 +749,18 @@ async fn handle_opened(inner: &Inner, opened: Delivery, sealed: &[u8]) {
         // unreachable target, below.
     } else if !routable || own_type != Some(inner_type.as_str()) {
         bump(&inner.stats.dropped_malformed);
+        return;
+    }
+
+    // POLICY: identity is not authority. The authenticated sender may be asked
+    // to call this service only if the policy says so (deny by default).
+    let req = PolicyRequest {
+        sender: &authed,
+        service: &inner_type,
+    };
+    if let Err(deny) = inner.policy.permit(&req).await {
+        tracing::debug!(%deny, sender = %sender, "hearth provider: policy denied");
+        bump(&inner.stats.dropped_policy);
         return;
     }
 
@@ -825,10 +822,11 @@ async fn send_reply(inner: &Inner, to: &str, tag: u32, reply: Bytes) {
     let topic = device_topic(&inner.account, to);
     match inner
         .client
-        .publish_encrypted_typed_no_retain(
+        .publish_signed_typed_no_retain(
             &topic,
             &inner.key,
             inner.key_id,
+            &inner.identity,
             REPLY_PAYLOAD_TYPE,
             &reply,
         )
@@ -901,20 +899,6 @@ mod tests {
         .unwrap();
         assert!(inspect_outbound(&ping, t).is_err());
         assert!(inspect_outbound(&[0xFF, 0xFF], t).is_err());
-    }
-
-    #[test]
-    fn freshness_is_a_two_sided_window() {
-        let w = 120_000;
-        assert!(is_fresh(1_000_000, 1_000_000, w));
-        assert!(is_fresh(1_000_000, 1_000_000 - w, w));
-        assert!(!is_fresh(1_000_000, 1_000_000 - w - 1, w), "too old");
-        assert!(is_fresh(1_000_000, 1_000_000 + w, w));
-        assert!(
-            !is_fresh(1_000_000, 1_000_000 + w + 1, w),
-            "from the future"
-        );
-        assert!(!is_fresh(i64::MAX, i64::MIN, w), "no overflow panic");
     }
 
     #[test]
