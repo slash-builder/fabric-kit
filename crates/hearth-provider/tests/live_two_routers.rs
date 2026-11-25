@@ -9,10 +9,9 @@
 //! failure. The tests re-seed `acct-dev`'s device-0 root in that Redis, so point
 //! them ONLY at a throwaway stack. They never touch a public hub.
 //!
-//! Sender authentication (the signed-frame check) is not built yet. Every
-//! success case here uses [`TestOnlyAllowDevices`], which admits a roster device
-//! by id and proves nothing about who really sent the frame; it exists only in
-//! this file. The provider's own default, `DenyAll`, is tested too.
+//! Every frame is signed and authenticated by the SDK's S1c path. The success
+//! cases use `AllowDevices` as the (authorisation) policy; the provider's own
+//! default, `DenyAll`, is tested too.
 //!
 //! The only services are read-only echoes. Nothing here writes or opens
 //! anything on the machine.
@@ -25,9 +24,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fabric_kit::sealing::SymmetricKey;
-use fabric_kit::{DeviceKeypair, FabricClient, GrantorAuthority, PairCredentials, PairOutcome};
+use fabric_kit::{
+    DeviceKeypair, FabricClient, FrameSigner, GrantorAuthority, PairCredentials, PairOutcome,
+};
 use hearth_provider::{
-    device_topic, AuthDeny, AuthRequest, DenyAll, HearthProvider, ProviderConfig, SenderAuth,
+    device_topic, AllowDevices, DenyAll, HearthProvider, PeerPolicy, ProviderConfig,
     REPLY_PAYLOAD_TYPE,
 };
 use message_kit::messages::{self as v1, DDeliver, RCatchUp, TPublish};
@@ -162,6 +163,14 @@ async fn pair_claimant(
 struct Member {
     client: Arc<FabricClient>,
     id: String,
+    /// The device identity key's seed (`DeviceKeypair` is not `Clone`).
+    identity: [u8; 32],
+}
+
+impl Member {
+    fn keypair(&self) -> DeviceKeypair {
+        DeviceKeypair::from_bytes(self.identity)
+    }
 }
 
 struct World {
@@ -241,6 +250,7 @@ async fn setup(n: usize) -> World {
         members.push(Member {
             id: creds.device_id.clone(),
             client: Arc::new(client),
+            identity: kp.to_bytes(),
         });
     }
     World {
@@ -251,33 +261,19 @@ async fn setup(n: usize) -> World {
     }
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64
+}
+
 fn household_key() -> SymmetricKey {
     SymmetricKey::from_bytes(KEY_BYTES)
 }
 
-// ---------------------------------------------------------------------------
-// The test-only authenticator. NOT a sender check: it admits a roster device by
-// id, which is exactly the household-member-level claim the design says is not
-// enough. The signed-frame check is a separate stage.
-// ---------------------------------------------------------------------------
-
-struct TestOnlyAllowDevices(HashSet<String>);
-
-#[async_trait]
-impl SenderAuth for TestOnlyAllowDevices {
-    async fn authenticate(&self, req: &AuthRequest<'_>) -> Result<(), AuthDeny> {
-        if self.0.contains(&req.sender.device_id) {
-            Ok(())
-        } else {
-            Err(AuthDeny("test-only: device not on the allow list"))
-        }
-    }
-}
-
-fn allow(ids: &[&str]) -> Arc<dyn SenderAuth> {
-    Arc::new(TestOnlyAllowDevices(
-        ids.iter().map(|s| s.to_string()).collect(),
-    ))
+fn allow(ids: &[&str]) -> Arc<dyn PeerPolicy> {
+    Arc::new(AllowDevices::new(ids.iter().copied()))
 }
 
 // ---------------------------------------------------------------------------
@@ -393,12 +389,17 @@ struct Node {
 }
 
 impl Node {
-    async fn start(w: &World, idx: usize, auth: Arc<dyn SenderAuth>, timeout: Duration) -> Node {
+    async fn start(w: &World, idx: usize, policy: Arc<dyn PeerPolicy>, timeout: Duration) -> Node {
         let m = &w.members[idx];
         let router = Router::new();
-        let mut cfg = ProviderConfig::new(household_key(), KEY_ID, w.root);
+        let mut cfg = ProviderConfig::new(
+            household_key(),
+            KEY_ID,
+            w.root,
+            DeviceKeypair::from_bytes(m.identity),
+        );
         cfg.request_timeout = timeout;
-        let provider = HearthProvider::start(m.client.clone(), &router, cfg, auth)
+        let provider = HearthProvider::start(m.client.clone(), &router, cfg, policy)
             .await
             .expect("provider starts");
         Node {
@@ -607,11 +608,15 @@ async fn a_request_from_node_a_reaches_the_service_on_node_b_and_the_reply_comes
     assert_eq!(sa.synthesized_errors + sb.synthesized_errors, 0);
     for s in [&sa, &sb] {
         assert_eq!(
-            s.dropped_own_or_foreign + s.dropped_stale + s.dropped_seal,
+            s.dropped_audience + s.dropped_not_live + s.dropped_seal + s.dropped_unsigned,
             0
         );
         assert_eq!(
-            s.dropped_not_in_roster + s.dropped_auth + s.dropped_replay,
+            s.dropped_not_in_roster
+                + s.dropped_bad_signature
+                + s.dropped_stale
+                + s.dropped_replay
+                + s.dropped_policy,
             0
         );
         assert_eq!(s.dropped_malformed + s.dropped_spoofed_sender, 0);
@@ -716,13 +721,14 @@ async fn a_frame_from_a_device_not_in_the_roster_is_dropped() {
     }
     let w = setup(2).await;
     let (a_id, b_id) = (w.members[0].id.clone(), w.members[1].id.clone());
-    // The authenticator would let the intruder through: only the roster check
-    // can be what stops it.
+    // The policy would let the intruder through: only the roster check inside
+    // authentication can be what stops it.
     let mut b = Node::start(&w, 1, allow(&[&a_id, "intruder"]), Duration::from_secs(10)).await;
     let (calls, _) = b.echo(&w);
 
     // A device on the account's bearer token that was never paired, holding a
-    // copy of the household key: it seals correctly for B's topic.
+    // copy of the household key: it seals AND SIGNS correctly for B's topic,
+    // with a key of its own that is in nobody's roster.
     let intruder = FabricClient::connect(&hub_url(), "dev-token", "intruder")
         .await
         .expect("bearer-only client connects (S0 finding)");
@@ -732,7 +738,14 @@ async fn a_frame_from_a_device_not_in_the_roster_is_dropped() {
     })
     .expect("encode");
     intruder
-        .publish_encrypted_typed_no_retain(&b.topic, &household_key(), KEY_ID, SVC_ECHO, &frame)
+        .publish_signed_typed_no_retain(
+            &b.topic,
+            &household_key(),
+            KEY_ID,
+            &DeviceKeypair::generate(),
+            SVC_ECHO,
+            &frame,
+        )
         .await
         .expect("the hub accepts it");
 
@@ -744,8 +757,9 @@ async fn a_frame_from_a_device_not_in_the_roster_is_dropped() {
     assert_eq!(calls.load(Ordering::SeqCst), 0, "the service never ran");
     let s = b.provider.stats();
     assert_eq!(
-        s.dropped_seal, 0,
-        "it opened fine; the roster is what stopped it"
+        s.dropped_seal + s.dropped_unsigned + s.dropped_bad_signature,
+        0,
+        "it opened and was signed; the roster is what stopped it"
     );
     assert_eq!(s.requests_served, 0);
 
@@ -792,7 +806,7 @@ async fn with_no_authenticator_configured_a_roster_member_is_still_denied() {
         other => panic!("expected an RError, got {other:?}"),
     }
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!(b.provider.stats().dropped_auth, 1);
+    assert_eq!(b.provider.stats().dropped_policy, 1);
     assert_eq!(b.provider.stats().requests_served, 0);
     assert_eq!(calls.load(Ordering::SeqCst), 0, "the service never ran");
     assert_eq!(a.provider.stats().synthesized_errors, 1);
@@ -815,6 +829,7 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
     let mut b = Node::start(&w, 1, allow(&all), Duration::from_secs(10)).await;
     let (calls, _) = b.echo(&w);
     let c = &w.members[2];
+    let c_kp = c.keypair();
     let key = household_key();
 
     // (a) A DSessionRevoked from a peer must not reach the router's death hook.
@@ -830,7 +845,7 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
     })
     .expect("encode");
     c.client
-        .publish_encrypted_typed_no_retain(&a.topic, &key, KEY_ID, SVC_ECHO, &revoked)
+        .publish_signed_typed_no_retain(&a.topic, &key, KEY_ID, &c_kp, SVC_ECHO, &revoked)
         .await
         .expect("publish");
 
@@ -847,7 +862,7 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
     })
     .expect("encode");
     c.client
-        .publish_encrypted_typed_no_retain(&b.topic, &key, KEY_ID, SVC_ECHO, &spoof)
+        .publish_signed_typed_no_retain(&b.topic, &key, KEY_ID, &c_kp, SVC_ECHO, &spoof)
         .await
         .expect("publish");
 
@@ -858,7 +873,7 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
     })
     .expect("encode");
     c.client
-        .publish_encrypted_typed_no_retain(&a.topic, &key, KEY_ID, REPLY_PAYLOAD_TYPE, &stray)
+        .publish_signed_typed_no_retain(&a.topic, &key, KEY_ID, &c_kp, REPLY_PAYLOAD_TYPE, &stray)
         .await
         .expect("publish");
 
@@ -887,7 +902,7 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
     })
     .expect("encode");
     c.client
-        .publish_encrypted_typed_no_retain(&a.topic, &key, KEY_ID, REPLY_PAYLOAD_TYPE, &forged)
+        .publish_signed_typed_no_retain(&a.topic, &key, KEY_ID, &c_kp, REPLY_PAYLOAD_TYPE, &forged)
         .await
         .expect("publish");
 
@@ -917,11 +932,11 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
 }
 
 // ---------------------------------------------------------------------------
-// 5b. Plaintext and verbatim re-delivery.
+// 5b. Plaintext, unsigned, replayed and impersonated frames.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_plaintext_frame_and_a_verbatim_redelivery_are_dropped() {
+async fn plaintext_unsigned_replayed_and_impersonated_frames_are_dropped() {
     let _serial = serial_guard().await;
     if !stack_available().await {
         return;
@@ -929,55 +944,92 @@ async fn a_plaintext_frame_and_a_verbatim_redelivery_are_dropped() {
     let w = setup(2).await;
     let (a_id, b_id) = (w.members[0].id.clone(), w.members[1].id.clone());
     let a = &w.members[0];
+    let a_kp = a.keypair();
     let mut b = Node::start(&w, 1, allow(&[&a_id, &b_id]), Duration::from_secs(10)).await;
     let (calls, _) = b.echo(&w);
+    let key = household_key();
     let frame = encode(&Envelope {
         tag: 1,
-        body: Some(t_publish(&b.topic, SVC_ECHO, b"unsealed")),
+        body: Some(t_publish(&b.topic, SVC_ECHO, b"hostile")),
     })
     .expect("encode");
 
     // (a) The right frame with the right service type, but NOT sealed. The hub
     // lets a roster device publish it; `decrypt_if_sealed` would pass it
-    // through. The strict open must not.
+    // through. Authentication must not.
     a.client
         .publish_no_retain(&b.topic, frame.to_vec(), Some(SVC_ECHO.into()))
         .await
         .expect("hub accepts");
     let pb = b.provider.clone();
-    wait_until("the plaintext frame to be counted", move || {
-        pb.stats().dropped_seal == 1
+    wait_until("the plaintext frame", move || pb.stats().dropped_seal == 1).await;
+
+    // (b) Sealed under the household key by a roster device, but NOT signed:
+    // household-member-level "authentication", which is exactly not enough.
+    a.client
+        .publish_encrypted_typed_no_retain(&b.topic, &key, KEY_ID, SVC_ECHO, &frame)
+        .await
+        .expect("hub accepts");
+    let pb = b.provider.clone();
+    wait_until("the unsigned frame", move || {
+        pb.stats().dropped_unsigned == 1
     })
     .await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
-        "an unsealed frame never reaches the service"
+        "nothing unauthenticated ran"
     );
 
-    // (b) A sealed frame is served once; the same sealed bytes again are not.
-    let sealed = fabric_kit::payload::encode_frame_with_payload_type(
-        &household_key(),
+    // (c) A properly signed frame is served once; the same bytes again are not.
+    let signed = fabric_kit::encode_signed_frame(
+        &key,
         KEY_ID,
         &b.topic,
-        &a_id,
-        SVC_ECHO,
+        &FrameSigner::new(&a_id, &a_kp, now_ms()),
+        Some(SVC_ECHO),
         &frame,
     )
-    .expect("seal");
+    .expect("sign and seal");
     for _ in 0..2 {
         a.client
-            .publish_no_retain(&b.topic, sealed.clone(), Some("qr.seal/box".into()))
+            .publish_no_retain(&b.topic, signed.clone(), Some("qr.seal/box".into()))
             .await
             .expect("hub accepts");
     }
     let pb = b.provider.clone();
-    wait_until("the replay to be counted", move || {
-        pb.stats().dropped_replay == 1
-    })
-    .await;
+    wait_until("the replay", move || pb.stats().dropped_replay == 1).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1, "served exactly once");
     assert_eq!(b.provider.stats().requests_served, 1);
+
+    // (d) Impersonation (the S0 finding): a client on the account token
+    // connects bearer-only under A's device id, so the hub stamps A. It has the
+    // household key and signs with a key of its own. The seal opens as "from A";
+    // the signature does not verify under A's roster key.
+    let forger = FabricClient::connect(&hub_url(), "dev-token", &a_id)
+        .await
+        .expect("the hub admits a bearer-only session under A's id (S0)");
+    forger
+        .publish_signed_typed_no_retain(
+            &b.topic,
+            &key,
+            KEY_ID,
+            &DeviceKeypair::generate(),
+            SVC_ECHO,
+            &frame,
+        )
+        .await
+        .expect("hub accepts");
+    let pb = b.provider.clone();
+    wait_until("the impersonated frame", move || {
+        pb.stats().dropped_bad_signature == 1
+    })
+    .await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the forger never ran a service"
+    );
     let _ = &mut b;
 }
 

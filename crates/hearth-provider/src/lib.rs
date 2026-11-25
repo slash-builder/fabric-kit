@@ -25,33 +25,34 @@
 //!
 //! ## What the receive path refuses, in order (all fail closed)
 //!
-//! 1. the sender is this node itself, or on another account;
-//! 2. the delivery is older (or newer) than [`ProviderConfig::max_age`];
-//! 3. the seal does not open **strictly** (`Subscription::open_strict`:
-//!    unsealed, untyped, wrong key, wrong topic or sender all refused);
-//! 4. the sender is not in the **verified roster** ([`RosterCache`]);
-//! 5. the [`SenderAuth`] hook denies it ([`DenyAll`] is the default);
-//! 6. the sealed frame has been seen before (replay cache);
-//! 7. the plaintext is not a message-kit envelope, is not one of the bodies a
-//!    peer may send (`TPublish`, `DDeliver`, or a reply), or its own
-//!    `payload_type` disagrees with the sealed inner type;
-//! 8. a `DDeliver` whose `sender_device_id` is not the authenticated sender;
-//! 9. a terminal reply that does not answer a request this node sent **to that
-//!    sender**.
+//! Authentication is the SDK's `open_authenticated` (S1c), always on, in this
+//! order: sealed; own device topic and own account; arrived live (not a retained
+//! replay, not a catch-up copy); the seal opens; the signature bit is set; the
+//! sender is not this node; the sender is in the **verified roster**; the
+//! signature verifies under that roster key (`verify_strict`); signed within
+//! 120 s and the hub's clock agrees; this `(sender, nonce)` has not been seen.
+//! Then the provider adds its own checks:
+//!
+//! 1. the [`PeerPolicy`] admits the authenticated sender ([`DenyAll`] is the
+//!    default: a provider with no policy serves no one);
+//! 2. the plaintext is a message-kit envelope, the body is one a peer may
+//!    send (`TPublish`, `DDeliver`, or a terminal reply: never, say, a
+//!    `DSessionRevoked`), and its own `payload_type` equals the sealed inner
+//!    type that selected the service;
+//! 3. a `DDeliver`'s `sender_device_id` is the authenticated sender;
+//! 4. a terminal reply answers a request this node sent **to that sender**.
 //!
 //! Only endpoints the application has bound in [`Routes`] **and**
 //! `Router::expose_to_remote`d are reachable; an unbound `payload_type`, an
 //! unexposed one and an unregistered one are answered identically by the router
 //! (hidden equals absent).
 //!
-//! ## Sender authentication is a hook, and the signed-frame check is not here yet
-//!
-//! A successful strict open proves only that *some holder of the household
-//! content key* sealed the frame for this topic and for the sender id the hub
-//! stamped; the hub does not require device proof-of-possession. The
-//! [`SenderAuth`] trait is the one place the per-device signature check plugs
-//! in (see `auth.rs`, `TODO(signed-frames)`). Until it lands the only
-//! implementations are [`DenyAll`] and test-only ones.
+//! What authentication does not give: **identity is not authority** (the policy
+//! and the router's gate decide what a verified device may do), the content key
+//! is household-wide so a signature stops a device *speaking as* another, not
+//! *reading* (layer A at the hub, or per-recipient sealing, closes that), and
+//! the replay memory is per process (do not serve until one 120 s window has
+//! passed since start if captured frames matter).
 //!
 //! ## Limits you inherit from the hub (the 0eee92a hub, `ratelimit.rs`)
 //!
@@ -67,19 +68,16 @@
 #![deny(missing_docs)]
 
 mod addr;
-mod auth;
+mod policy;
 mod provider;
-mod replay;
-mod roster;
 mod routes;
 
 pub use addr::{device_topic, parse_device_topic};
-pub use auth::{AuthDeny, AuthRequest, DenyAll, SenderAuth};
+pub use policy::{AllowDevices, DenyAll, PeerPolicy, PolicyDeny, PolicyRequest};
 pub use provider::{
     HearthProvider, ProviderConfig, ProviderError, Stats, StatsSnapshot, DEFAULT_MAX_FRAME,
     HUB_PUBLISH_PAYLOAD_MAX,
 };
-pub use roster::RosterCache;
 pub use routes::{Routes, RoutesError};
 
 /// The sealed frame's inner `payload_type` for a terminal reply (`R*` or

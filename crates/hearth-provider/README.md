@@ -10,14 +10,15 @@ checks, and the limits it inherits from the hub.
 node A                                   hub                                node B
 Router --Messenger::request(TPublish)--> provider A
          seal(frame) -> EPHEMERAL publish to account/<a>/device/<B> ---------> provider B
-                                                       strict open, roster, SenderAuth,
+                                                       signed-frame check (S1c), PeerPolicy,
                                                        Routes[payload_type] -> Router.push
          provider A <------ sealed EPHEMERAL reply to account/<a>/device/<A> -- reply frame
 ```
 
-* Status: **not yet usable without a sender authenticator.** `DenyAll` is the
-  default; the signed-frame check (design: `hearth-sender-authentication`)
-  plugs into `SenderAuth`. Tests use a test-only allow list.
+* Status: stacked on the S1c signed-frame work (PR #48), which is itself not a
+  protocol feature until the public spec amendment lands. Every frame is signed
+  and authenticated; `PeerPolicy` (deny by default) decides which authenticated
+  devices may call what.
 * Linux and Android only (the provider registers a never-exposed endpoint on the
   `Router`, which needs `Router::register`).
 * Live tests need a throwaway hub and Redis; see the header of
