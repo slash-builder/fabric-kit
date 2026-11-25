@@ -12,11 +12,20 @@
 //!   `account/<account>/device/<device>` ([`device_topic`]); message-kit sees it
 //!   as an [`Address::Topic`](message_kit::Address::Topic). The hub delivers a
 //!   publish to exactly one named device.
-//! * The **message-kit frame rides inside the E1 seal**, byte for byte, as the
-//!   plaintext of an `EPHEMERAL` (non-retained) sealed publish
-//!   ([`fabric_kit::FabricClient::publish_encrypted_typed_no_retain`]). The hub
+//! * The **message-kit frame rides inside the E1 seal**, byte for byte, behind
+//!   an 18-byte provider header ([`envelope`]), as the plaintext of a signed
+//!   `EPHEMERAL` (non-retained) sealed publish
+//!   ([`fabric_kit::FabricClient::publish_signed_typed_no_retain`]). The hub
 //!   reads only the `qr.seal/box` sentinel. No hub-session tag is shared with
 //!   message-kit (S1a, `fabric_kit::raw`).
+//! * The **provider header** is `version(1) | kind(1) | request_id(16)`. Every
+//!   outbound request carries a fresh random `request_id`; a reply echoes it.
+//!   It sits inside the sender's signature, so the hub cannot rewrite it, and a
+//!   reply is accepted only when its tag, its sender **and** its `request_id`
+//!   all match a request this process sent and has not yet seen answered. The
+//!   message-kit tag alone cannot do that job: a `Router`'s remote tag counter
+//!   starts at 1 for every new `Router`, so after a reconnect a stale reply
+//!   from an earlier life would match the new request that reused its tag.
 //! * The hub has no service dimension, so the **service is selected by the
 //!   frame's `payload_type`** (`TPublish.payload_type` or
 //!   `DDeliver.payload_type`), which is also the sealed frame's inner type.
@@ -33,26 +42,54 @@
 //! 120 s and the hub's clock agrees; this `(sender, nonce)` has not been seen.
 //! Then the provider adds its own checks:
 //!
-//! 1. the [`PeerPolicy`] admits the authenticated sender ([`DenyAll`] is the
-//!    default: a provider with no policy serves no one);
+//! 1. the provider header parses, and its kind, the sealed inner type and the
+//!    body agree (a reply is a terminal body under [`REPLY_PAYLOAD_TYPE`], and
+//!    nothing else is);
 //! 2. the plaintext is a message-kit envelope, the body is one a peer may
 //!    send (`TPublish`, `DDeliver`, or a terminal reply: never, say, a
-//!    `DSessionRevoked`), and its own `payload_type` equals the sealed inner
-//!    type that selected the service;
+//!    `DSessionRevoked`), its own `payload_type` equals the sealed inner type
+//!    that selected the service, and the `topic` it names is **this node's
+//!    own** (the send side already requires the same);
 //! 3. a `DDeliver`'s `sender_device_id` is the authenticated sender;
-//! 4. a terminal reply answers a request this node sent **to that sender**.
+//! 4. a terminal reply answers a request this node sent **to that sender**,
+//!    with that request's `request_id`;
+//! 5. a request or delivery is not inside the **post-start hold-off**
+//!    ([`ProviderConfig::serve_holdoff`], default [`DEFAULT_SERVE_HOLDOFF`]):
+//!    the replay memory is per process, so for a while after a restart a frame
+//!    the previous process already served could be admitted again;
+//! 6. the [`PeerPolicy`] admits the authenticated sender ([`DenyAll`] is the
+//!    default: a provider with no policy serves no one);
+//! 7. the sender is under its share of the **serving** slots
+//!    ([`ProviderConfig::max_in_flight_per_peer`], [`ProviderConfig::max_serving`]).
+//!    Authentication has its own slots, also per peer, released as soon as a
+//!    frame is classified; replies to this node's own requests never take a
+//!    serving slot, so a slow handler cannot crowd out an answer.
 //!
 //! Only endpoints the application has bound in [`Routes`] **and**
 //! `Router::expose_to_remote`d are reachable; an unbound `payload_type`, an
 //! unexposed one and an unregistered one are answered identically by the router
 //! (hidden equals absent).
 //!
-//! What authentication does not give: **identity is not authority** (the policy
-//! and the router's gate decide what a verified device may do), the content key
-//! is household-wide so a signature stops a device *speaking as* another, not
-//! *reading* (layer A at the hub, or per-recipient sealing, closes that), and
-//! the replay memory is per process (do not serve until one 120 s window has
-//! passed since start if captured frames matter).
+//! ## Authorisation is per device, not per operation (until stage S4)
+//!
+//! What authentication gives is **who sent it**. **Identity is not authority.**
+//! Authorisation here is **per device**: [`AllowDevices`] admits a device to
+//! **every** service this node has bound and exposed, and
+//! `Router::expose_to_remote` is a single global switch per endpoint, not a
+//! per-peer one. A device that is in the roster and on the allow list can call
+//! any exposed service with any operation. The design's per-operation
+//! allow-list (for the strip service: `Hello`, `Read`, `Records`, and nothing
+//! that writes) is **not enforced in this crate**; until per-grantee typed
+//! grants land (stage S4) it is the **handler's job**: a handler must refuse
+//! every operation it does not mean to offer to every admitted device, and must
+//! not treat "reached me" as "may do anything". Expose only read-only
+//! endpoints through this provider until then.
+//!
+//! What authentication also does not give: the content key is household-wide so
+//! a signature stops a device *speaking as* another, not *reading* (layer A at
+//! the hub, or per-recipient sealing, closes that), and revocation means key
+//! *removal* (the SDK's `frame_sig` docs: nothing user-facing removes a key
+//! yet).
 //!
 //! ## Limits you inherit from the hub (the 0eee92a hub, `ratelimit.rs`)
 //!
@@ -68,15 +105,17 @@
 #![deny(missing_docs)]
 
 mod addr;
+pub mod envelope;
 mod policy;
 mod provider;
 mod routes;
+mod slots;
 
 pub use addr::{device_topic, parse_device_topic};
 pub use policy::{AllowDevices, DenyAll, PeerPolicy, PolicyDeny, PolicyRequest};
 pub use provider::{
     HearthProvider, ProviderConfig, ProviderError, Stats, StatsSnapshot, DEFAULT_MAX_FRAME,
-    HUB_PUBLISH_PAYLOAD_MAX,
+    DEFAULT_SERVE_HOLDOFF, HUB_PUBLISH_PAYLOAD_MAX,
 };
 pub use routes::{Routes, RoutesError};
 

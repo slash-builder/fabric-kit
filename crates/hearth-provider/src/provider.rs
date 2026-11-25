@@ -15,12 +15,13 @@ use message_kit::{
     decode, encode, Address, Body, Endpoint, EndpointId, Envelope, ErrorCode, Handler, InboundSink,
     Kind, MessageError, Origin, RError, RemoteTransport, Router, MAX_ENVELOPE_BYTES,
 };
-use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::addr::{device_topic, parse_device_topic};
+use crate::envelope::{self, Kind as FrameKind, RequestId};
 use crate::policy::{PeerPolicy, PolicyRequest};
 use crate::routes::Routes;
+use crate::slots::{PeerSlots, SlotGuard};
 use crate::REPLY_PAYLOAD_TYPE;
 
 /// The hub refuses a publish whose payload exceeds 64 KiB
@@ -32,8 +33,21 @@ pub const HUB_PUBLISH_PAYLOAD_MAX: usize = 64 * 1024;
 
 /// Room the seal takes out of that cap: the 52-byte QRE1 header, the 16-byte
 /// AEAD tag, the one-byte inner-type length and an inner type of up to 255
-/// bytes come to at most 324. A frame this much under the cap fits sealed.
+/// bytes, the 72-byte S1c signature block and the 18-byte provider envelope
+/// (`envelope`) come to at most 414. A frame this much under the cap fits
+/// sealed.
 const SEAL_OVERHEAD_BUDGET: usize = 512;
+
+/// How long after start a provider does not serve: two freshness windows plus a
+/// millisecond. The replay memory is per process, so right after a restart a
+/// frame the previous process already served can be admitted once more; a frame
+/// stamped the full window ahead by a fast-clocked sender stays acceptable for
+/// two windows after it was first accepted (the S1c retention rule), so that is
+/// the longest a captured frame can still be replayed after the restart.
+/// Shorten it with [`ProviderConfig::serve_holdoff`] only if every sender's
+/// clock is known to be close (then one window is enough).
+pub const DEFAULT_SERVE_HOLDOFF: Duration =
+    Duration::from_millis((2 * fabric_kit::frame_sig::FRAME_SIG_WINDOW_MS + 1) as u64);
 
 /// The default largest message-kit frame one hub publish can carry.
 pub const DEFAULT_MAX_FRAME: usize = HUB_PUBLISH_PAYLOAD_MAX - SEAL_OVERHEAD_BUDGET;
@@ -73,8 +87,25 @@ pub struct ProviderConfig {
     /// fixed 30 s timeout, and an ephemeral request to an offline device is
     /// simply lost (the hub keeps nothing), so this is the offline-peer signal.
     pub request_timeout: Duration,
-    /// Inbound frames being processed at once; beyond this they are dropped.
+    /// Inbound frames being **authenticated** at once; beyond this they are
+    /// dropped. Authentication is short (a signature check, at worst a roster
+    /// fetch) and a slot is held only for it, never for a handler.
     pub max_in_flight: usize,
+    /// Of `max_in_flight` and of `max_serving`, how many one peer may hold at
+    /// once. A peer over its share is dropped as busy; other peers are
+    /// unaffected (XREVIEW-6 F8). The peer is the hub-stamped sender while
+    /// authenticating and the authenticated sender while serving.
+    pub max_in_flight_per_peer: usize,
+    /// Requests being **served** at once (a handler is running, or its reply is
+    /// being sent). Replies to this node's own requests never use these slots.
+    pub max_serving: usize,
+    /// Do not serve requests or deliveries for this long after
+    /// [`HearthProvider::start`] (frames are dropped and counted as
+    /// `dropped_holdoff`); replies to this node's own requests are accepted
+    /// from the start. See [`DEFAULT_SERVE_HOLDOFF`] for why, and the default.
+    /// `Duration::ZERO` serves immediately (tests, or a node that accepts the
+    /// replay exposure).
+    pub serve_holdoff: Duration,
     /// Largest message-kit frame (the whole envelope, not the application
     /// payload) this node will send or answer with. Defaults to
     /// [`DEFAULT_MAX_FRAME`]; never raise it above the hub's own publish cap.
@@ -86,7 +117,8 @@ pub struct ProviderConfig {
 
 impl ProviderConfig {
     /// Defaults: the SDK's authenticator tuning, a 20 s request timeout, 64
-    /// inbound frames in flight, [`DEFAULT_MAX_FRAME`].
+    /// frames authenticating and 64 requests being served at once with 16 per
+    /// peer, a [`DEFAULT_SERVE_HOLDOFF`] hold-off, [`DEFAULT_MAX_FRAME`].
     pub fn new(
         content_key: SymmetricKey,
         key_id: [u8; 16],
@@ -101,6 +133,9 @@ impl ProviderConfig {
             auth: AuthConfig::default(),
             request_timeout: Duration::from_secs(20),
             max_in_flight: 64,
+            max_in_flight_per_peer: 16,
+            max_serving: 64,
+            serve_holdoff: DEFAULT_SERVE_HOLDOFF,
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -127,6 +162,7 @@ pub struct Stats {
     dropped_spoofed_sender: AtomicU64,
     dropped_unsolicited_reply: AtomicU64,
     dropped_busy: AtomicU64,
+    dropped_holdoff: AtomicU64,
     synthesized_errors: AtomicU64,
 }
 
@@ -144,7 +180,8 @@ pub struct StatsSnapshot {
     pub replies_sent: u64,
     /// Replies from peers handed to the router.
     pub replies_accepted: u64,
-    /// Not this node's own topic or account, or this node is the sender.
+    /// Not this node's own topic or account, this node is the sender, or the
+    /// inner `TPublish`/`DDeliver` names a topic other than this node's own.
     pub dropped_audience: u64,
     /// A retained replay or a catch-up copy, not a live frame.
     pub dropped_not_live: u64,
@@ -163,14 +200,18 @@ pub struct StatsSnapshot {
     pub dropped_replay: u64,
     /// The [`PeerPolicy`] denied an authenticated sender.
     pub dropped_policy: u64,
-    /// Not an envelope, not an allowed body, or inner type and frame disagree.
+    /// Not an envelope, not an allowed body, a bad provider envelope, or inner
+    /// type and frame disagree.
     pub dropped_malformed: u64,
     /// A `DDeliver` claiming a different sender than the authenticated one.
     pub dropped_spoofed_sender: u64,
     /// A reply to nothing this node sent to that peer.
     pub dropped_unsolicited_reply: u64,
-    /// Over `max_in_flight`.
+    /// Over `max_in_flight` or `max_serving`, or over one peer's share of them.
     pub dropped_busy: u64,
+    /// A request or delivery that arrived inside the post-start hold-off
+    /// ([`ProviderConfig::serve_holdoff`]).
+    pub dropped_holdoff: u64,
     /// `RError`s this node fabricated for a local caller (timeout, link down).
     pub synthesized_errors: u64,
 }
@@ -197,6 +238,7 @@ impl Stats {
             dropped_spoofed_sender: g(&self.dropped_spoofed_sender),
             dropped_unsolicited_reply: g(&self.dropped_unsolicited_reply),
             dropped_busy: g(&self.dropped_busy),
+            dropped_holdoff: g(&self.dropped_holdoff),
             synthesized_errors: g(&self.synthesized_errors),
         }
     }
@@ -214,7 +256,9 @@ impl Stats {
             AuthError::TimestampOutsideWindow { .. } | AuthError::ClockSkew { .. } => {
                 &self.dropped_stale
             }
-            AuthError::Replay | AuthError::ReplayCacheFull => &self.dropped_replay,
+            AuthError::Replay
+            | AuthError::ReplayCacheFull
+            | AuthError::SenderReplayQuota { .. } => &self.dropped_replay,
             // NotSealed, Decrypt, Malformed, NoInnerType, and anything the SDK
             // adds later: refused, and counted with the seal failures.
             _ => &self.dropped_seal,
@@ -231,6 +275,8 @@ fn bump(c: &AtomicU64) {
 struct PendingReq {
     /// The device it was addressed to; only this device may answer it.
     peer: String,
+    /// The id inside the signed plaintext that the reply must echo.
+    request_id: RequestId,
     deadline: Instant,
 }
 
@@ -265,7 +311,13 @@ struct Inner {
     up: AtomicBool,
     pending: Mutex<HashMap<u32, PendingReq>>,
     stats: Stats,
-    inflight: Arc<Semaphore>,
+    /// Frames being authenticated, per hub-stamped sender.
+    auth_slots: Arc<PeerSlots>,
+    /// Requests being served, per authenticated sender. Replies never use it.
+    serve_slots: Arc<PeerSlots>,
+    /// Requests and deliveries are dropped until this instant (post-start
+    /// hold-off).
+    serve_from: Instant,
     max_frame: usize,
     request_timeout: Duration,
 }
@@ -358,7 +410,9 @@ impl HearthProvider {
             up: AtomicBool::new(true),
             pending: Mutex::new(HashMap::new()),
             stats: Stats::default(),
-            inflight: Arc::new(Semaphore::new(config.max_in_flight.max(1))),
+            auth_slots: PeerSlots::new(config.max_in_flight, config.max_in_flight_per_peer),
+            serve_slots: PeerSlots::new(config.max_serving, config.max_in_flight_per_peer),
+            serve_from: Instant::now() + config.serve_holdoff,
             max_frame,
             request_timeout: config.request_timeout,
             client,
@@ -457,6 +511,9 @@ impl RemoteTransport for Inner {
             });
         }
         let out = inspect_outbound(&frame, topic)?;
+        // A fresh id per request, inside the signed plaintext, that the reply
+        // must echo (XREVIEW-6 F3).
+        let request_id = envelope::new_request_id();
 
         if let Some(tag) = out.request_tag {
             let mut p = self
@@ -470,13 +527,16 @@ impl RemoteTransport for Inner {
                 tag,
                 PendingReq {
                     peer: dev.to_owned(),
+                    request_id,
                     deadline: Instant::now() + self.request_timeout,
                 },
             );
         }
 
-        // The frame is the sealed plaintext, untouched, and the seal carries
-        // this device's signature (S1c): sealed, signed, EPHEMERAL.
+        // The sealed plaintext is the provider envelope around the frame, which
+        // is untouched; the seal carries this device's signature (S1c): sealed,
+        // signed, EPHEMERAL.
+        let plaintext = envelope::wrap(FrameKind::Request, &request_id, &frame);
         let sent = self
             .client
             .publish_signed_typed_no_retain(
@@ -485,7 +545,7 @@ impl RemoteTransport for Inner {
                 self.key_id,
                 &self.identity,
                 &out.payload_type,
-                &frame,
+                &plaintext,
             )
             .await;
         match sent {
@@ -655,38 +715,55 @@ async fn sweep_loop(inner: Arc<Inner>) {
     }
 }
 
-/// The inbound loop. Every delivery goes to its own task, bounded by
-/// `max_in_flight`, because authentication can await (a roster refetch) and the
-/// router's `push` must be able to have several calls in flight at once, as the
-/// seam requires. Beyond the bound a delivery is dropped, not queued.
+/// The inbound loop. Every delivery goes to its own task, because
+/// authentication can await (a roster refetch) and the router's `push` must be
+/// able to have several calls in flight at once, as the seam requires.
+///
+/// Concurrency is bounded in two stages (XREVIEW-6 F8), each globally and per
+/// peer, so one peer cannot starve the rest and a reply to this node's own
+/// request cannot be crowded out by requests being served:
+///
+/// 1. **authenticating**: a slot per frame, keyed by the hub-stamped sender,
+///    held only while the frame is authenticated and classified;
+/// 2. **serving**: a slot per request, keyed by the authenticated sender, held
+///    while the handler runs and the reply is sent. Replies never take one.
+///
+/// Beyond a bound a delivery is dropped, not queued.
 async fn receive_loop(inner: Arc<Inner>, mut sub: Subscription) {
     // `next_with_origin`, not `next`: whether a delivery is live or a retained
     // replay is a fact `Delivery` does not carry, and authentication refuses
     // anything that is not live (step 3).
     while let Some((d, origin)) = sub.next_with_origin().await {
         bump(&inner.stats.deliveries_in);
-        let Ok(permit) = inner.inflight.clone().try_acquire_owned() else {
+        let Some(slot) = inner.auth_slots.try_acquire(&d.sender_device_id) else {
             bump(&inner.stats.dropped_busy);
             continue;
         };
         let inner2 = inner.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            handle_delivery(&inner2, d, origin).await;
+            handle_delivery(&inner2, d, origin, slot).await;
         });
     }
     go_down(&inner, "hub subscription ended").await;
 }
 
-/// One delivery: authenticate, then apply policy and route.
-async fn handle_delivery(inner: &Inner, d: fabric_kit::Delivery, origin: DeliveryOrigin) {
+/// One delivery: authenticate, classify, then (for a request) apply policy and
+/// route. `auth_slot` is released as soon as the delivery is classified, before
+/// any handler runs.
+async fn handle_delivery(
+    inner: &Inner,
+    d: fabric_kit::Delivery,
+    origin: DeliveryOrigin,
+    auth_slot: SlotGuard,
+) {
     // AUTHENTICATION. This is the SDK's `Subscription::open_authenticated`
     // (it forwards to this call; the subscription is owned by the receive loop,
-    // and `authenticate` needs only its topic). Ten checks, in order, each
-    // failing closed: sealed, own topic and account, live, seal opens, signed,
-    // not a reflection, sender in the VERIFIED roster, signature verifies under
-    // the roster key, +-120 s, `(sender, nonce)` not seen. A refusal is silent
-    // to the sender; here it is counted and logged.
+    // and `authenticate` needs only its topic). Ten checks, each failing
+    // closed: sealed, own topic and account, live, seal opens, signed, not a
+    // reflection, the timestamp window, sender in the VERIFIED roster with a
+    // v2 attestation, signature verifies under the roster key, `(sender,
+    // nonce)` not seen. A refusal is silent to the sender; here it is counted
+    // and logged.
     let authed = match inner
         .authn
         .authenticate(d, origin, &inner.own_topic, &inner.key)
@@ -703,8 +780,11 @@ async fn handle_delivery(inner: &Inner, d: fabric_kit::Delivery, origin: Deliver
     let sender = authed.sender_device_id.clone();
     let inner_type = authed.delivery.payload_type.clone().unwrap_or_default();
 
-    // 7. The frame itself.
-    let frame = authed.delivery.payload.as_slice();
+    // The provider envelope (version, kind, request id), then the frame.
+    let Some((kind, request_id, frame)) = envelope::unwrap(&authed.delivery.payload) else {
+        bump(&inner.stats.dropped_malformed);
+        return;
+    };
     let Ok(env) = decode(frame, MAX_ENVELOPE_BYTES) else {
         bump(&inner.stats.dropped_malformed);
         return;
@@ -718,8 +798,18 @@ async fn handle_delivery(inner: &Inner, d: fabric_kit::Delivery, origin: Deliver
         return;
     }
 
-    if body.is_terminal_reply() {
-        accept_reply(inner, &sender, &inner_type, env.tag, frame).await;
+    // The envelope kind, the sealed inner type and the body must agree: a reply
+    // is a terminal body under the reserved type, and nothing else is.
+    let is_reply_type = inner_type == REPLY_PAYLOAD_TYPE;
+    if (kind == FrameKind::Reply) != is_reply_type
+        || (kind == FrameKind::Reply) != body.is_terminal_reply()
+    {
+        bump(&inner.stats.dropped_malformed);
+        return;
+    }
+    if kind == FrameKind::Reply {
+        drop(auth_slot);
+        accept_reply(inner, &sender, &request_id, env.tag, frame).await;
         return;
     }
 
@@ -727,15 +817,28 @@ async fn handle_delivery(inner: &Inner, d: fabric_kit::Delivery, origin: Deliver
     // may originate are TPublish and DDeliver; in particular a DSessionRevoked
     // from a peer must never reach `push`, which treats it as "this node's
     // transport is dead".
-    let (own_type, claimed_sender): (Option<&str>, Option<&str>) = match body {
-        Body::TPublish(p) => (p.payload_type.as_deref(), None),
-        Body::DDeliver(d) => (d.payload_type.as_deref(), Some(d.sender_device_id.as_str())),
-        _ if body.kind() == Kind::Request => (None, None),
-        _ => {
-            bump(&inner.stats.dropped_malformed);
-            return;
-        }
-    };
+    let (own_type, claimed_sender, named_topic): (Option<&str>, Option<&str>, Option<&str>) =
+        match body {
+            Body::TPublish(p) => (p.payload_type.as_deref(), None, Some(p.topic.as_str())),
+            Body::DDeliver(d) => (
+                d.payload_type.as_deref(),
+                Some(d.sender_device_id.as_str()),
+                Some(d.topic.as_str()),
+            ),
+            _ if body.kind() == Kind::Request => (None, None, None),
+            _ => {
+                bump(&inner.stats.dropped_malformed);
+                return;
+            }
+        };
+    // The inner topic is the destination the sender named; it must be this
+    // node. The sealed frame is already bound to this node's topic by the AAD
+    // and the signature, but a handler that reads `TPublish.topic` must not be
+    // told something else (XREVIEW-6 F10).
+    if named_topic.is_some_and(|t| t != inner.own_topic) {
+        bump(&inner.stats.dropped_audience);
+        return;
+    }
     // A DDeliver must name the device that authenticated it, as the LAN link
     // requires: checked, never rewritten.
     if claimed_sender.is_some_and(|c| c != sender) {
@@ -743,12 +846,19 @@ async fn handle_delivery(inner: &Inner, d: fabric_kit::Delivery, origin: Deliver
         return;
     }
     // The gate keys on the type inside the seal; the frame must say the same.
-    let routable = !inner_type.is_empty() && inner_type != REPLY_PAYLOAD_TYPE;
     if body.kind() == Kind::Request && !matches!(body, Body::TPublish(_)) {
         // A request body the provider does not carry: same answer as any
         // unreachable target, below.
-    } else if !routable || own_type != Some(inner_type.as_str()) {
+    } else if inner_type.is_empty() || own_type != Some(inner_type.as_str()) {
         bump(&inner.stats.dropped_malformed);
+        return;
+    }
+
+    // HOLD-OFF. The replay memory is per process; for a while after start a
+    // frame the previous process served could be admitted again (XREVIEW-6 F3).
+    // Nothing is served until it has passed. (Its nonce is already recorded.)
+    if Instant::now() < inner.serve_from {
+        bump(&inner.stats.dropped_holdoff);
         return;
     }
 
@@ -764,6 +874,14 @@ async fn handle_delivery(inner: &Inner, d: fabric_kit::Delivery, origin: Deliver
         return;
     }
 
+    // SERVING SLOT, per authenticated peer. Authentication is done: release its
+    // slot and take a serving one, so a slow handler holds only the latter.
+    drop(auth_slot);
+    let Some(_serving) = inner.serve_slots.try_acquire(&sender) else {
+        bump(&inner.stats.dropped_busy);
+        return;
+    };
+
     // Unbound, unexposed and unregistered all end at the router's gate with
     // the identical reply: unbound is aimed at the never-exposed null endpoint.
     let target = match body {
@@ -774,26 +892,26 @@ async fn handle_delivery(inner: &Inner, d: fabric_kit::Delivery, origin: Deliver
     };
     bump(&inner.stats.requests_served);
     match inner.sink.push(target, Bytes::copy_from_slice(frame)).await {
-        Ok(Some(reply)) => send_reply(inner, &sender, env.tag, reply).await,
+        Ok(Some(reply)) => send_reply(inner, &sender, &request_id, env.tag, reply).await,
         Ok(None) => {}
         Err(e) => tracing::debug!(error = %e, "hearth provider: router refused an inbound frame"),
     }
 }
 
 /// A terminal reply from `sender`: hand it to the router only if it answers a
-/// request this node sent to that same device.
-async fn accept_reply(inner: &Inner, sender: &str, inner_type: &str, tag: u32, frame: &[u8]) {
-    let matches_pending = inner_type == REPLY_PAYLOAD_TYPE
-        && match inner.pending.lock() {
-            Ok(mut p) => match p.get(&tag) {
-                Some(r) if r.peer == sender => {
-                    p.remove(&tag);
-                    true
-                }
-                _ => false,
-            },
-            Err(_) => false,
-        };
+/// request this node sent to that same device **and** echoes that request's id
+/// (which travels inside the signed plaintext). The request is then spent.
+async fn accept_reply(inner: &Inner, sender: &str, request_id: &RequestId, tag: u32, frame: &[u8]) {
+    let matches_pending = match inner.pending.lock() {
+        Ok(mut p) => match p.get(&tag) {
+            Some(r) if r.peer == sender && r.request_id == *request_id => {
+                p.remove(&tag);
+                true
+            }
+            _ => false,
+        },
+        Err(_) => false,
+    };
     if !matches_pending {
         bump(&inner.stats.dropped_unsolicited_reply);
         return;
@@ -806,7 +924,7 @@ async fn accept_reply(inner: &Inner, sender: &str, inner_type: &str, tag: u32, f
 }
 
 /// Send the router's terminal reply back to the device that asked.
-async fn send_reply(inner: &Inner, to: &str, tag: u32, reply: Bytes) {
+async fn send_reply(inner: &Inner, to: &str, request_id: &RequestId, tag: u32, reply: Bytes) {
     let reply = if reply.len() > inner.max_frame {
         match error_frame(
             tag,
@@ -820,6 +938,8 @@ async fn send_reply(inner: &Inner, to: &str, tag: u32, reply: Bytes) {
         reply
     };
     let topic = device_topic(&inner.account, to);
+    // The reply echoes the request's id inside the signed plaintext.
+    let plaintext = envelope::wrap(FrameKind::Reply, request_id, &reply);
     match inner
         .client
         .publish_signed_typed_no_retain(
@@ -828,7 +948,7 @@ async fn send_reply(inner: &Inner, to: &str, tag: u32, reply: Bytes) {
             inner.key_id,
             &inner.identity,
             REPLY_PAYLOAD_TYPE,
-            &reply,
+            &plaintext,
         )
         .await
     {

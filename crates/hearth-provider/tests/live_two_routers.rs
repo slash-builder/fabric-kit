@@ -27,6 +27,7 @@ use fabric_kit::sealing::SymmetricKey;
 use fabric_kit::{
     DeviceKeypair, FabricClient, FrameSigner, GrantorAuthority, PairCredentials, PairOutcome,
 };
+use hearth_provider::envelope::{self, Kind as PKind};
 use hearth_provider::{
     device_topic, AllowDevices, DenyAll, HearthProvider, PeerPolicy, ProviderConfig,
     REPLY_PAYLOAD_TYPE,
@@ -58,6 +59,17 @@ fn hub_url() -> String {
     std::env::var("QR_HUB_URL").unwrap_or_else(|_| "ws://127.0.0.1:8080/v1".to_string())
 }
 
+/// `host:port` of `QR_HUB_URL`, for the reachability probe.
+fn hub_hostport() -> String {
+    hub_url()
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
 fn redis_url() -> String {
     std::env::var("QR_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string())
 }
@@ -70,9 +82,12 @@ fn skip_or_fail(note: String) {
 }
 
 async fn stack_available() -> bool {
+    // A TCP connect, not a Hello: the hub may be running with
+    // `QR_REQUIRE_DEVICE_POP=1`, which refuses an unsigned probe session
+    // (XREVIEW-6 F6), and "something is listening" is all this needs to know.
     let hub = tokio::time::timeout(
         Duration::from_secs(2),
-        FabricClient::connect(&hub_url(), "dev-token", "s1d-probe"),
+        tokio::net::TcpStream::connect(hub_hostport()),
     )
     .await
     .map(|r| r.is_ok())
@@ -96,6 +111,33 @@ async fn stack_available() -> bool {
         return false;
     }
     true
+}
+
+/// Whether the hub under test requires a signed Hello. Set `QR_REQUIRE_DEVICE_POP=1`
+/// in the test environment when the hub is started with it (XREVIEW-6 F6): the
+/// bearer-only intruder and impostor are then refused at Hello (layer A), and
+/// what the provider does with them is proven by the run with it off.
+fn hub_requires_pop() -> bool {
+    matches!(
+        std::env::var("QR_REQUIRE_DEVICE_POP").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes") | Ok("on")
+    )
+}
+
+/// A bearer-only (unsigned) connect. With the hub in required mode the hub must
+/// refuse it with `AUTH_INVALID`, asserted here, and this returns `None`;
+/// otherwise the hub admits it (S0 finding) and this returns the session.
+async fn bearer_only(token: &str, device_id: &str) -> Option<FabricClient> {
+    let attempt = FabricClient::connect(&hub_url(), token, device_id).await;
+    if hub_requires_pop() {
+        match attempt {
+            Err(fabric_kit::FabricError::Hub { code: 2, .. }) => None,
+            Err(other) => panic!("required mode must answer AUTH_INVALID, got {other:?}"),
+            Ok(_) => panic!("a required-PoP hub admitted a bearer-only session as {device_id}"),
+        }
+    } else {
+        Some(attempt.expect("the hub admits a bearer-only connect (S0 finding)"))
+    }
 }
 
 /// Each test re-seeds `acct-dev`'s device-0 root (DEL + SET); serialize them.
@@ -126,6 +168,15 @@ async fn seed_device_zero_root(account: &str) -> DeviceKeypair {
         .query_async(&mut conn)
         .await
         .expect("seed device-0");
+    // The hub's admin and pairing paths bump the key-registration generation
+    // in the same write as the key (`register_device_key_if_absent`). A
+    // required-PoP hub looks both up at Hello, so seed both the same way
+    // (XREVIEW-6 F6).
+    let _: i64 = redis::cmd("INCR")
+        .arg(format!("qr:devicegen:{account}:device-0"))
+        .query_async(&mut conn)
+        .await
+        .expect("seed device-0 generation");
     kp
 }
 
@@ -186,9 +237,10 @@ struct World {
 async fn setup(n: usize) -> World {
     let device0_kp = seed_device_zero_root("acct-dev").await;
     let root = device0_kp.public_key_bytes();
-    let device0 = FabricClient::connect(&hub_url(), "dev-token", "device-0")
-        .await
-        .expect("device-0 connects");
+    let device0 =
+        FabricClient::connect_signed(&hub_url(), "dev-token", "device-0", "acct-dev", &device0_kp)
+            .await
+            .expect("device-0 connects");
     let account = device0.session().account_id.clone();
 
     let mut paired = Vec::new();
@@ -266,6 +318,17 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_millis() as i64
+}
+
+/// The sealed plaintext of a hand-made request or delivery: the provider
+/// envelope (a fresh request id) around a message-kit frame.
+fn req_plaintext(frame: &[u8]) -> Vec<u8> {
+    envelope::wrap(PKind::Request, &envelope::new_request_id(), frame)
+}
+
+/// The sealed plaintext of a hand-made reply echoing `id`.
+fn reply_plaintext(id: &envelope::RequestId, frame: &[u8]) -> Vec<u8> {
+    envelope::wrap(PKind::Reply, id, frame)
 }
 
 fn household_key() -> SymmetricKey {
@@ -390,6 +453,19 @@ struct Node {
 
 impl Node {
     async fn start(w: &World, idx: usize, policy: Arc<dyn PeerPolicy>, timeout: Duration) -> Node {
+        Self::start_with(w, idx, policy, timeout, |_| {}).await
+    }
+
+    /// `start`, with a chance to change the provider's config. The default
+    /// post-start hold-off (4 minutes) is switched off here so the suite runs
+    /// at speed; the tests that are about it set it back.
+    async fn start_with(
+        w: &World,
+        idx: usize,
+        policy: Arc<dyn PeerPolicy>,
+        timeout: Duration,
+        tweak: impl FnOnce(&mut ProviderConfig),
+    ) -> Node {
         let m = &w.members[idx];
         let router = Router::new();
         let mut cfg = ProviderConfig::new(
@@ -399,6 +475,8 @@ impl Node {
             DeviceKeypair::from_bytes(m.identity),
         );
         cfg.request_timeout = timeout;
+        cfg.serve_holdoff = Duration::ZERO;
+        tweak(&mut cfg);
         let provider = HearthProvider::start(m.client.clone(), &router, cfg, policy)
             .await
             .expect("provider starts");
@@ -729,9 +807,10 @@ async fn a_frame_from_a_device_not_in_the_roster_is_dropped() {
     // A device on the account's bearer token that was never paired, holding a
     // copy of the household key: it seals AND SIGNS correctly for B's topic,
     // with a key of its own that is in nobody's roster.
-    let intruder = FabricClient::connect(&hub_url(), "dev-token", "intruder")
-        .await
-        .expect("bearer-only client connects (S0 finding)");
+    let Some(intruder) = bearer_only("dev-token", "intruder").await else {
+        // Required mode: an unregistered id never gets a session (layer A).
+        return;
+    };
     let frame = encode(&Envelope {
         tag: 1,
         body: Some(t_publish(&b.topic, SVC_ECHO, b"let me in")),
@@ -744,7 +823,7 @@ async fn a_frame_from_a_device_not_in_the_roster_is_dropped() {
             KEY_ID,
             &DeviceKeypair::generate(),
             SVC_ECHO,
-            &frame,
+            &req_plaintext(&frame),
         )
         .await
         .expect("the hub accepts it");
@@ -845,7 +924,14 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
     })
     .expect("encode");
     c.client
-        .publish_signed_typed_no_retain(&a.topic, &key, KEY_ID, &c_kp, SVC_ECHO, &revoked)
+        .publish_signed_typed_no_retain(
+            &a.topic,
+            &key,
+            KEY_ID,
+            &c_kp,
+            SVC_ECHO,
+            &req_plaintext(&revoked),
+        )
         .await
         .expect("publish");
 
@@ -862,7 +948,14 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
     })
     .expect("encode");
     c.client
-        .publish_signed_typed_no_retain(&b.topic, &key, KEY_ID, &c_kp, SVC_ECHO, &spoof)
+        .publish_signed_typed_no_retain(
+            &b.topic,
+            &key,
+            KEY_ID,
+            &c_kp,
+            SVC_ECHO,
+            &req_plaintext(&spoof),
+        )
         .await
         .expect("publish");
 
@@ -873,7 +966,14 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
     })
     .expect("encode");
     c.client
-        .publish_signed_typed_no_retain(&a.topic, &key, KEY_ID, &c_kp, REPLY_PAYLOAD_TYPE, &stray)
+        .publish_signed_typed_no_retain(
+            &a.topic,
+            &key,
+            KEY_ID,
+            &c_kp,
+            REPLY_PAYLOAD_TYPE,
+            &reply_plaintext(&envelope::new_request_id(), &stray),
+        )
         .await
         .expect("publish");
 
@@ -902,7 +1002,14 @@ async fn a_peer_cannot_kill_the_transport_spoof_a_sender_or_forge_a_reply() {
     })
     .expect("encode");
     c.client
-        .publish_signed_typed_no_retain(&a.topic, &key, KEY_ID, &c_kp, REPLY_PAYLOAD_TYPE, &forged)
+        .publish_signed_typed_no_retain(
+            &a.topic,
+            &key,
+            KEY_ID,
+            &c_kp,
+            REPLY_PAYLOAD_TYPE,
+            &reply_plaintext(&envelope::new_request_id(), &forged),
+        )
         .await
         .expect("publish");
 
@@ -967,7 +1074,7 @@ async fn plaintext_unsigned_replayed_and_impersonated_frames_are_dropped() {
     // (b) Sealed under the household key by a roster device, but NOT signed:
     // household-member-level "authentication", which is exactly not enough.
     a.client
-        .publish_encrypted_typed_no_retain(&b.topic, &key, KEY_ID, SVC_ECHO, &frame)
+        .publish_encrypted_typed_no_retain(&b.topic, &key, KEY_ID, SVC_ECHO, &req_plaintext(&frame))
         .await
         .expect("hub accepts");
     let pb = b.provider.clone();
@@ -988,7 +1095,7 @@ async fn plaintext_unsigned_replayed_and_impersonated_frames_are_dropped() {
         &b.topic,
         &FrameSigner::new(&a_id, &a_kp, now_ms()),
         Some(SVC_ECHO),
-        &frame,
+        &req_plaintext(&frame),
     )
     .expect("sign and seal");
     for _ in 0..2 {
@@ -1006,9 +1113,10 @@ async fn plaintext_unsigned_replayed_and_impersonated_frames_are_dropped() {
     // connects bearer-only under A's device id, so the hub stamps A. It has the
     // household key and signs with a key of its own. The seal opens as "from A";
     // the signature does not verify under A's roster key.
-    let forger = FabricClient::connect(&hub_url(), "dev-token", &a_id)
-        .await
-        .expect("the hub admits a bearer-only session under A's id (S0)");
+    let Some(forger) = bearer_only("dev-token", &a_id).await else {
+        // Required mode: the hub refuses the impostor at Hello (layer A).
+        return;
+    };
     forger
         .publish_signed_typed_no_retain(
             &b.topic,
@@ -1016,7 +1124,7 @@ async fn plaintext_unsigned_replayed_and_impersonated_frames_are_dropped() {
             KEY_ID,
             &DeviceKeypair::generate(),
             SVC_ECHO,
-            &frame,
+            &req_plaintext(&frame),
         )
         .await
         .expect("hub accepts");
@@ -1317,6 +1425,402 @@ async fn the_hub_publish_cap_is_respected_in_both_directions() {
         Body::RError(e) => assert_eq!(e.code, ErrorCode::EnvelopeTooLarge as i32),
         other => panic!("expected RError(EnvelopeTooLarge), got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// XREVIEW-6 regressions (F3, F8, F10).
+// ---------------------------------------------------------------------------
+
+/// Counts entries and holds each request until the gate is given a permit.
+struct CountBlock {
+    entered: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait]
+impl Handler for CountBlock {
+    async fn handle(&self, _env: Envelope, _origin: Origin) -> Option<Body> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        self.gate.acquire().await.expect("gate open").forget();
+        Some(Body::RPublish(v1::RPublish {
+            message_id: "released".into(),
+            server_time_ms: 0,
+        }))
+    }
+}
+
+/// F3 (b). A reply from the RIGHT device, signed by it, but carrying another
+/// request's id (a stale reply a hostile hub redelivers after a reconnect, when
+/// the Router's tag counter has started again at 1) must not answer the request
+/// now in flight under the same tag. The id travels inside the signed content.
+#[tokio::test]
+async fn a_signed_reply_from_the_right_device_with_the_wrong_request_id_is_dropped() {
+    let _serial = serial_guard().await;
+    if !stack_available().await {
+        return;
+    }
+    let w = setup(2).await;
+    let (a_id, b_id) = (w.members[0].id.clone(), w.members[1].id.clone());
+    let a = Node::start(&w, 0, allow(&[&b_id]), Duration::from_secs(10)).await;
+    let mut b = Node::start(&w, 1, allow(&[&a_id]), Duration::from_secs(10)).await;
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    b.serve(
+        SVC_BLOCK,
+        Block {
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+        true,
+    );
+    let m = a.router.messenger(a.provider.node_address(&b.id));
+    let body = t_publish(&b.topic, SVC_BLOCK, b"slow");
+    let call = tokio::spawn(async move { m.request(body).await });
+    entered.notified().await;
+
+    // B's own identity signs a "reply" on A's real in-flight tag 1, with the id
+    // of some earlier request. Everything about it authenticates.
+    let stale = encode(&Envelope {
+        tag: 1,
+        body: Some(Body::RPublish(v1::RPublish {
+            message_id: "stale-reply-from-an-earlier-life".into(),
+            server_time_ms: 0,
+        })),
+    })
+    .expect("encode");
+    let b_member = &w.members[1];
+    b_member
+        .client
+        .publish_signed_typed_no_retain(
+            &a.topic,
+            &household_key(),
+            KEY_ID,
+            &b_member.keypair(),
+            REPLY_PAYLOAD_TYPE,
+            &reply_plaintext(&envelope::new_request_id(), &stale),
+        )
+        .await
+        .expect("publish");
+    let pa = a.provider.clone();
+    wait_until("the stale reply to be refused", move || {
+        pa.stats().dropped_unsolicited_reply == 1
+    })
+    .await;
+    assert!(
+        !call.is_finished(),
+        "the stale reply must not have answered the live request"
+    );
+    assert_eq!(a.provider.stats().replies_accepted, 0);
+
+    // The genuine reply still resolves it.
+    release.notify_one();
+    let reply = call.await.expect("join").expect("reply");
+    assert_eq!(
+        reply,
+        Body::RPublish(v1::RPublish {
+            message_id: "released".into(),
+            server_time_ms: 0
+        })
+    );
+    assert_eq!(a.provider.stats().replies_accepted, 1);
+}
+
+/// F3 (a). A request captured before B restarted is re-delivered to the
+/// restarted B. The replay memory is per process, so without a hold-off the new
+/// process serves it a second time; with the hold-off it does not, and it
+/// serves fresh requests once the hold-off has passed.
+#[tokio::test]
+async fn a_request_captured_before_a_restart_is_not_served_again_during_the_holdoff() {
+    let _serial = serial_guard().await;
+    if !stack_available().await {
+        return;
+    }
+    let w = setup(2).await;
+    let (a_id, b_id) = (w.members[0].id.clone(), w.members[1].id.clone());
+    let a = Node::start(&w, 0, allow(&[&b_id]), Duration::from_secs(10)).await;
+    let key = household_key();
+    let a_member = &w.members[0];
+    let b_topic = device_topic(&w.account, &b_id);
+
+    // The captured bytes: a genuine signed request from A to B.
+    let frame = encode(&Envelope {
+        tag: 1,
+        body: Some(t_publish(&b_topic, SVC_ECHO, b"once")),
+    })
+    .expect("encode");
+    let captured = fabric_kit::encode_signed_frame(
+        &key,
+        KEY_ID,
+        &b_topic,
+        &FrameSigner::new(&a_id, &a_member.keypair(), now_ms()),
+        Some(SVC_ECHO),
+        &req_plaintext(&frame),
+    )
+    .expect("sign and seal");
+    let deliver = |bytes: Vec<u8>| {
+        let c = a_member.client.clone();
+        let t = b_topic.clone();
+        async move {
+            c.publish_no_retain(&t, bytes, Some("qr.seal/box".into()))
+                .await
+                .expect("hub accepts");
+        }
+    };
+
+    // Life 1: served once.
+    let mut b1 = Node::start(&w, 1, allow(&[&a_id]), Duration::from_secs(10)).await;
+    let (calls1, _) = b1.echo(&w);
+    deliver(captured.clone()).await;
+    wait_until("B to serve the original", || {
+        calls1.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    drop(b1); // the process restarts: replay memory gone
+
+    // Life 2, with a hold-off: the replay is dropped and counted, not served.
+    let mut b2 = Node::start_with(&w, 1, allow(&[&a_id]), Duration::from_secs(10), |c| {
+        c.serve_holdoff = Duration::from_millis(2500)
+    })
+    .await;
+    let (calls2, _) = b2.echo(&w);
+    deliver(captured.clone()).await;
+    let pb = b2.provider.clone();
+    wait_until("the replay to hit the hold-off", move || {
+        pb.stats().dropped_holdoff == 1
+    })
+    .await;
+    assert_eq!(
+        calls2.load(Ordering::SeqCst),
+        0,
+        "the replay was not served"
+    );
+    // A fresh request after the hold-off is served.
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let reply = a
+        .router
+        .messenger(a.provider.node_address(&b_id))
+        .request(t_publish(&b_topic, SVC_ECHO, b"fresh"))
+        .await
+        .expect("served after the hold-off");
+    assert_eq!(echoed(&reply), b"fresh");
+    assert_eq!(calls2.load(Ordering::SeqCst), 1);
+    drop(b2);
+
+    // Control, the exposure the hold-off exists for: a restarted B with no
+    // hold-off DOES serve the same captured bytes again.
+    let mut b3 = Node::start(&w, 1, allow(&[&a_id]), Duration::from_secs(10)).await;
+    let (calls3, _) = b3.echo(&w);
+    deliver(captured).await;
+    wait_until("the unprotected restart to serve the replay", || {
+        calls3.load(Ordering::SeqCst) == 1
+    })
+    .await;
+}
+
+/// F8 (a). One permitted peer calling a slow handler cannot use up the others'
+/// serving slots: with a per-peer share of 2, A's third concurrent call is
+/// dropped as busy while C's call is still served.
+#[tokio::test]
+async fn one_peer_cannot_starve_the_other_peers_of_serving_slots() {
+    let _serial = serial_guard().await;
+    if !stack_available().await {
+        return;
+    }
+    let w = setup(3).await;
+    let ids: Vec<String> = w.members.iter().map(|m| m.id.clone()).collect();
+    let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+    // A's own request timeout is what ends the call B refuses; it must be long
+    // enough for B to authenticate A's first frames (a roster fetch on a
+    // long-lived test account takes seconds in a debug build).
+    let a = Node::start(&w, 0, allow(&all), Duration::from_secs(8)).await;
+    let c = Node::start(&w, 2, allow(&all), Duration::from_secs(10)).await;
+    let mut b = Node::start_with(&w, 1, allow(&all), Duration::from_secs(10), |cfg| {
+        cfg.max_in_flight_per_peer = 2;
+        cfg.max_serving = 8;
+    })
+    .await;
+    let entered = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    b.serve(
+        SVC_BLOCK,
+        CountBlock {
+            entered: entered.clone(),
+            gate: gate.clone(),
+        },
+        true,
+    );
+    let (calls, _) = b.echo(&w);
+
+    // A makes three slow calls, each after the previous handler is running, so
+    // the third is refused by the SERVING share (the authenticating share has
+    // been given back by then), not by the authentication stage.
+    let mut slow = Vec::new();
+    for i in 0..3usize {
+        let m = a.router.messenger(a.provider.node_address(&b.id));
+        let body = t_publish(&b.topic, SVC_BLOCK, format!("slow{i}").as_bytes());
+        slow.push(tokio::spawn(async move { m.request(body).await }));
+        if i < 2 {
+            wait_until("the handler to be running", || {
+                entered.load(Ordering::SeqCst) == i + 1
+            })
+            .await;
+        }
+    }
+    let pb = b.provider.clone();
+    wait_until("A's third call to be refused as busy", move || {
+        pb.stats().dropped_busy == 1
+    })
+    .await;
+    assert_eq!(entered.load(Ordering::SeqCst), 2, "only A's share ran");
+
+    // C is unaffected by A's saturation.
+    let reply = c
+        .router
+        .messenger(c.provider.node_address(&b.id))
+        .request(t_publish(&b.topic, SVC_ECHO, b"from-c"))
+        .await
+        .expect("C is served while A holds its share");
+    assert_eq!(echoed(&reply), b"from-c");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Release the two running handlers; the refused third ends at A's own
+    // timeout with an error, not a hang.
+    gate.add_permits(2);
+    let mut released = 0;
+    let mut errored = 0;
+    for h in slow {
+        match h.await.expect("join").expect("terminal reply") {
+            Body::RPublish(_) => released += 1,
+            Body::RError(_) => errored += 1,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!((released, errored), (2, 1));
+}
+
+/// F8 (b). A reply to this node's OWN request must not share the pool that
+/// requests being served use: B's serving slots are all taken by a slow
+/// handler, and B's own outstanding request still gets its answer from A.
+#[tokio::test]
+async fn replies_to_my_own_requests_do_not_share_the_serving_pool() {
+    let _serial = serial_guard().await;
+    if !stack_available().await {
+        return;
+    }
+    let w = setup(2).await;
+    let (a_id, b_id) = (w.members[0].id.clone(), w.members[1].id.clone());
+    let mut a = Node::start(&w, 0, allow(&[&b_id]), Duration::from_secs(10)).await;
+    let (a_calls, _) = a.echo(&w);
+    let mut b = Node::start_with(&w, 1, allow(&[&a_id]), Duration::from_secs(10), |cfg| {
+        cfg.max_serving = 1;
+        cfg.max_in_flight_per_peer = 1;
+    })
+    .await;
+    let entered = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    b.serve(
+        SVC_BLOCK,
+        CountBlock {
+            entered: entered.clone(),
+            gate: gate.clone(),
+        },
+        true,
+    );
+    // A holds B's only serving slot.
+    let m = a.router.messenger(a.provider.node_address(&b.id));
+    let body = t_publish(&b.topic, SVC_BLOCK, b"slow");
+    let slow = tokio::spawn(async move { m.request(body).await });
+    wait_until("B's handler to be running", || {
+        entered.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    // B asks A for something; A's reply arrives at B while B's pool is full.
+    let reply = b
+        .router
+        .messenger(b.provider.node_address(&a_id))
+        .request(t_publish(&a.topic, SVC_ECHO, b"b-asks"))
+        .await
+        .expect("B's own request is answered");
+    assert_eq!(echoed(&reply), b"b-asks");
+    assert_eq!(a_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        b.provider.stats().dropped_busy,
+        0,
+        "nothing was crowded out"
+    );
+    assert_eq!(b.provider.stats().replies_accepted, 1);
+
+    gate.add_permits(1);
+    assert!(matches!(
+        slow.await.expect("join").expect("reply"),
+        Body::RPublish(_)
+    ));
+}
+
+/// F10. The inner `TPublish.topic` / `DDeliver.topic` is checked against this
+/// node's own topic, as the send side already does: a frame that arrives on B's
+/// topic (authenticated, signed) but names another device in its envelope is
+/// dropped, not handed to a handler that might trust the field.
+#[tokio::test]
+async fn an_inbound_envelope_naming_another_topic_is_dropped() {
+    let _serial = serial_guard().await;
+    if !stack_available().await {
+        return;
+    }
+    let w = setup(2).await;
+    let (a_id, b_id) = (w.members[0].id.clone(), w.members[1].id.clone());
+    let mut b = Node::start(&w, 1, allow(&[&a_id]), Duration::from_secs(10)).await;
+    let (calls, _) = b.echo(&w);
+    let a_member = &w.members[0];
+    let elsewhere = device_topic(&w.account, "some-other-device");
+
+    let send = |body: Body| {
+        let env = encode(&Envelope {
+            tag: if matches!(body, Body::TPublish(_)) {
+                1
+            } else {
+                0
+            },
+            body: Some(body),
+        })
+        .expect("encode");
+        let (c, kp, t, k) = (
+            a_member.client.clone(),
+            a_member.keypair(),
+            b.topic.clone(),
+            household_key(),
+        );
+        async move {
+            c.publish_signed_typed_no_retain(&t, &k, KEY_ID, &kp, SVC_ECHO, &req_plaintext(&env))
+                .await
+                .expect("publish");
+        }
+    };
+    send(t_publish(&elsewhere, SVC_ECHO, b"x")).await;
+    send(Body::DDeliver(DDeliver {
+        topic: elsewhere.clone(),
+        sender_device_id: a_id.clone(),
+        payload: b"x".to_vec(),
+        payload_type: Some(SVC_ECHO.into()),
+        ..Default::default()
+    }))
+    .await;
+    let pb = b.provider.clone();
+    wait_until("both mis-addressed envelopes to be dropped", move || {
+        pb.stats().dropped_audience == 2
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler ran");
+    assert_eq!(b.provider.stats().requests_served, 0);
+
+    // Control: the same request naming B's own topic is served.
+    let b_topic = device_topic(&w.account, &b_id);
+    send(t_publish(&b_topic, SVC_ECHO, b"ok")).await;
+    wait_until("the well-addressed request to be served", || {
+        calls.load(Ordering::SeqCst) == 1
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------

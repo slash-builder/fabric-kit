@@ -18,6 +18,8 @@ bytes = "1"
 async-trait = "0.1"
 thiserror = "1.0"
 tracing = "0.1"
+# Random request ids for the provider envelope; already in the lockfile (fabric-kit uses it).
+rand = "0.8"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
