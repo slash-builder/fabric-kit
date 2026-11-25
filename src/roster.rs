@@ -37,6 +37,12 @@
 //! incoming frames (S1c). It refetches once on a miss or a failed signature,
 //! and it never feeds a wrap or a seal.
 //!
+//! **A `device_id` served twice is denied, both copies.** A v1 attestation
+//! signs only the bare identity key, so it does not bind the `device_id` a hub
+//! serves it under; "the last copy wins" would let a hub put one device's
+//! genuine key under another's id (XREVIEW-6 F2). `verify_roster` drops every
+//! entry whose `device_id` appears more than once in a reply.
+//!
 //! ## Fail-closed, structurally
 //!
 //! [`RosterFetch::entries`] contains **only** entries that passed every one
@@ -229,8 +235,29 @@ pub(crate) fn verify_roster(
         }
     }
 
+    // XREVIEW-6 F2: a device id served twice is a hostile or broken hub. A v1
+    // attestation does not bind the device id, so "the last copy wins" would
+    // let the hub put one device's genuine key under another's id. Deny
+    // every copy: neither the genuine entry nor the relabelled one is
+    // trusted. (A cut or missing entry is a refusal anyway; this only turns
+    // an ambiguous one into the same refusal.)
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut duplicated_ids: HashSet<&str> = HashSet::new();
+    for entry in &reply.entries {
+        if !seen_ids.insert(entry.device_id.as_str()) {
+            duplicated_ids.insert(entry.device_id.as_str());
+        }
+    }
+
     let mut entries = HashMap::new();
     for entry in &reply.entries {
+        if duplicated_ids.contains(entry.device_id.as_str()) {
+            tracing::warn!(
+                device_id = %entry.device_id,
+                "roster serves this device_id more than once; denying every copy (XREVIEW-6 F2)"
+            );
+            continue;
+        }
         match verify_entry(entry, &effective_root, &by_pubkey) {
             Some(verified) => {
                 entries.insert(verified.device_id.clone(), verified);

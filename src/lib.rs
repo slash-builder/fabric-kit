@@ -145,3 +145,6 @@ mod tests {
         assert_eq!(fabric_kit_git_sha(), "unknown");
     }
 }
+
+#[cfg(test)]
+mod xr6_regressions;

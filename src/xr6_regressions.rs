@@ -1,0 +1,817 @@
+//! XREVIEW-6 regression tests. The reviewer's adversarial tests for the S1
+//! signed-frames layer (findings F1, F2, F7, F9, F11, F12 and the receive-path
+//! fuzz), converted from "demonstrates the bug" to "asserts the fix". Each
+//! test names its finding; the original assertion is kept in the doc comment.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use message_kit::messages as v1;
+use message_kit::{decode, encode, Body, Envelope, MAX_ENVELOPE_BYTES};
+use rand::{Rng, RngCore};
+use tokio::sync::mpsc;
+
+use crate::client::{Delivery, FabricClient, PairClaimNotice, PROTOCOL_VERSION};
+use crate::error::FabricError;
+use crate::frame_sig::*;
+use crate::household::HouseholdAuthorityRoot;
+use crate::pairing::DeviceKeypair;
+use crate::payload::{frame_aad, join_inner_payload_type, HEADER_LEN};
+use crate::roster::{verify_roster, RosterFetch, VerifiedRosterEntry};
+use crate::sealing::{self, SymmetricKey};
+use crate::transport::{TransportRx, TransportTx};
+
+const ACCT: &str = "acct-1";
+const OWN: &str = "dev-c";
+const T0: i64 = 1_700_000_000_000;
+const KEY_ID: [u8; 16] = [0x22; 16];
+
+struct Roster {
+    keys: Mutex<HashMap<String, [u8; 32]>>,
+    fetches: AtomicUsize,
+    delay_ms: u64,
+    /// Serve entries as v1-attested (no sealing key), as a hub relabelling a
+    /// v1 attestation would.
+    v1_only: std::sync::atomic::AtomicBool,
+}
+
+struct R(Arc<Roster>);
+
+#[async_trait]
+impl RosterSource for R {
+    async fn fetch_verified_roster(&self, ids: &[String]) -> Result<RosterFetch, FabricError> {
+        self.0.fetches.fetch_add(1, Ordering::SeqCst);
+        if self.0.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.0.delay_ms)).await;
+        }
+        let entries = self
+            .0
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| ids.is_empty() || ids.contains(id))
+            .map(|(id, pk)| {
+                (
+                    id.clone(),
+                    VerifiedRosterEntry {
+                        device_id: id.clone(),
+                        ed25519_pubkey: *pk,
+                        sealing: if self.0.v1_only.load(Ordering::SeqCst) {
+                            None
+                        } else {
+                            Some(crate::roster::VerifiedSealingKey {
+                                x25519_pubkey: [0x55; 32],
+                                created_at_ms: 1,
+                            })
+                        },
+                    },
+                )
+            })
+            .collect();
+        Ok(RosterFetch {
+            entries,
+            truncated: false,
+            server_time_ms: 0,
+            effective_authority_root_pubkey: [0; 32],
+        })
+    }
+}
+
+fn roster(keys: &[(&str, [u8; 32])], delay_ms: u64) -> Arc<Roster> {
+    Arc::new(Roster {
+        keys: Mutex::new(keys.iter().map(|(k, v)| (k.to_string(), *v)).collect()),
+        fetches: AtomicUsize::new(0),
+        delay_ms,
+        v1_only: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+fn authn(r: Arc<Roster>, clock: Arc<AtomicI64>, cfg: AuthConfig) -> FrameAuthenticator {
+    FrameAuthenticator::new(ACCT, OWN, Box::new(R(r)))
+        .with_config(cfg)
+        .with_clock(move || clock.load(Ordering::SeqCst))
+}
+
+fn own_topic() -> String {
+    format!("account/{ACCT}/device/{OWN}")
+}
+
+fn delivery(frame: Vec<u8>, sender: &str, server_time_ms: i64) -> Delivery {
+    Delivery {
+        topic: own_topic(),
+        message_id: "m".into(),
+        sender_device_id: sender.into(),
+        sender_account_id: ACCT.into(),
+        server_time_ms,
+        payload: frame,
+        payload_type: Some("qr.seal/box".into()),
+    }
+}
+
+fn signed(key: &SymmetricKey, kp: &DeviceKeypair, sender: &str, at: i64) -> Vec<u8> {
+    encode_signed_frame(
+        key,
+        KEY_ID,
+        &own_topic(),
+        &FrameSigner::new(sender, kp, at),
+        Some("svc/1"),
+        b"hello",
+    )
+    .unwrap()
+}
+
+/// F12. A sender whose clock is +120 s ahead. The frame is accepted at T0.
+/// Before the fix its nonce was kept only until T0 + 240 000 and purged at
+/// that exact millisecond while the window check still passed, so the
+/// identical frame was accepted a second time. Now the nonce is kept through
+/// T0 + 240 000 (replay), and at T0 + 240 001 the frame is outside the window.
+#[tokio::test]
+async fn xr_f12_replay_is_refused_at_the_exact_retention_boundary() {
+    let key = SymmetricKey::from_bytes([9; 32]);
+    let a = DeviceKeypair::generate();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let au = authn(
+        roster(&[("dev-a", a.public_key_bytes())], 0),
+        clock.clone(),
+        AuthConfig::default(),
+    );
+    let f = signed(&key, &a, "dev-a", T0 + FRAME_SIG_WINDOW_MS);
+    let first = au
+        .authenticate(
+            delivery(f.clone(), "dev-a", T0),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(first.is_ok(), "{first:?}");
+    // one ms before the boundary: refused as a replay
+    clock.store(T0 + 2 * FRAME_SIG_WINDOW_MS - 1, Ordering::SeqCst);
+    let mid = au
+        .authenticate(
+            delivery(f.clone(), "dev-a", clock.load(Ordering::SeqCst)),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(matches!(mid, Err(AuthError::Replay)), "{mid:?}");
+    clock.store(T0 + 2 * FRAME_SIG_WINDOW_MS, Ordering::SeqCst);
+    let second = au
+        .authenticate(
+            delivery(f.clone(), "dev-a", clock.load(Ordering::SeqCst)),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(matches!(second, Err(AuthError::Replay)), "{second:?}");
+    // One millisecond later the frame is simply stale.
+    clock.store(T0 + 2 * FRAME_SIG_WINDOW_MS + 1, Ordering::SeqCst);
+    let third = au
+        .authenticate(
+            delivery(f, "dev-a", clock.load(Ordering::SeqCst)),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(
+        matches!(third, Err(AuthError::TimestampOutsideWindow { .. })),
+        "{third:?}"
+    );
+}
+
+/// F7. The replay memory used to be one global pool: one roster member filled
+/// it and every other sender got ReplayCacheFull. Now each sender has a share
+/// (default half of the bound): B is refused at its share, A is still served.
+#[tokio::test]
+async fn xr_f7_one_sender_cannot_fill_the_replay_memory_and_starve_the_rest() {
+    let key = SymmetricKey::from_bytes([9; 32]);
+    let a = DeviceKeypair::generate();
+    let b = DeviceKeypair::generate();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let au = authn(
+        roster(
+            &[
+                ("dev-a", a.public_key_bytes()),
+                ("dev-b", b.public_key_bytes()),
+            ],
+            0,
+        ),
+        clock.clone(),
+        AuthConfig::default().replay_capacity(8),
+    );
+    // capacity 8 => B's default share is 4.
+    for _ in 0..4 {
+        let f = signed(&key, &b, "dev-b", T0);
+        au.authenticate(
+            delivery(f, "dev-b", T0),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await
+        .unwrap();
+    }
+    let more_b = signed(&key, &b, "dev-b", T0);
+    let r = au
+        .authenticate(
+            delivery(more_b, "dev-b", T0),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(
+        matches!(r, Err(AuthError::SenderReplayQuota { .. })),
+        "B past its share: {r:?}"
+    );
+    // A is unaffected, up to its own share.
+    for _ in 0..4 {
+        let honest = signed(&key, &a, "dev-a", T0);
+        let r = au
+            .authenticate(
+                delivery(honest, "dev-a", T0),
+                DeliveryOrigin::Live,
+                &own_topic(),
+                &key,
+            )
+            .await;
+        assert!(r.is_ok(), "honest A after B hit its share: {r:?}");
+    }
+    // The global bound still holds when every share together exceeds it.
+    let tight = authn(
+        roster(
+            &[
+                ("dev-a", a.public_key_bytes()),
+                ("dev-b", b.public_key_bytes()),
+            ],
+            0,
+        ),
+        Arc::new(AtomicI64::new(T0)),
+        AuthConfig::default()
+            .replay_capacity(3)
+            .replay_per_sender(3),
+    );
+    for _ in 0..3 {
+        let f = signed(&key, &b, "dev-b", T0);
+        tight
+            .authenticate(
+                delivery(f, "dev-b", T0),
+                DeliveryOrigin::Live,
+                &own_topic(),
+                &key,
+            )
+            .await
+            .unwrap();
+    }
+    let f = signed(&key, &a, "dev-a", T0);
+    let r = tight
+        .authenticate(
+            delivery(f, "dev-a", T0),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(matches!(r, Err(AuthError::ReplayCacheFull)), "{r:?}");
+}
+
+/// F11. The refetch was rate-limited but not single-flight: 32 concurrent
+/// misses each ran a whole-roster fetch while the first was in flight. Now
+/// they share one fetch, with the default interval and also with the interval
+/// at 0 (which isolates the single-flight gate from the rate limit).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xr_f11_concurrent_misses_share_one_roster_fetch() {
+    for interval in [1_000, 0] {
+        concurrent_misses_cost_one_fetch(interval).await;
+    }
+}
+
+async fn concurrent_misses_cost_one_fetch(refetch_min_interval_ms: i64) {
+    let a = DeviceKeypair::generate();
+    let r = roster(&[("dev-a", a.public_key_bytes())], 200);
+    let clock = Arc::new(AtomicI64::new(T0));
+    let au = Arc::new(authn(
+        r.clone(),
+        clock.clone(),
+        AuthConfig::default().refetch_min_interval_ms(refetch_min_interval_ms),
+    ));
+    let mut hs = Vec::new();
+    for i in 0..32 {
+        let au = au.clone();
+        let key = SymmetricKey::from_bytes([9; 32]);
+        let kp = DeviceKeypair::generate();
+        hs.push(tokio::spawn(async move {
+            let id = format!("ghost-{i}");
+            let f = signed(&key, &kp, &id, T0);
+            au.authenticate(
+                delivery(f, &id, T0),
+                DeliveryOrigin::Live,
+                &own_topic(),
+                &key,
+            )
+            .await
+        }));
+    }
+    for h in hs {
+        assert!(h.await.unwrap().is_err());
+    }
+    let n = r.fetches.load(Ordering::SeqCst);
+    assert_eq!(
+        n, 1,
+        "32 concurrent unknown senders must cost one roster fetch (interval {refetch_min_interval_ms})"
+    );
+}
+
+/// F11, second half: the free timestamp checks run before any roster work. A
+/// stale frame and a skewed-clock delivery from an unknown sender cost no
+/// fetch at all.
+#[tokio::test]
+async fn xr_f11_timestamp_checks_run_before_any_roster_work() {
+    let key = SymmetricKey::from_bytes([9; 32]);
+    let ghost = DeviceKeypair::generate();
+    let r = roster(&[], 0);
+    let clock = Arc::new(AtomicI64::new(T0));
+    let au = authn(r.clone(), clock, AuthConfig::default());
+    let stale = signed(&key, &ghost, "ghost", T0 - 3 * FRAME_SIG_WINDOW_MS);
+    let res = au
+        .authenticate(
+            delivery(stale, "ghost", T0),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(
+        matches!(res, Err(AuthError::TimestampOutsideWindow { .. })),
+        "{res:?}"
+    );
+    let fresh = signed(&key, &ghost, "ghost", T0);
+    let res = au
+        .authenticate(
+            delivery(fresh, "ghost", T0 + 3 * FRAME_SIG_WINDOW_MS),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(matches!(res, Err(AuthError::ClockSkew { .. })), "{res:?}");
+    assert_eq!(
+        r.fetches.load(Ordering::SeqCst),
+        0,
+        "no roster work was done"
+    );
+}
+
+/// F9. Arithmetic on hub- and signer-controlled i64s. In a debug build this
+/// used to panic (overflow at `i64::MIN`); release wrapped and refused. Now
+/// every extreme is a typed refusal in both profiles, never a panic.
+#[tokio::test]
+async fn xr_f9_extreme_timestamps_are_refused_not_a_panic() {
+    let key = SymmetricKey::from_bytes([9; 32]);
+    let a = DeviceKeypair::generate();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let au = Arc::new(authn(
+        roster(&[("dev-a", a.public_key_bytes())], 0),
+        clock,
+        AuthConfig::default(),
+    ));
+    for server_time in [i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1] {
+        let f = signed(&key, &a, "dev-a", T0);
+        let au2 = au.clone();
+        let k2 = SymmetricKey::from_bytes([9; 32]);
+        let res = tokio::spawn(async move {
+            au2.authenticate(
+                delivery(f, "dev-a", server_time),
+                DeliveryOrigin::Live,
+                &own_topic(),
+                &k2,
+            )
+            .await
+            .map(|_| ())
+        })
+        .await;
+        let res = res.expect("authenticate must not panic");
+        assert!(
+            matches!(res, Err(AuthError::ClockSkew { .. })),
+            "{server_time}: {res:?}"
+        );
+    }
+    // A roster member signing an extreme `signed_at`.
+    for signed_at in [i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1] {
+        let f2 = signed(&key, &a, "dev-a", signed_at);
+        let au3 = au.clone();
+        let k3 = SymmetricKey::from_bytes([9; 32]);
+        let res = tokio::spawn(async move {
+            au3.authenticate(
+                delivery(f2, "dev-a", T0),
+                DeliveryOrigin::Live,
+                &own_topic(),
+                &k3,
+            )
+            .await
+            .map(|_| ())
+        })
+        .await;
+        let res = res.expect("authenticate must not panic");
+        assert!(
+            matches!(res, Err(AuthError::TimestampOutsideWindow { .. })),
+            "{signed_at}: {res:?}"
+        );
+    }
+}
+
+/// F2. A v1 attestation covers only the identity key, never the device id, so
+/// a hub could serve B's genuine v1-attested key under A's device id, and
+/// (last copy wins) override A's genuine v2 entry. Now: `verify_roster` denies
+/// BOTH copies of a duplicated device id, and the frame authenticator takes
+/// only v2-attested senders, so a lone relabelled v1 entry cannot sign as
+/// anyone either.
+#[test]
+fn xr_f2_a_relabelled_v1_entry_is_denied_by_the_roster_verifier() {
+    use crate::attestation::{attestation_material_v1, attestation_material_v2};
+    let root = HouseholdAuthorityRoot::generate();
+    let a = DeviceKeypair::generate();
+    let a_seal = crate::sealing::SealingKeypair::generate();
+    let b = DeviceKeypair::generate();
+    let at = 1_755_300_000_000;
+    let ax = a_seal.public_key_bytes();
+    let a_att =
+        root.sign(&attestation_material_v2("dev-a", &a.public_key_bytes(), &ax, at).unwrap());
+    let a_bind = crate::sealing::cross_sign_sealing_key(&a, &ax, at);
+    let genuine_a = v1::RosterEntry {
+        device_id: "dev-a".into(),
+        ed25519_pubkey: a.public_key_bytes().to_vec(),
+        x25519_pubkey: ax.to_vec(),
+        sealing_binding_sig: a_bind.to_vec(),
+        sealing_created_at_ms: at,
+        attestation: Some(v1::PairingAttestation {
+            version: 2,
+            approver_device_id: "root".into(),
+            approver_pubkey: root.public_key_bytes().to_vec(),
+            signature: a_att.to_vec(),
+            signed_at_ms: at,
+        }),
+    };
+    // B's genuine v1 attestation (paired without a sealing key), relabelled.
+    let b_att = root.sign(&attestation_material_v1(&b.public_key_bytes()));
+    let relabelled = v1::RosterEntry {
+        device_id: "dev-a".into(),
+        ed25519_pubkey: b.public_key_bytes().to_vec(),
+        attestation: Some(v1::PairingAttestation {
+            version: 1,
+            approver_device_id: "root".into(),
+            approver_pubkey: root.public_key_bytes().to_vec(),
+            signature: b_att.to_vec(),
+            signed_at_ms: 0,
+        }),
+        ..Default::default()
+    };
+    let reply = v1::RRoster {
+        entries: vec![genuine_a, relabelled],
+        household_authority_root_pubkey: root.public_key_bytes().to_vec(),
+        authority_transition: None,
+        truncated: false,
+        server_time_ms: at,
+    };
+    let got = verify_roster(&reply, &root.public_key_bytes(), "acct-1").unwrap();
+    assert!(
+        !got.entries.contains_key("dev-a"),
+        "both copies of a duplicated device id must be denied"
+    );
+
+    // Each entry alone still verifies: that is what a v1 attestation proves
+    // (a key the authority approved), and a lone relabelled copy is
+    // indistinguishable from a genuine one at this layer. This is why the
+    // frame authenticator takes only v2-attested senders; it is also why the
+    // v1 copy carries no sealing key.
+    let lone = v1::RRoster {
+        entries: vec![reply.entries[1].clone()],
+        ..reply.clone()
+    };
+    let got = verify_roster(&lone, &root.public_key_bytes(), "acct-1").unwrap();
+    let e = got.entries.get("dev-a").unwrap();
+    assert!(
+        e.sealing.is_none(),
+        "a v1-attested entry has no sealing key"
+    );
+    // ...and the genuine v2 entry alone has one.
+    let genuine = v1::RRoster {
+        entries: vec![reply.entries[0].clone()],
+        ..reply
+    };
+    let got = verify_roster(&genuine, &root.public_key_bytes(), "acct-1").unwrap();
+    assert!(got.entries.get("dev-a").unwrap().sealing.is_some());
+}
+
+/// F2, the receive side. A roster that serves only a v1-attested (sealing-less)
+/// key for a sender, however correctly it signs, is not a frame sender: the
+/// hub-supplied id is not bound by that attestation.
+#[tokio::test]
+async fn xr_f2_a_v1_attested_sender_is_not_a_frame_sender() {
+    let key = SymmetricKey::from_bytes([9; 32]);
+    let a = DeviceKeypair::generate();
+    let r = roster(&[("dev-a", a.public_key_bytes())], 0);
+    let clock = Arc::new(AtomicI64::new(T0));
+    let au = authn(r.clone(), clock.clone(), AuthConfig::default());
+    let f = signed(&key, &a, "dev-a", T0);
+
+    r.v1_only.store(true, Ordering::SeqCst);
+    let res = au
+        .authenticate(
+            delivery(f.clone(), "dev-a", T0),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(
+        matches!(res, Err(AuthError::UnknownSender { .. })),
+        "{res:?}"
+    );
+
+    // Control: the same frame passes once the roster entry is v2-attested.
+    r.v1_only.store(false, Ordering::SeqCst);
+    clock.fetch_add(2_000, Ordering::SeqCst);
+    let res = au
+        .authenticate(
+            delivery(f, "dev-a", clock.load(Ordering::SeqCst)),
+            DeliveryOrigin::Live,
+            &own_topic(),
+            &key,
+        )
+        .await;
+    assert!(res.is_ok(), "{res:?}");
+}
+
+// ---- (a) the v1 pair-approve signing oracle --------------------------------
+
+struct Tx(mpsc::Sender<Vec<u8>>);
+#[async_trait]
+impl TransportTx for Tx {
+    async fn send(&mut self, f: Vec<u8>) -> Result<(), FabricError> {
+        self.0.send(f).await.map_err(|_| FabricError::NotConnected)
+    }
+}
+struct Rx(mpsc::Receiver<Vec<u8>>);
+#[async_trait]
+impl TransportRx for Rx {
+    async fn recv(&mut self) -> Option<Result<Vec<u8>, FabricError>> {
+        self.0.recv().await.map(Ok)
+    }
+}
+
+/// A mock hub that completes the handshake and records every frame the client
+/// sends, so a test can say what did and did not go out.
+async fn recording_hub() -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let (c_tx, mut hub_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (hub_tx, c_rx) = mpsc::channel::<Vec<u8>>(32);
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        while let Some(f) = hub_rx.recv().await {
+            seen2.lock().unwrap().push(f.clone());
+            let env = decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap();
+            let reply = match env.body.unwrap() {
+                Body::TVersion(_) => Some(Body::RVersion(v1::RVersion {
+                    version: PROTOCOL_VERSION.into(),
+                    max_envelope_size: 1 << 20,
+                    hello_challenge: Vec::new(),
+                    server_version: "xr".into(),
+                })),
+                Body::THello(_) => Some(Body::RHello(v1::RHello {
+                    session_id: "s".into(),
+                    account_id: ACCT.into(),
+                    server_time_ms: 1,
+                    ..Default::default()
+                })),
+                _ => None,
+            };
+            if let Some(b) = reply {
+                let bytes = encode(&Envelope {
+                    tag: env.tag,
+                    body: Some(b),
+                })
+                .unwrap()
+                .to_vec();
+                let _ = hub_tx.send(bytes).await;
+            }
+        }
+    });
+    let client = FabricClient::connect_over(Box::new(Tx(c_tx)), Box::new(Rx(c_rx)), "tok", "dev-0")
+        .await
+        .unwrap();
+    (client, seen)
+}
+
+/// The `TPairApprove` signatures the hub saw.
+fn approvals_seen(seen: &Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<Vec<u8>> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter_map(
+            |f| match decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap().body {
+                Some(Body::TPair(v1::TPair {
+                    step_body: Some(v1::t_pair::StepBody::Approve(a)),
+                    ..
+                })) => Some(a.signature),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+fn v1_notice(new_device_pubkey: Vec<u8>) -> PairClaimNotice {
+    PairClaimNotice {
+        new_device_pubkey,
+        proposed_device_name: "Kitchen tablet".into(),
+        new_device_id: String::new(),
+        sealing: None,
+    }
+}
+
+/// F1 (client half). A hub (or a claimant, since an unfixed hub stores any
+/// length at CLAIM) puts `qr-frame-sig-v1` material in the v1 claim's
+/// "pubkey". `pair_approve`'s v1 branch used to sign it raw, with no length
+/// check and no context string, and the signature was a valid frame signature
+/// by the approver that a content-key holder could seal into a frame
+/// authenticating "from the approver". Now `pair_approve` refuses a
+/// `new_device_pubkey` that is not 32 bytes before signing or sending anything.
+#[tokio::test]
+async fn xr_f1_pair_approve_will_not_sign_frame_material() {
+    let (approver_client, seen) = recording_hub().await;
+    let approver = DeviceKeypair::generate();
+
+    // The exact attack material: frame-signature material for a frame from
+    // dev-0 to the own topic.
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(b"QRE1");
+    header.extend_from_slice(&[1, 1]);
+    header.extend_from_slice(&3u16.to_be_bytes());
+    header.extend_from_slice(&KEY_ID);
+    header.extend_from_slice(&0u32.to_be_bytes());
+    header.extend_from_slice(&[0x77; 24]);
+    let rest = join_inner_payload_type("svc/1", b"unlock the front door").unwrap();
+    let m = frame_sig_material(&header, &own_topic(), "dev-0", T0 + 60_000, &rest).unwrap();
+    assert!(m.len() > 32);
+
+    for len_variant in [m, vec![], vec![7u8; 31], vec![7u8; 33], vec![7u8; 64]] {
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            approver_client.pair_approve("ps-1", &approver, &v1_notice(len_variant.clone())),
+        )
+        .await
+        .expect("must refuse at once, not wait on the hub");
+        assert!(
+            matches!(res, Err(FabricError::Protocol(_))),
+            "a {}-byte pubkey must be refused",
+            len_variant.len()
+        );
+    }
+    // The v2 branch too: a sealing claim with a mis-sized identity key.
+    let claimant = DeviceKeypair::generate();
+    let sk = sealing::SealingKeypair::generate();
+    let mut v2 = crate::client::PairClaimNotice {
+        new_device_pubkey: claimant.public_key_bytes().to_vec(),
+        proposed_device_name: "t".into(),
+        new_device_id: "dev-new".into(),
+        sealing: None,
+    };
+    v2.new_device_pubkey.extend_from_slice(&[0u8; 129]);
+    v2.sealing = Some(crate::client::PairClaimSealing {
+        x25519_pubkey: sk.public_key_bytes().to_vec(),
+        binding_sig: vec![0u8; 64],
+        created_at_ms: 1,
+    });
+    let res = approver_client.pair_approve("ps-1", &approver, &v2).await;
+    assert!(matches!(res, Err(FabricError::Protocol(_))));
+
+    assert!(
+        approvals_seen(&seen).is_empty(),
+        "nothing may have been signed or sent"
+    );
+}
+
+/// F1, the control: an honest v1 claim (exactly the 32-byte identity key) is
+/// still approved with the bare-key signature, because pre-F7 claimants exist.
+#[tokio::test]
+async fn xr_f1_an_honest_32_byte_v1_claim_is_still_approved() {
+    let (approver_client, seen) = recording_hub().await;
+    let approver = DeviceKeypair::generate();
+    let claimant = DeviceKeypair::generate();
+    let pk = claimant.public_key_bytes();
+    // The hub never answers TPair in this mock, so the call itself times out;
+    // what matters is what it sent.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(300),
+        approver_client.pair_approve("ps-1", &approver, &v1_notice(pk.to_vec())),
+    )
+    .await;
+    let sigs = approvals_seen(&seen);
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0], approver.sign(&pk).to_vec());
+}
+
+// ---- (d) structured fuzz of the receive path --------------------------------
+
+/// Random bytes, random flags, short plaintexts, overrunning type lengths,
+/// valid seals over garbage, single and multi byte flips of a good frame. The
+/// receiver must return Err, never panic, and never Ok for a mutated frame.
+#[tokio::test]
+async fn xr_fuzz_authenticate_never_panics_or_admits_a_mutation() {
+    let iters: usize = std::env::var("XR_FUZZ_ITERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20_000);
+    let key = SymmetricKey::from_bytes([9; 32]);
+    let a = DeviceKeypair::generate();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let au = authn(
+        roster(&[("dev-a", a.public_key_bytes())], 0),
+        clock.clone(),
+        AuthConfig::default().replay_capacity(usize::MAX),
+    );
+    let mut rng = rand::thread_rng();
+    let mut oks = 0usize;
+    for i in 0..iters {
+        let mode = i % 5;
+        let frame: Vec<u8> = match mode {
+            0 => {
+                let n = rng.gen_range(0..200);
+                (0..n).map(|_| rng.gen()).collect()
+            }
+            1 | 2 => {
+                // a valid seal, attacker-chosen flags and plaintext
+                let mut h = Vec::new();
+                h.extend_from_slice(b"QRE1");
+                h.extend_from_slice(&[1, 1]);
+                let flags: u16 = if mode == 1 { 3 } else { rng.gen() };
+                h.extend_from_slice(&flags.to_be_bytes());
+                h.extend_from_slice(&KEY_ID);
+                h.extend_from_slice(&0u32.to_be_bytes());
+                let mut nonce = [0u8; 24];
+                rng.fill_bytes(&mut nonce);
+                h.extend_from_slice(&nonce);
+                let n = rng.gen_range(0..160);
+                let mut pt: Vec<u8> = (0..n).map(|_| rng.gen()).collect();
+                if n > 72 && rng.gen_bool(0.5) {
+                    pt[72] = 255; // type_len overrun
+                }
+                let aad = frame_aad(&h, &own_topic(), "dev-a").unwrap();
+                let ct = sealing::encrypt_with_nonce(&key, &nonce, &pt, &aad).unwrap();
+                h.extend_from_slice(&ct);
+                h
+            }
+            _ => {
+                let good = signed(&key, &a, "dev-a", T0);
+                let mut f = good.clone();
+                let flips = rng.gen_range(1..4);
+                for _ in 0..flips {
+                    let p = rng.gen_range(0..f.len());
+                    f[p] ^= 1 << rng.gen_range(0..8);
+                }
+                if rng.gen_bool(0.1) {
+                    let cut = rng.gen_range(0..f.len());
+                    f.truncate(cut);
+                }
+                if f == good {
+                    f[0] ^= 0x80;
+                }
+                f
+            }
+        };
+        let r = au
+            .authenticate(
+                delivery(frame, "dev-a", T0),
+                DeliveryOrigin::Live,
+                &own_topic(),
+                &key,
+            )
+            .await;
+        if r.is_ok() {
+            oks += 1;
+        }
+    }
+    println!("XR fuzz iterations {iters}, admitted {oks}");
+    assert_eq!(oks, 0);
+}
+
+/// message-kit decode and RawFrame::parse on hostile bytes (what the provider
+/// parses after authentication).
+#[test]
+fn xr_fuzz_inner_parsers_never_panic() {
+    let mut rng = rand::thread_rng();
+    for _ in 0..200_000 {
+        let n = rng.gen_range(0..64);
+        let b: Vec<u8> = (0..n).map(|_| rng.gen()).collect();
+        let _ = decode(&b, MAX_ENVELOPE_BYTES);
+        let _ = crate::raw::RawFrame::parse(b.clone());
+        let _ = crate::payload::split_inner_payload_type(&b);
+    }
+}

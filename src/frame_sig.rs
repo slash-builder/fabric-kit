@@ -57,10 +57,19 @@
 //! | 4 | the seal opens (§6.3 AAD) | [`AuthError::Decrypt`] |
 //! | 5 | `flags` bit 1 is set | [`AuthError::Unsigned`] |
 //! | 6 | `sender_device_id` is not this device | [`AuthError::Reflection`] |
-//! | 7 | the sender is in the **verified** roster | [`AuthError::UnknownSender`], [`AuthError::RosterUnavailable`] |
+//! | 7 | the sender is in the **verified** roster **with a v2 attestation** (a sealing key) | [`AuthError::UnknownSender`], [`AuthError::RosterUnavailable`] |
 //! | 8 | the signature verifies (`verify_strict`) under that entry's key | [`AuthError::BadSignature`] |
 //! | 9 | `|now - signed_at_ms| <= 120 s`, and the hub's own clock agrees with ours to the same bound | [`AuthError::TimestampOutsideWindow`], [`AuthError::ClockSkew`] |
-//! | 10 | `(sender, nonce)` not seen; recorded only here, after 8 and 9 | [`AuthError::Replay`], [`AuthError::ReplayCacheFull`] |
+//! | 10 | `(sender, nonce)` not seen; recorded only here, after 8 and 9 | [`AuthError::Replay`], [`AuthError::SenderReplayQuota`], [`AuthError::ReplayCacheFull`] |
+//!
+//! Step 9 needs no roster, so it **runs before 7**: a stale, future-dated or
+//! clock-skewed frame is refused before any roster fetch or signature work.
+//! (A frame that fails several checks is reported under whichever check runs
+//! first; that is the only effect of the order.) Step 7 asks for a **v2**
+//! attestation because a v1 attestation covers only the identity key, never
+//! the device id, so it cannot say that a key belongs to *this* device id
+//! (XREVIEW-6 F2). A v1-attested device is therefore not a frame sender; it has
+//! no sealing key, so it could not hold the content key in any case.
 //!
 //! Only then is an [`AuthenticatedDelivery`] returned. Its `sender_device_id`
 //! is the id the **signature** was verified for, not merely the id the hub
@@ -82,9 +91,17 @@
 //!   verifies a device whose approver chain resolves inside it (a device the
 //!   authority root approved directly always does); one whose chain does not
 //!   stays absent, and absent is a refusal.
-//! - **Revocation is bounded by the roster cache** (30 s at most) on an
-//!   honest hub, and unbounded against a hostile hub that serves a stale
-//!   roster. Only an authority-signed revocation record would fix that.
+//! - **Revocation means removal, and nothing user-facing removes a key yet.**
+//!   Once a device's key is *removed* from the roster, an honest hub stops
+//!   serving it and this receiver stops honouring it within 30 s (the roster
+//!   cache TTL). `revoke_session` does **not** remove the key: it ends the
+//!   hub session and leaves the device in the roster, so a "revoked" device
+//!   keeps passing frame authentication indefinitely, and in required-PoP mode
+//!   reconnects with a valid proof. The only function that removes a key
+//!   (`remove_device_key` on the hub) has no user-facing caller. Anything that
+//!   relies on revocation is blocked on design decision 8.3 (a real remove
+//!   operation). Against a hostile hub that serves a stale roster, nothing is
+//!   bounded: only an authority-signed revocation record would fix that.
 //! - **The hub's EPHEMERAL/HISTORY choice is invisible to a live receiver.**
 //!   A signed request the sender (wrongly) published retained still arrives
 //!   live as an ordinary delivery. What the receiver can refuse is the
@@ -94,6 +111,15 @@
 //!   frame captured shortly before the restart and still inside the 120 s
 //!   window can be admitted once more. A provider that cares should not serve
 //!   until one window has passed since it started.
+//! - **The replay memory is shared, with a per-sender share.** The global bound
+//!   is [`DEFAULT_REPLAY_CAPACITY`]; one sender may hold at most half of it
+//!   ([`AuthConfig::replay_per_sender`]), so one device cannot make the memory
+//!   refuse everyone else. A flood past its share is refused as
+//!   [`AuthError::SenderReplayQuota`].
+//! - **Roster refetches are single-flight.** Concurrent misses wait for the one
+//!   fetch in progress and use its result, so a flood of frames from unknown
+//!   ids costs one `TRoster` per interval, whether the frames arrive one after
+//!   another or at once.
 //!
 //! The roster cache here holds only `device_id -> ed25519_pubkey` of entries
 //! that already passed §5.4.5, for at most 30 s, and only for checking a
@@ -135,6 +161,12 @@ pub const ROSTER_CACHE_TTL_MS: i64 = 30_000;
 pub const DEFAULT_REFETCH_MIN_INTERVAL_MS: i64 = 1_000;
 /// Default bound on remembered `(sender, nonce)` pairs.
 pub const DEFAULT_REPLAY_CAPACITY: usize = 16_384;
+/// How long a `(sender, nonce)` is remembered: 2 x the window **plus one**
+/// millisecond. A frame stamped the full window ahead stays acceptable until
+/// `signed_at + window`, i.e. `2 x window` after it was first accepted, and
+/// the entry is purged when `expires <= now`; the extra millisecond keeps it
+/// alive through that last acceptable millisecond (XREVIEW-6 F12).
+const REPLAY_RETENTION_MS: i64 = 2 * FRAME_SIG_WINDOW_MS + 1;
 
 /// The outer `payload_type` of every sealed frame (P22).
 const SEAL_SENTINEL: &str = "qr.seal/box";
@@ -336,6 +368,10 @@ pub enum AuthError {
     /// Step 10: the replay memory is full of entries still inside their
     /// retention. Refused rather than evicting one that could be replayed.
     ReplayCacheFull,
+    /// Step 10: this sender already holds its whole share of the replay memory
+    /// ([`AuthConfig::replay_per_sender`]). Its frames are refused; every
+    /// other sender is unaffected.
+    SenderReplayQuota { sender_device_id: String },
     /// A signed, authentic frame with no §6.5 inner `payload_type` (bit 0
     /// clear); the strict path routes on the inner type.
     NoInnerType,
@@ -385,6 +421,10 @@ impl std::fmt::Display for AuthError {
             ),
             Self::Replay => write!(f, "refused: replayed frame (sender and nonce already seen)"),
             Self::ReplayCacheFull => write!(f, "refused: replay cache full"),
+            Self::SenderReplayQuota { sender_device_id } => write!(
+                f,
+                "refused: sender {sender_device_id:?} has used its share of the replay cache"
+            ),
             Self::NoInnerType => write!(f, "refused: frame carries no inner payload_type"),
         }
     }
@@ -474,6 +514,7 @@ pub struct AuthConfig {
     roster_ttl_ms: i64,
     refetch_min_interval_ms: i64,
     replay_capacity: usize,
+    replay_per_sender: Option<usize>,
 }
 
 impl Default for AuthConfig {
@@ -482,6 +523,7 @@ impl Default for AuthConfig {
             roster_ttl_ms: ROSTER_CACHE_TTL_MS,
             refetch_min_interval_ms: DEFAULT_REFETCH_MIN_INTERVAL_MS,
             replay_capacity: DEFAULT_REPLAY_CAPACITY,
+            replay_per_sender: None,
         }
     }
 }
@@ -507,6 +549,20 @@ impl AuthConfig {
         self.replay_capacity = n.max(1);
         self
     }
+
+    /// Bound on remembered nonces **per sender**, under the global
+    /// [`replay_capacity`](Self::replay_capacity). Default: half the global
+    /// bound (at least 1), so no single device can fill the memory and starve
+    /// the rest (XREVIEW-6 F7). Must be at least 1.
+    pub fn replay_per_sender(mut self, n: usize) -> Self {
+        self.replay_per_sender = Some(n.max(1));
+        self
+    }
+
+    fn effective_per_sender(&self) -> usize {
+        self.replay_per_sender
+            .unwrap_or_else(|| (self.replay_capacity / 2).max(1))
+    }
 }
 
 type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -520,6 +576,9 @@ struct CachedRoster {
 #[derive(Default)]
 struct State {
     roster: Option<CachedRoster>,
+    /// Incremented each time a roster fetch completes; lets a task that waited
+    /// for the fetch gate see that someone else fetched while it waited.
+    roster_gen: u64,
     replay: ReplayCache,
 }
 
@@ -530,6 +589,8 @@ struct State {
 struct ReplayCache {
     seen: HashMap<(String, [u8; NONCE_LEN]), i64>,
     order: VecDeque<((String, [u8; NONCE_LEN]), i64)>,
+    /// Entries currently held per sender (for the per-sender share).
+    per_sender: HashMap<String, usize>,
 }
 
 impl ReplayCache {
@@ -540,10 +601,17 @@ impl ReplayCache {
         now_ms: i64,
         retain_ms: i64,
         capacity: usize,
+        per_sender_capacity: usize,
     ) -> Result<(), AuthError> {
         while let Some((key, expires)) = self.order.front() {
             if *expires > now_ms {
                 break;
+            }
+            if let Some(n) = self.per_sender.get_mut(&key.0) {
+                *n -= 1;
+                if *n == 0 {
+                    self.per_sender.remove(&key.0);
+                }
             }
             self.seen.remove(key);
             self.order.pop_front();
@@ -552,12 +620,18 @@ impl ReplayCache {
         if self.seen.contains_key(&key) {
             return Err(AuthError::Replay);
         }
+        if self.per_sender.get(sender).copied().unwrap_or(0) >= per_sender_capacity {
+            return Err(AuthError::SenderReplayQuota {
+                sender_device_id: sender.to_string(),
+            });
+        }
         if self.seen.len() >= capacity {
             return Err(AuthError::ReplayCacheFull);
         }
         let expires = now_ms.saturating_add(retain_ms);
         self.seen.insert(key.clone(), expires);
         self.order.push_back((key, expires));
+        *self.per_sender.entry(sender.to_string()).or_insert(0) += 1;
         Ok(())
     }
 }
@@ -576,6 +650,9 @@ pub struct FrameAuthenticator {
     cfg: AuthConfig,
     clock: ClockFn,
     state: Mutex<State>,
+    /// Single-flight gate for roster refetches (XREVIEW-6 F11): held across
+    /// the fetch, so concurrent misses wait for the one in progress.
+    fetch_gate: tokio::sync::Mutex<()>,
 }
 
 impl FrameAuthenticator {
@@ -597,6 +674,7 @@ impl FrameAuthenticator {
             cfg: AuthConfig::default(),
             clock: Arc::new(system_now_ms),
             state: Mutex::new(State::default()),
+            fetch_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -689,25 +767,29 @@ impl FrameAuthenticator {
         )
         .map_err(|e| AuthError::Malformed(e.to_string()))?;
 
-        // 7 + 8. Roster key, then the signature, with one refetch on a miss
-        //        or a failure.
-        let sender_public_key = self
-            .verify_against_roster(&delivery.sender_device_id, &material, &signature)
-            .await?;
-
-        // 9. Freshness. The hub stamps `server_time_ms` on a live delivery, so
-        //    a gap there means a clock is wrong; refuse rather than widen.
+        // 9 (run before 7: it needs no roster). Freshness. The hub stamps
+        //    `server_time_ms` on a live delivery, so a gap there means a clock
+        //    is wrong; refuse rather than widen. Both timestamps are
+        //    attacker-controlled i64s (the hub's, the signer's): compare with
+        //    `abs_diff`, never a subtraction that can overflow (XREVIEW-6 F9).
         let now = (self.clock)();
-        if (now - delivery.server_time_ms).abs() > FRAME_SIG_WINDOW_MS {
+        if now.abs_diff(delivery.server_time_ms) > FRAME_SIG_WINDOW_MS as u64 {
             return Err(AuthError::ClockSkew {
                 hub_time_ms: delivery.server_time_ms,
                 local_time_ms: now,
             });
         }
-        let age_ms = now - signed_at_ms;
-        if age_ms.abs() > FRAME_SIG_WINDOW_MS {
-            return Err(AuthError::TimestampOutsideWindow { age_ms });
+        if now.abs_diff(signed_at_ms) > FRAME_SIG_WINDOW_MS as u64 {
+            return Err(AuthError::TimestampOutsideWindow {
+                age_ms: now.saturating_sub(signed_at_ms),
+            });
         }
+
+        // 7 + 8. Roster key, then the signature, with one refetch on a miss
+        //        or a failure.
+        let sender_public_key = self
+            .verify_against_roster(&delivery.sender_device_id, &material, &signature)
+            .await?;
 
         // The signed rest, parsed only after the signature has vouched for it.
         if opened.flags & FLAG_INNER_PAYLOAD_TYPE == 0 {
@@ -724,8 +806,9 @@ impl FrameAuthenticator {
                 &delivery.sender_device_id,
                 opened.nonce,
                 now,
-                2 * FRAME_SIG_WINDOW_MS,
+                REPLAY_RETENTION_MS,
                 self.cfg.replay_capacity,
+                self.cfg.effective_per_sender(),
             )?;
         }
 
@@ -756,7 +839,7 @@ impl FrameAuthenticator {
         let mut fresh = false;
         let mut key = self.cached_key(sender, now);
         if key.is_none() {
-            let (looked_up, truncated) = self.refresh(sender, now).await?;
+            let (looked_up, truncated) = self.refresh(sender).await?;
             fresh = true;
             key = looked_up;
             if key.is_none() {
@@ -776,7 +859,7 @@ impl FrameAuthenticator {
             });
         }
         // The cached key failed: the device's key may have rotated.
-        let (looked_up, truncated) = self.refresh(sender, now).await?;
+        let (looked_up, truncated) = self.refresh(sender).await?;
         match looked_up {
             None => Err(AuthError::UnknownSender {
                 sender_device_id: sender.to_string(),
@@ -793,37 +876,44 @@ impl FrameAuthenticator {
     fn cached_key(&self, sender: &str, now: i64) -> Option<[u8; 32]> {
         let state = self.state.lock().expect("frame auth state lock");
         let cached = state.roster.as_ref()?;
-        let age = now - cached.fetched_at_ms;
+        let age = now.saturating_sub(cached.fetched_at_ms);
         if !(0..=self.cfg.roster_ttl_ms).contains(&age) {
             return None;
         }
         cached.keys.get(sender).copied()
     }
 
-    /// Refetch the verified roster (unless one was fetched within
-    /// `refetch_min_interval_ms`, which is already fresh) and look `sender` up.
-    /// Fails closed on a fetch error.
-    async fn refresh(&self, sender: &str, now: i64) -> Result<(Option<[u8; 32]>, bool), AuthError> {
+    /// Refetch the verified roster and look `sender` up. **Single-flight**
+    /// (XREVIEW-6 F11): the fetch gate is held across the fetch, so N
+    /// concurrent misses cost one fetch. A task that waited for the gate
+    /// reuses what the task ahead of it fetched (the generation counter moved),
+    /// and so does one that arrives within `refetch_min_interval_ms` of the
+    /// last fetch (that roster counts as already fresh). Fails closed on a
+    /// fetch error. Only entries with a **v2** attestation (a verified
+    /// sealing key) are kept: a v1 attestation does not bind the device id
+    /// (XREVIEW-6 F2).
+    async fn refresh(&self, sender: &str) -> Result<(Option<[u8; 32]>, bool), AuthError> {
+        let gen_before = self.state.lock().expect("frame auth state lock").roster_gen;
+        let _single_flight = self.fetch_gate.lock().await;
         {
             let state = self.state.lock().expect("frame auth state lock");
             if let Some(cached) = state.roster.as_ref() {
-                let age = now - cached.fetched_at_ms;
-                if (0..self.cfg.refetch_min_interval_ms).contains(&age) {
+                let age = (self.clock)().saturating_sub(cached.fetched_at_ms);
+                if state.roster_gen != gen_before
+                    || (0..self.cfg.refetch_min_interval_ms).contains(&age)
+                {
                     return Ok((cached.keys.get(sender).copied(), cached.truncated));
                 }
             }
         }
+        let started_at_ms = (self.clock)();
         let fetched = self
             .roster
             .fetch_verified_roster(&[])
             .await
             .map_err(AuthError::RosterUnavailable)?;
         let truncated = fetched.truncated;
-        let mut keys: HashMap<String, [u8; 32]> = fetched
-            .entries
-            .into_iter()
-            .map(|(id, e)| (id, e.ed25519_pubkey))
-            .collect();
+        let mut keys = frame_sender_keys(fetched.entries);
         // The hub cuts a whole-roster reply at a cap. Absence from a cut reply
         // proves nothing (§5.4.4), so ask for the sender by name. A scoped
         // reply verifies only the entries whose approver chain resolves inside
@@ -834,19 +924,43 @@ impl FrameAuthenticator {
                 .fetch_verified_roster(&[sender.to_string()])
                 .await
                 .map_err(AuthError::RosterUnavailable)?;
-            for (id, e) in scoped.entries {
-                keys.insert(id, e.ed25519_pubkey);
-            }
+            keys.extend(frame_sender_keys(scoped.entries));
         }
         let result = (keys.get(sender).copied(), truncated);
         let mut state = self.state.lock().expect("frame auth state lock");
         state.roster = Some(CachedRoster {
-            fetched_at_ms: now,
+            fetched_at_ms: started_at_ms,
             keys,
             truncated,
         });
+        state.roster_gen += 1;
         Ok(result)
     }
+}
+
+/// The keys a frame may be verified under: roster entries that passed §5.4.5
+/// **and** carry a v2 attestation (`sealing.is_some()`; the roster verifier
+/// only ever yields a sealing key under a v2 attestation). A v1 attestation
+/// signs the bare identity key, so it does not bind the `device_id` the hub
+/// served it under; accepting it would let a hostile hub serve any v1-attested
+/// device's key under another device's id (XREVIEW-6 F2).
+fn frame_sender_keys(
+    entries: HashMap<String, crate::roster::VerifiedRosterEntry>,
+) -> HashMap<String, [u8; 32]> {
+    entries
+        .into_iter()
+        .filter_map(|(id, e)| {
+            if e.sealing.is_some() {
+                Some((id, e.ed25519_pubkey))
+            } else {
+                tracing::debug!(
+                    device_id = %id,
+                    "roster entry has no v2-attested sealing key; not a frame sender"
+                );
+                None
+            }
+        })
+        .collect()
 }
 
 /// `verify_strict`: also rejects small-order keys and non-canonical encodings.
@@ -926,7 +1040,11 @@ mod tests {
                         crate::roster::VerifiedRosterEntry {
                             device_id: id.clone(),
                             ed25519_pubkey: *pk,
-                            sealing: None,
+                            // A frame sender must be v2-attested (F2).
+                            sealing: Some(crate::roster::VerifiedSealingKey {
+                                x25519_pubkey: [0x55; 32],
+                                created_at_ms: 1,
+                            }),
                         },
                     )
                 })
@@ -1590,7 +1708,8 @@ mod tests {
         let f = fx_with(
             AuthConfig::default()
                 .refetch_min_interval_ms(0)
-                .replay_capacity(2),
+                .replay_capacity(2)
+                .replay_per_sender(10),
         );
         f.live(f.good()).await.expect("1");
         f.live(f.good()).await.expect("2");
@@ -1610,10 +1729,10 @@ mod tests {
         // (sender, nonce) is the key, so one sender cannot burn another's.
         let mut c = ReplayCache::default();
         let n = [7u8; NONCE_LEN];
-        c.insert_if_new(A, n, 0, 100, 10).unwrap();
-        c.insert_if_new(B, n, 0, 100, 10).unwrap();
+        c.insert_if_new(A, n, 0, 100, 10, 10).unwrap();
+        c.insert_if_new(B, n, 0, 100, 10, 10).unwrap();
         assert!(matches!(
-            c.insert_if_new(A, n, 1, 100, 10),
+            c.insert_if_new(A, n, 1, 100, 10, 10),
             Err(AuthError::Replay)
         ));
     }

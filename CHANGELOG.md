@@ -8,6 +8,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **XREVIEW-6 review of the S1c layer (all inside the unreleased S1c work).**
+  F1: `pair_approve` refuses a `new_device_pubkey` that is not 32 bytes on both
+  the v1 and v2 branches (a v1 approval signs the claimed bytes verbatim with
+  no context string, so it was a frame-signing oracle); an honest 32-byte v1
+  claim is still approved. F2: the frame authenticator accepts only senders
+  with a v2 attestation (a verified sealing key), and `verify_roster` denies
+  every copy of a duplicated `device_id`. F7: the replay memory has a
+  per-sender share under the global bound (`AuthConfig::replay_per_sender`,
+  default half; `AuthError::SenderReplayQuota`). F9: no overflow on hub- or
+  signer-controlled timestamps. F11: roster refetches are single-flight, and
+  the timestamp checks run before any roster work. F12: nonces are kept for 2
+  windows plus 1 ms (a frame stamped a full window ahead could be accepted
+  twice at exactly +240 s). F5: the docs say revocation means key *removal*
+  and nothing user-facing removes a key yet. No wire change.
+
 ### Added
 
 - **S1c: sender authentication inside the seal (layer B of the Hearth

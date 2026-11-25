@@ -347,6 +347,14 @@ impl Subscription {
 }
 
 /// One page of `TCatchUp` results.
+///
+/// **A catch-up page is never live.** Its deliveries are plain [`Delivery`]
+/// values, indistinguishable by type from live ones: to authenticate one, pass
+/// [`DeliveryOrigin::CatchUp`] to [`Subscription::open_authenticated`] (which
+/// refuses it as `NotLive`). Passing `Live` for a member of a page is a
+/// caller error that nothing in the types prevents (XREVIEW-6 N1; a distinct
+/// type is a breaking change to this struct and to `next_with_origin`, left
+/// for a decision).
 #[derive(Debug, Clone)]
 pub struct CatchUp {
     /// The retained deliveries after `since_ms`, oldest first as the hub
@@ -2228,6 +2236,23 @@ impl FabricClient {
         // Fail closed: a claim whose binding does not verify is refused
         // here, not passed through for a roster reader to reject later.
         notice.verify_sealing_binding()?;
+
+        // XREVIEW-6 F1. A device identity key is 32 bytes. The v1 branch below
+        // signs `new_device_pubkey` verbatim with no context string, so a
+        // claim whose "key" is any other length (a hostile hub can inject a
+        // `DPairClaim`; a claimant can choose its own bytes) would make this
+        // device sign material of the claimant's choosing: for example the
+        // `qr-frame-sig-v1` material of a frame "from" this device, which a
+        // content-key holder then seals and every receiver accepts. Refused
+        // on both branches, before anything is signed or sent. A 32-byte
+        // message cannot be that material (a frame signature's is over 100
+        // bytes; a Hello proof is over 32).
+        if notice.new_device_pubkey.len() != 32 {
+            return Err(FabricError::Protocol(format!(
+                "refusing to approve: new_device_pubkey is {} bytes, not a 32-byte Ed25519 key",
+                notice.new_device_pubkey.len()
+            )));
+        }
 
         let signed_at_ms = now_ms();
         let signature = match &notice.sealing {
