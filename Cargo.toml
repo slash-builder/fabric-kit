@@ -29,6 +29,16 @@ exclude = ["/examples", ".cargo/credentials.toml", ".cargo/registry/", ".cargo/.
 [lib]
 path = "src/lib.rs"
 
+# S1d: the Hearth provider (message-kit `RemoteTransport` over a hub session)
+# lives in this repo as a SEPARATE crate so the SDK stays a plain library.
+# `default-members` keeps a bare `cargo build/test/clippy` (Jenkins, `make`)
+# covering it; `cargo fmt` needs `--all` to reach it (the Makefile already
+# passes it). The nested package is excluded from fabric-kit's own `.crate`
+# by cargo automatically.
+[workspace]
+members = ["crates/hearth-provider"]
+default-members = [".", "crates/hearth-provider"]
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 # rustls-tls-webpki-roots: pure-Rust TLS (rustls + bundled Mozilla roots), no

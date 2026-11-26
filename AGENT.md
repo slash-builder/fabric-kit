@@ -100,6 +100,10 @@ fabric-kit/
 │   ├── pairing.rs          — pairing-token primitives
 │   ├── capability.rs       — subscribe-time capability declarations
 │   └── error.rs            — FabricError
+├── crates/
+│   └── hearth-provider/    — S1d: message-kit RemoteTransport over a hub session
+│                             (separate workspace crate, publish = false; the SDK
+│                             above stays a plain library). See its README.
 ├── bindings/               — flutter_rust_bridge / uniffi / cbindgen (later)
 ├── Cargo.toml
 ├── Jenkinsfile
