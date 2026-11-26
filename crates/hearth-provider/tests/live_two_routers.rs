@@ -290,7 +290,11 @@ async fn setup(n: usize) -> World {
         let pins = Arc::new(
             fabric_kit::PinBook::open(
                 account.clone(),
-                Box::new(fabric_kit::FilePinStorage::new(dir.join("pins.bin"))),
+                Box::new(
+                    fabric_kit::FilePinStorage::new(dir.join("pins.bin"))
+                        // a test directory under /tmp, which is tmpfs on many systems
+                        .unsafe_allow_volatile_filesystem(),
+                ),
             )
             .expect("open pins"),
         );

@@ -1258,7 +1258,13 @@ mod pin_book_tests {
         let dir = std::env::temp_dir().join(format!("hp-pins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let book = Arc::new(
-            PinBook::open(ACCT, Box::new(FilePinStorage::new(dir.join("pins.bin")))).unwrap(),
+            PinBook::open(
+                ACCT,
+                Box::new(
+                    FilePinStorage::new(dir.join("pins.bin")).unsafe_allow_volatile_filesystem(),
+                ),
+            )
+            .unwrap(),
         );
         assert!(book.is_durable());
         let c = Arc::new(client().await.with_pin_book(book.clone()).unwrap());

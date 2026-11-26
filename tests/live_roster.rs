@@ -744,12 +744,25 @@ async fn fetch_before_wrap_enforced() {
         &authority_root,
         std::slice::from_ref(&never_fetched_entry),
     );
+    // FLIPPED (XREVIEW-8 Q1). This characterization test used to assert that
+    // `seal_to_devices` wraps to an entry that never came from `fetch_roster`.
+    // The grantor side is now closed as far as the type shape allows: the SDK
+    // keeps a pin for every device it verified through `fetch_roster`, and
+    // `seal_to_devices` refuses an entry for a device it has no pin for
+    // ("fetch the roster first") without ever recording one. A hand-built entry
+    // for a device this client did fetch but with other keys is dropped too.
+    match ghost_result {
+        Err(fabric_kit::FabricError::Protocol(m)) => assert!(
+            m.contains("ghost-never-fetched") && m.contains("fetch_roster"),
+            "{m}"
+        ),
+        other => panic!(
+            "a never-fetched entry must be refused, got {:?}",
+            other.map(|r| r.sealed.len())
+        ),
+    }
     assert!(
-        ghost_result.is_ok(),
-        "seal_to_devices does not (and structurally cannot, given \
-         VerifiedRosterEntry's all-public fields) reject a roster entry \
-         that never came from fetch_roster/verify_roster — \
-         \"MUST be freshly verified\" is a caller convention on the grantor \
-         side, not a type- or runtime-enforced invariant"
+        !reader.pins().is_pinned("ghost-never-fetched"),
+        "and refusing it must not record a pin"
     );
 }

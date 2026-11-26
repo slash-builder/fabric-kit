@@ -1126,7 +1126,13 @@ mod l1 {
     }
 
     fn book(path: &std::path::Path, account: &str) -> Arc<PinBook> {
-        Arc::new(PinBook::open(account, Box::new(FilePinStorage::new(path))).expect("open pins"))
+        Arc::new(
+            PinBook::open(
+                account,
+                Box::new(FilePinStorage::new(path).unsafe_allow_volatile_filesystem()),
+            )
+            .expect("open pins"),
+        )
     }
 
     /// XREVIEW-7 R1-bis, the reviewer's omission relay (`xr8_...`), now
