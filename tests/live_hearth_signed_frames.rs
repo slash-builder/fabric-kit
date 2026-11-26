@@ -234,6 +234,13 @@ async fn setup() -> World {
             .await
             .expect("device-0 connects");
     let account = device0.session().account_id.clone();
+    // `pair_approve` refuses a client on the default in-memory pin book unless it
+    // is opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+    let device0 = device0
+        .with_pin_book(std::sync::Arc::new(
+            fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),
+        ))
+        .expect("pin book");
 
     let (a_creds, a_kp) = pair_claimant(&device0, &device0_kp, "s1c device A").await;
     let (b_creds, b_kp) = pair_claimant(&device0, &device0_kp, "s1c device B").await;
@@ -909,7 +916,11 @@ async fn a_claim_relayed_with_an_existing_device_id_is_not_approved() {
         &device0_kp,
     )
     .await
-    .expect("device-0 connects through the relay");
+    .expect("device-0 connects through the relay")
+    .with_pin_book(Arc::new(
+        fabric_kit::PinBook::in_memory_unsafe_for_approvals("acct-dev"),
+    ))
+    .expect("pin book");
 
     let (initiated, waiter) = relayed
         .pair_initiate("r1 evil tablet")
@@ -1095,6 +1106,11 @@ mod l1 {
             rand::random::<u32>()
         ));
         std::fs::create_dir_all(&d).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         d
     }
 
@@ -1168,6 +1184,13 @@ mod l1 {
             &h,
         )
         .await;
+        // The control approver is on a throwaway in-memory book, which it must
+        // opt in to by name before `pair_approve` will run on it (XREVIEW-8 P3).
+        let relayed = relayed
+            .with_pin_book(Arc::new(PinBook::in_memory_unsafe_for_approvals(
+                w.account.clone(),
+            )))
+            .unwrap();
         let (initiated, waiter) = relayed.pair_initiate("l1 omission").await.expect("init");
         let evil = DeviceKeypair::generate();
         let (_a, pending) =
@@ -1202,6 +1225,37 @@ mod l1 {
             .pair_approve(&initiated.pair_session_id, &device0_kp, &notice)
             .await;
         match res {
+            Err(FabricError::DeviceIdPinned { device_id }) => assert_eq!(device_id, w.a.id()),
+            other => panic!(
+                "expected DeviceIdPinned, got {:?}",
+                other.map(|_| "approved")
+            ),
+        }
+        // XREVIEW-8's `xr9` variant, same session: the approver saw A through a
+        // direct session and the relayed session shares that session's ONE
+        // in-memory book (opted in by name). Refused the same way.
+        let shared = Arc::new(PinBook::in_memory_unsafe_for_approvals(w.account.clone()));
+        let direct = FabricClient::connect_signed(
+            &hub_url(),
+            "dev-token",
+            "device-0",
+            &w.account,
+            &device0_kp,
+        )
+        .await
+        .expect("direct")
+        .with_pin_book(shared.clone())
+        .unwrap();
+        direct
+            .fetch_roster(&[], &w.authority_root)
+            .await
+            .expect("honest roster");
+        assert!(shared.is_pinned(w.a.id()), "the approver pinned A");
+        let relayed = relayed.with_pin_book(shared).unwrap();
+        match relayed
+            .pair_approve(&initiated.pair_session_id, &device0_kp, &notice)
+            .await
+        {
             Err(FabricError::DeviceIdPinned { device_id }) => assert_eq!(device_id, w.a.id()),
             other => panic!(
                 "expected DeviceIdPinned, got {:?}",
@@ -1297,6 +1351,8 @@ mod l1 {
 
         // Phase 1: honest. C (a real session through the pass-through relay)
         // authenticates an honest A frame, which pins A in the file.
+        // One book for the client and its authenticator (the client first).
+        let pins = book(&path, &w.account);
         let client = Arc::new(
             via_relay(
                 &w.c.creds.bearer_token,
@@ -1306,9 +1362,10 @@ mod l1 {
                 w.a.id(),
                 &h,
             )
-            .await,
+            .await
+            .with_pin_book(pins.clone())
+            .unwrap(),
         );
-        let pins = book(&path, &w.account);
         let au = FrameAuthenticator::new(
             w.account.clone(),
             w.c.id().to_string(),
@@ -1328,6 +1385,8 @@ mod l1 {
         // Phase 2: a NEW process (reload the file, a new session) whose hub now
         // serves the attacker's root-attested entry for A.
         h.substitute.store(true, Ordering::SeqCst);
+        // One book for the client and its authenticator (the client first).
+        let pins = book(&path, &w.account);
         let client = Arc::new(
             via_relay(
                 &w.c.creds.bearer_token,
@@ -1337,9 +1396,10 @@ mod l1 {
                 w.a.id(),
                 &h,
             )
-            .await,
+            .await
+            .with_pin_book(pins.clone())
+            .unwrap(),
         );
-        let pins = book(&path, &w.account);
         let au = FrameAuthenticator::new(
             w.account.clone(),
             w.c.id().to_string(),
@@ -1388,13 +1448,22 @@ mod l1 {
         // Control: a receiver with NO pins (cold start) accepts the attacker.
         // The substituted entry is valid against the real root, so it is the pin
         // alone that stops it.
+        let cold_client = Arc::new(
+            via_relay(
+                &w.c.creds.bearer_token,
+                w.c.id(),
+                &w.account,
+                &c_identity,
+                w.a.id(),
+                &h,
+            )
+            .await,
+        );
         let cold = FrameAuthenticator::new(
             w.account.clone(),
             w.c.id().to_string(),
-            Box::new(ClientRoster::new(client.clone(), w.authority_root)),
-        )
-        .with_pins(Arc::new(PinBook::in_memory(w.account.clone())))
-        .unwrap();
+            Box::new(ClientRoster::new(cold_client, w.authority_root)),
+        );
         let cold_ok = live(&cold, &w, attack_frame(now_ms())).await;
         assert!(
             cold_ok.is_ok(),

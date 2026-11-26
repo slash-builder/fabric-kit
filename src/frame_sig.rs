@@ -781,15 +781,29 @@ impl FrameAuthenticator {
         }
     }
 
-    /// Use `book` for key pinning (L1) instead of the roster source's book or
-    /// the default **in-memory** one. A persistent book is what keeps the R1
-    /// protection across restarts. Refuses a book for another account.
+    /// Use `book` for key pinning (L1) instead of the default **in-memory**
+    /// one. A persistent book is what keeps the R1 protection across restarts.
+    /// Refuses a book for another account, and **a book that is not the roster
+    /// source's own** ([`PinStoreError::BookMismatch`]): when the source is a
+    /// [`ClientRoster`], install the book on the client first
+    /// ([`crate::FabricClient::with_pin_book`]) and build the authenticator over
+    /// that client, so the client's approvals and wraps and the authenticator
+    /// share one book.
     pub fn with_pins(mut self, book: Arc<PinBook>) -> Result<Self, PinStoreError> {
         if book.account_id() != self.own_account_id {
             return Err(PinStoreError::WrongAccount {
                 stored: book.account_id().to_string(),
                 expected: self.own_account_id.clone(),
             });
+        }
+        // The ordering trap (XREVIEW-8 P3): if the roster source already has a
+        // book (a client's), a different one here would leave that client's
+        // `fetch_roster`, approvals and wraps on a book this authenticator's
+        // persistence does not cover. One book, or an error.
+        if let Some(source_book) = self.roster.pins() {
+            if !Arc::ptr_eq(&source_book, &book) {
+                return Err(PinStoreError::BookMismatch);
+            }
         }
         self.pins = book;
         Ok(self)

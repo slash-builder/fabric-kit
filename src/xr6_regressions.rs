@@ -588,9 +588,26 @@ pub(crate) enum HubRoster {
     Has(Vec<String>),
     /// `RError`.
     Fails,
+    /// This exact `RRoster`, whatever is asked.
+    Serve(v1::RRoster),
 }
 
 pub(crate) async fn recording_hub_with(
+    roster_mode: HubRoster,
+) -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let (client, seen) = recording_hub_plain(roster_mode).await;
+    // These tests approve on a throwaway in-memory book, which `pair_approve`
+    // refuses unless it is opted in by name (XREVIEW-8 P3).
+    let client = client
+        .with_pin_book(Arc::new(
+            crate::pin_store::PinBook::in_memory_unsafe_for_approvals(ACCT),
+        ))
+        .unwrap();
+    (client, seen)
+}
+
+/// The same mock hub, with the client left on its **default** pin book.
+pub(crate) async fn recording_hub_plain(
     roster_mode: HubRoster,
 ) -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
     let (c_tx, mut hub_rx) = mpsc::channel::<Vec<u8>>(32);
@@ -621,6 +638,7 @@ pub(crate) async fn recording_hub_with(
                         details: Vec::new(),
                     }),
                     HubRoster::Empty => Body::RRoster(v1::RRoster::default()),
+                    HubRoster::Serve(r) => Body::RRoster(r.clone()),
                     HubRoster::Has(ids) => Body::RRoster(v1::RRoster {
                         entries: t
                             .device_ids
@@ -670,7 +688,7 @@ pub(crate) fn approvals_seen(seen: &Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn v1_notice(new_device_pubkey: Vec<u8>) -> PairClaimNotice {
+pub(crate) fn v1_notice(new_device_pubkey: Vec<u8>) -> PairClaimNotice {
     PairClaimNotice {
         new_device_pubkey,
         proposed_device_name: "Kitchen tablet".into(),

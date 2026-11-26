@@ -100,7 +100,11 @@
 //!   serialised across processes by an OS advisory lock on a sibling
 //!   `<file>.lock`. This needs a toolchain with `File::try_lock` (Rust 1.89).
 //!   On a filesystem that cannot take the lock the update fails (an `Io`
-//!   error, so the caller refuses); it never proceeds unlocked.
+//!   error, so the caller refuses); it never proceeds unlocked. The directory
+//!   is created `0700`; **a store file or directory that group or others can
+//!   write is refused** on open (Unix; [`PinStoreError::UnsafePermissions`]),
+//!   because whoever can replace the file can plant a conflict. Temp files a
+//!   crashed writer left behind are removed under the lock.
 //! - [`MemoryPinStorage`]: for tests and for a node that explicitly accepts
 //!   losing its pins on restart. **An in-memory store restores the R1 hole
 //!   after every restart**: a fresh process has no pins and trusts on first
@@ -109,8 +113,16 @@
 //!   default to an in-memory book, so that pinning is on within a process
 //!   even when the application has not wired storage; an application that
 //!   wants it across restarts must call [`crate::FabricClient::with_pin_book`]
-//!   and [`crate::FrameAuthenticator::with_pins`] (or share one book through
-//!   [`crate::ClientRoster`]).
+//!   first and then build the authenticator over that client
+//!   ([`crate::ClientRoster`] shares the client's book;
+//!   [`crate::FrameAuthenticator::with_pins`] refuses a different one).
+//! - **An in-memory book cannot approve pairings.** The approver is exactly the
+//!   role the R1 attack targets, and after a restart its in-memory book would be
+//!   empty again, so [`crate::FabricClient::pair_approve`] returns
+//!   [`PinStoreError::NotDurable`] unless the book has durable storage or the
+//!   caller opted in by name ([`PinBook::in_memory_unsafe_for_approvals`]).
+//!   Other roles (a provider) should likewise require a durable book in their
+//!   configuration ([`PinBook::is_durable`]).
 //!
 //! ### File format, version 1
 //!
@@ -217,6 +229,28 @@ pub enum PinStoreError {
     /// The store belongs to a different account.
     #[error("pin store belongs to account {stored:?}, not {expected:?}")]
     WrongAccount { stored: String, expected: String },
+    /// The store file or its directory is writable by group or others
+    /// (XREVIEW-8 P5): another user could replace it. Not opened.
+    #[error("pin store {0} is writable by group or others; refusing to use it")]
+    UnsafePermissions(String),
+    /// A pin book that is not backed by durable storage was asked to approve a
+    /// new device (XREVIEW-8 P3). After a restart such a book has forgotten
+    /// every device, which is exactly the state the R1 attack needs.
+    #[error(
+        "this pin book is in memory only and would forget every device on restart; \
+         pairing approvals need a persistent book (or an explicit opt-in with \
+         PinBook::in_memory_unsafe_for_approvals)"
+    )]
+    NotDurable,
+    /// The book given to a component is not the one its roster source already
+    /// uses (XREVIEW-8 P3, the ordering trap): the client's wraps and approvals
+    /// would be pinned by a different book than the authenticator's.
+    #[error(
+        "this pin book is not the one the roster source (the client) uses; install it on \
+         the client first with FabricClient::with_pin_book, then build the authenticator \
+         over that client"
+    )]
+    BookMismatch,
     /// Another process held the store's lock for longer than the timeout.
     #[error("pin store is locked by another process")]
     LockTimeout,
@@ -353,8 +387,14 @@ fn first_seen(s: &PinState) -> i64 {
 
 /// The join of two states for one id. Commutative, associative in effect and
 /// idempotent, so applying stores in any order, any number of times, gives
-/// the same answer. `Conflicted` outranks `Pinned`; a higher `seq` outranks a
-/// lower one; the same `seq` with different keys becomes `Conflicted`.
+/// the same answer. `Conflicted` outranks `Pinned`; two pins with different
+/// keys become `Conflicted` **whatever their `seq`**.
+///
+/// A higher `seq` deliberately does **not** replace a pin here (XREVIEW-8 P2):
+/// the only thing that may ever justify replacing one is a signed
+/// authority record, which does not exist before stage L2, and a store write is
+/// not one. [`decode`] also refuses any non-zero `seq`, so this branch is
+/// defence in depth.
 pub(crate) fn merge_state(a: &PinState, b: &PinState) -> PinState {
     use PinState::*;
     let first = first_seen(a).min(first_seen(b));
@@ -371,18 +411,6 @@ pub(crate) fn merge_state(a: &PinState, b: &PinState) -> PinState {
                 Pinned {
                     keys: *k1,
                     seq: (*s1).max(*s2),
-                    first_seen_ms: first,
-                }
-            } else if s1 > s2 {
-                Pinned {
-                    keys: *k1,
-                    seq: *s1,
-                    first_seen_ms: first,
-                }
-            } else if s2 > s1 {
-                Pinned {
-                    keys: *k2,
-                    seq: *s2,
                     first_seen_ms: first,
                 }
             } else {
@@ -544,11 +572,24 @@ fn decode(bytes: &[u8]) -> Result<(String, BTreeMap<String, PinState>), PinStore
     for _ in 0..count {
         let id = r.str()?;
         let state = match r.u8()? {
-            STATE_PINNED => PinState::Pinned {
-                keys: r.keys()?,
-                seq: u32::from_be_bytes(r.arr::<4>()?),
-                first_seen_ms: i64::from_be_bytes(r.arr::<8>()?),
-            },
+            STATE_PINNED => {
+                let keys = r.keys()?;
+                let seq = u32::from_be_bytes(r.arr::<4>()?);
+                if seq != 0 {
+                    // Only a signed authority record (stage L2) may justify a
+                    // higher sequence; until it exists, a store that claims one
+                    // is damaged or hostile (XREVIEW-8 P2).
+                    return Err(corrupt(format!(
+                        "device {id:?} has sequence number {seq}; only 0 is valid before the \
+                         signed lifecycle record exists"
+                    )));
+                }
+                PinState::Pinned {
+                    keys,
+                    seq,
+                    first_seen_ms: i64::from_be_bytes(r.arr::<8>()?),
+                }
+            }
             STATE_CONFLICTED => PinState::Conflicted {
                 keys: [r.keys()?, r.keys()?],
                 first_seen_ms: i64::from_be_bytes(r.arr::<8>()?),
@@ -576,6 +617,13 @@ fn decode(bytes: &[u8]) -> Result<(String, BTreeMap<String, PinState>), PinStore
 /// Both methods are synchronous and are called with the book's in-process lock
 /// held, so they should return quickly.
 pub trait PinStorage: Send + Sync {
+    /// Whether what this stores survives the process. `true` unless overridden;
+    /// [`MemoryPinStorage`] says `false`. A book over a non-durable store may
+    /// not approve pairings (see [`PinBook::approvals_allowed`]).
+    fn is_durable(&self) -> bool {
+        true
+    }
+
     /// The stored bytes, or `Ok(None)` if nothing was ever written (a first
     /// run). An unreadable store is an `Err`, never `Ok(None)`.
     fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError>;
@@ -607,6 +655,10 @@ impl MemoryPinStorage {
 }
 
 impl PinStorage for MemoryPinStorage {
+    fn is_durable(&self) -> bool {
+        false
+    }
+
     fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
         Ok(self
             .bytes
@@ -720,18 +772,55 @@ impl FilePinStorage {
     }
 }
 
-impl PinStorage for FilePinStorage {
-    fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
-        self.read()
+impl FilePinStorage {
+    fn parent(&self) -> &Path {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
     }
 
-    fn update(
-        &self,
-        f: &mut dyn FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, PinStoreError>,
-    ) -> Result<(), PinStoreError> {
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| Self::io(e, "create pin store directory"))?;
+    /// Refuse a store directory or file that group or others can write
+    /// (XREVIEW-8 P5): the contents are public keys, so the risk is integrity,
+    /// and another user who can replace the file can plant a conflict. Unix
+    /// only; elsewhere the platform's own ACLs are the caller's job. A path
+    /// that does not exist yet is fine (it is created `0700` / `0600`).
+    fn check_permissions(&self) -> Result<(), PinStoreError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [self.parent(), self.path.as_path()] {
+                match fs::metadata(path) {
+                    Ok(m) => {
+                        if m.permissions().mode() & 0o022 != 0 {
+                            return Err(PinStoreError::UnsafePermissions(
+                                path.display().to_string(),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Self::io(e, "stat pin store")),
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn create_dir(&self) -> Result<(), PinStoreError> {
+        let mut b = fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(self.parent())
+            .map_err(|e| Self::io(e, "create pin store directory"))
+    }
+
+    /// Take the exclusive lock, waiting up to [`LOCK_TIMEOUT`] (or, with
+    /// `wait == false`, trying once: `Ok(None)` if it is held).
+    fn lock(&self, wait: bool) -> Result<Option<File>, PinStoreError> {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -745,8 +834,11 @@ impl PinStorage for FilePinStorage {
         let deadline = Instant::now() + LOCK_TIMEOUT;
         loop {
             match lock.try_lock() {
-                Ok(()) => break,
+                Ok(()) => return Ok(Some(lock)),
                 Err(std::fs::TryLockError::WouldBlock) => {
+                    if !wait {
+                        return Ok(None);
+                    }
                     if Instant::now() >= deadline {
                         return Err(PinStoreError::LockTimeout);
                     }
@@ -757,8 +849,51 @@ impl PinStorage for FilePinStorage {
                 }
             }
         }
-        // The lock is released when `lock` is dropped, including on every
+    }
+
+    /// Remove temp files a crashed writer left behind. Only call while holding
+    /// the lock: a live writer creates its temp file under the same lock, so
+    /// none that exists now can be in use. Best effort.
+    fn clean_temps(&self) {
+        let name = match self.path.file_name() {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => return,
+        };
+        let prefix = format!(".{name}.tmp.");
+        let Ok(dir) = fs::read_dir(self.parent()) else {
+            return;
+        };
+        for e in dir.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+impl PinStorage for FilePinStorage {
+    /// Checks the permissions and, if no other process holds the lock right
+    /// now, removes leftover temp files, then reads the file.
+    fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
+        self.check_permissions()?;
+        if self.parent().is_dir() {
+            if let Ok(Some(_guard)) = self.lock(false) {
+                self.clean_temps();
+            }
+        }
+        self.read()
+    }
+
+    fn update(
+        &self,
+        f: &mut dyn FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, PinStoreError>,
+    ) -> Result<(), PinStoreError> {
+        self.create_dir()?;
+        self.check_permissions()?;
+        let _guard = self.lock(true)?;
+        // The lock is released when the guard is dropped, including on every
         // early return below.
+        self.clean_temps();
         let current = self.read()?;
         match f(current)? {
             Some(bytes) => self.write_atomic(&bytes),
@@ -785,6 +920,11 @@ type ClockFn = Box<dyn Fn() -> i64 + Send + Sync>;
 pub struct PinBook {
     account_id: String,
     storage: Box<dyn PinStorage>,
+    /// `storage.is_durable()`, read once.
+    durable: bool,
+    /// The caller explicitly accepted that this book forgets on restart and
+    /// still wants to approve pairings (XREVIEW-8 P3).
+    approvals_opt_in: bool,
     clock: ClockFn,
     inner: Mutex<Inner>,
 }
@@ -797,14 +937,48 @@ fn system_now_ms() -> i64 {
 }
 
 impl PinBook {
-    /// A book over an in-memory store. **Pins do not survive a restart.**
+    /// A book over an in-memory store. **Pins do not survive a restart**, so a
+    /// client on this book cannot approve pairings
+    /// ([`FabricClient::pair_approve`](crate::FabricClient::pair_approve) returns
+    /// [`PinStoreError::NotDurable`]): after a restart the approver would have
+    /// forgotten every device, which is the state XREVIEW-7's R1 attack needs.
+    /// Receiving frames on this book is fine (it is better than no pins), with
+    /// the restart caveat in the module docs.
     pub fn in_memory(account_id: impl Into<String>) -> Self {
         Self {
             account_id: account_id.into(),
             storage: Box::new(MemoryPinStorage::new()),
+            durable: false,
+            approvals_opt_in: false,
             clock: Box::new(system_now_ms),
             inner: Mutex::new(Inner::empty()),
         }
+    }
+
+    /// An in-memory book that may approve pairings. The name is the warning:
+    /// every restart gives a hostile hub the R1 omission attack back against
+    /// this approver. For tests, and for a caller that has decided that is
+    /// acceptable (say, a short-lived tool that pairs one device and exits).
+    pub fn in_memory_unsafe_for_approvals(account_id: impl Into<String>) -> Self {
+        Self::in_memory(account_id).unsafe_allow_approvals_without_persistence()
+    }
+
+    /// Opt this book in to approving pairings even though its storage does not
+    /// survive a restart (see [`in_memory_unsafe_for_approvals`](Self::in_memory_unsafe_for_approvals)).
+    pub fn unsafe_allow_approvals_without_persistence(mut self) -> Self {
+        self.approvals_opt_in = true;
+        self
+    }
+
+    /// Whether the storage survives the process.
+    pub fn is_durable(&self) -> bool {
+        self.durable
+    }
+
+    /// Whether [`FabricClient::pair_approve`](crate::FabricClient::pair_approve)
+    /// may run on this book: it has durable storage, or the caller opted in.
+    pub fn approvals_allowed(&self) -> bool {
+        self.durable || self.approvals_opt_in
     }
 
     /// Open the book over `storage`, loading what it holds. A store that was
@@ -831,6 +1005,8 @@ impl PinBook {
         };
         Ok(Self {
             account_id,
+            durable: storage.is_durable(),
+            approvals_opt_in: false,
             storage,
             clock: Box::new(system_now_ms),
             inner: Mutex::new(Inner {
@@ -849,6 +1025,12 @@ impl PinBook {
     /// The explicit "reset trust" user action: replace whatever `storage`
     /// holds (including a corrupt store) with an empty book for `account_id`.
     /// Every device is then trusted on first use again.
+    ///
+    /// **Stop every process that uses the store first** (XREVIEW-8 P4). A
+    /// process that is still running keeps its pins in memory and merges them
+    /// back into the emptied store at its next sync (the safe direction: the
+    /// reset is undone, not exploited), and the book that is reset is not the
+    /// one a running process holds. Reset, then start the processes again.
     pub fn reset_trust(account_id: &str, storage: &dyn PinStorage) -> Result<(), PinStoreError> {
         let empty = encode(account_id, &BTreeMap::new())?;
         storage.update(&mut |_ignored| Ok(Some(empty.clone())))
@@ -1136,6 +1318,11 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         d
     }
 
@@ -1263,15 +1450,12 @@ mod tests {
             }
         }
         assert_eq!(merge_state(&a, &b), c, "same seq, different keys");
-        // A higher seq wins, keeping the earliest first_seen.
-        assert_eq!(
+        // A higher seq does NOT replace a pin (XREVIEW-8 P2): different keys
+        // conflict whatever the sequence number.
+        assert!(matches!(
             merge_state(&a, &higher),
-            PinState::Pinned {
-                keys: keys(3, 4),
-                seq: 1,
-                first_seen_ms: 50
-            }
-        );
+            PinState::Conflicted { .. }
+        ));
         // Conflicted outranks Pinned.
         assert!(matches!(merge_state(&c, &a), PinState::Conflicted { .. }));
     }
@@ -1390,6 +1574,57 @@ mod tests {
             decode(&seal(huge)),
             Err(PinStoreError::Corrupt(_))
         ));
+    }
+
+    /// XREVIEW-8 P2 (the reviewer's `xr8_higher_seq_in_the_store_silently_replaces_a_pin`,
+    /// converted). A store write with `seq = 1` and other keys used to replace the
+    /// pin silently and the attacker's entry was then accepted. A non-zero
+    /// sequence number is now refused when the store is read (nothing before
+    /// the signed lifecycle record of L2 justifies one), and never wins a merge.
+    #[test]
+    fn a_higher_sequence_number_in_the_store_cannot_replace_a_pin() {
+        let storage = MemoryPinStorage::new();
+        let book = PinBook::open("acct", Box::new(storage.clone())).unwrap();
+        book.filter_roster(one(entry("dev-a", 1, Some(2)))).unwrap();
+        let mut pins = BTreeMap::new();
+        pins.insert(
+            "dev-a".to_string(),
+            PinState::Pinned {
+                keys: keys(3, 4),
+                seq: 1,
+                first_seen_ms: 0,
+            },
+        );
+        let bytes = encode("acct", &pins).unwrap();
+        assert!(matches!(decode(&bytes), Err(PinStoreError::Corrupt(m)) if m.contains("sequence")));
+        storage.update(&mut |_| Ok(Some(bytes.clone()))).unwrap();
+        // The running book fails closed at its next sync (a mismatch sends it
+        // to the store); the attacker's entry is not accepted.
+        let res = book.filter_roster(one(entry("dev-a", 3, Some(4))));
+        assert!(
+            !matches!(&res, Ok(f) if f.entries.contains_key("dev-a")),
+            "the substituted entry must not be accepted: {res:?}"
+        );
+        // A fresh process refuses to open the store at all.
+        assert!(matches!(
+            PinBook::open("acct", Box::new(storage)),
+            Err(PinStoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn durability_is_a_property_of_the_storage_and_approvals_follow_it() {
+        let mem = PinBook::in_memory("acct");
+        assert!(!mem.is_durable() && !mem.approvals_allowed());
+        let opened = PinBook::open("acct", Box::new(MemoryPinStorage::new())).unwrap();
+        assert!(!opened.is_durable() && !opened.approvals_allowed());
+        assert!(PinBook::in_memory_unsafe_for_approvals("acct").approvals_allowed());
+        assert!(!PinBook::in_memory_unsafe_for_approvals("acct").is_durable());
+        let dir = tmpdir("durable");
+        let file =
+            PinBook::open("acct", Box::new(FilePinStorage::new(dir.join("pins.bin")))).unwrap();
+        assert!(file.is_durable() && file.approvals_allowed());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     // ---- storage: memory --------------------------------------------------
@@ -1631,6 +1866,7 @@ mod tests {
         let dir = tmpdir("ro");
         let sub = dir.join("s");
         fs::create_dir_all(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
         let path = sub.join("pins.bin");
         let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
         book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
@@ -1657,6 +1893,78 @@ mod tests {
             .entries
             .contains_key("a"));
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// XREVIEW-8 P5. A store directory or file that group or others can write
+    /// is refused on open; a directory the SDK creates is `0700`.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_that_group_or_others_can_write_is_refused_on_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("perms");
+        let path = dir.join("pins.bin");
+        {
+            let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+            book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        }
+        let open = || PinBook::open("acct", Box::new(FilePinStorage::new(&path)));
+        assert!(
+            open().is_ok(),
+            "control: the 0700 directory and 0600 file are fine"
+        );
+        for bad in [0o770, 0o707, 0o777] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(bad)).unwrap();
+            assert!(
+                matches!(open(), Err(PinStoreError::UnsafePermissions(_))),
+                "directory {bad:o}"
+            );
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        for bad in [0o660, 0o606, 0o666] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(bad)).unwrap();
+            assert!(
+                matches!(open(), Err(PinStoreError::UnsafePermissions(_))),
+                "file {bad:o}"
+            );
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(open().is_ok());
+        // A directory the SDK creates itself is private even under a loose umask.
+        let fresh = dir.join("a").join("b").join("pins.bin");
+        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&fresh))).unwrap();
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        let mode = fs::metadata(fresh.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// XREVIEW-8 P5. Temp files a crashed writer left behind are removed on
+    /// open (when no other process holds the lock) and on the next update.
+    #[test]
+    fn leftover_temp_files_are_cleaned_up() {
+        let dir = tmpdir("temps");
+        let path = dir.join("pins.bin");
+        {
+            let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+            book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        }
+        let stale = |n: &str| dir.join(format!(".pins.bin.tmp.{n}"));
+        let unrelated = dir.join("keep-me");
+        fs::write(&unrelated, b"x").unwrap();
+        fs::write(stale("111.0"), b"half a write").unwrap();
+        PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        assert!(!stale("111.0").exists(), "removed on open");
+        fs::write(stale("222.7"), b"half a write").unwrap();
+        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        fs::write(stale("333.1"), b"half a write").unwrap();
+        book.filter_roster(one(entry("b", 3, Some(4)))).unwrap();
+        assert!(!stale("333.1").exists(), "removed on the next update");
+        assert!(unrelated.exists(), "and nothing else is touched");
         fs::remove_dir_all(dir).unwrap();
     }
 

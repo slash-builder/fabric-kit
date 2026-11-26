@@ -1934,6 +1934,10 @@ impl FabricClient {
     /// agrees with the pins. If the pin store cannot be read or written the
     /// call fails with [`FabricError::PinStore`].
     ///
+    /// **v1-attested entries are dropped from the result** (XREVIEW-8 V2): a v1
+    /// attestation does not bind the device id, v1 pairing is off, and such a
+    /// device is neither a sender, a wrap target nor a content-key grantor.
+    ///
     /// Every entry in the returned [`crate::roster::RosterFetch`] has
     /// already passed all seven §5.4.5 checks; an entry that fails any of
     /// them is absent from the result, not present-with-a-warning. A
@@ -1955,6 +1959,12 @@ impl FabricClient {
             .pins
             .filter_roster(std::mem::take(&mut verified.entries))?;
         verified.entries = filtered.entries;
+        // v1-attested entries are neither wrap targets nor frame senders, and
+        // (XREVIEW-8 V2) not grantors either; v1 pairing is off. Drop them here
+        // so nothing downstream can mistake one for a verified device. They are
+        // still *known* (`note_known_devices` ran on the unfiltered roster), so
+        // the approver will not reuse their ids.
+        verified.entries.retain(|_, e| e.sealing.is_some());
         Ok(verified)
     }
 
@@ -2150,14 +2160,29 @@ impl FabricClient {
         // caller assembled itself). Wrapping the content key to a substituted
         // sealing key would be a confidentiality break, worse than a forged
         // frame, so a disagreeing target is dropped, not wrapped.
-        let by_id: std::collections::HashMap<_, _> = roster
-            .iter()
-            .map(|e| (e.device_id.clone(), e.clone()))
-            .collect();
+        //
+        // The list is refused if it repeats a device id (XREVIEW-8 P1): with two
+        // entries for one id the filter would have to choose, and `[attacker,
+        // genuine]` once kept both. And an entry is kept only if **its own**
+        // keys are the ones that agreed, not merely because its id did.
+        let mut by_id = std::collections::HashMap::with_capacity(roster.len());
+        for e in roster {
+            if by_id.insert(e.device_id.clone(), e.clone()).is_some() {
+                return Err(FabricError::Protocol(format!(
+                    "refusing to seal: the roster list names device {} more than once",
+                    e.device_id
+                )));
+            }
+        }
         let agreeing = self.pins.filter_roster(by_id)?.entries;
         let roster: Vec<_> = roster
             .iter()
-            .filter(|e| agreeing.contains_key(&e.device_id))
+            .filter(|e| {
+                agreeing.get(&e.device_id).is_some_and(|a| {
+                    a.ed25519_pubkey == e.ed25519_pubkey
+                        && a.sealing.map(|s| s.x25519_pubkey) == e.sealing.map(|s| s.x25519_pubkey)
+                })
+            })
             .cloned()
             .collect();
         crate::content_key::seal_content_key_to_roster(
@@ -2473,6 +2498,16 @@ impl FabricClient {
         let Some(sealing) = &notice.sealing else {
             return Err(FabricError::PairingFormatRetired);
         };
+
+        // XREVIEW-8 P3. The approver is the role the R1 omission attack targets,
+        // and an in-memory pin book is empty again after a restart. Refuse to
+        // sign on one unless the caller opted in by name
+        // (`PinBook::in_memory_unsafe_for_approvals`).
+        if !self.pins.approvals_allowed() {
+            return Err(FabricError::PinStore(
+                crate::pin_store::PinStoreError::NotDurable,
+            ));
+        }
 
         // QR-231. Before signing anything, establish that the sealing key
         // travelling with this claim is actually vouched for by the
@@ -3788,7 +3823,12 @@ mod tests {
     /// happily, so reaching the wire at all would look like success.
     #[tokio::test]
     async fn pair_approve_refuses_to_sign_an_unverifiable_binding() {
-        let client = mock_client(false).await;
+        let client = mock_client(false)
+            .await
+            .with_pin_book(Arc::new(
+                crate::pin_store::PinBook::in_memory_unsafe_for_approvals("acct-mock"),
+            ))
+            .expect("book");
         let approver = DeviceKeypair::generate();
         let claimant = DeviceKeypair::generate();
         let honest_sealing = crate::sealing::SealingKeypair::generate();

@@ -243,7 +243,13 @@ async fn setup() -> World {
     let device0 = std::sync::Arc::new(
         FabricClient::connect_signed(&hub_url(), "dev-token", "device-0", "acct-dev", &device0_kp)
             .await
-            .expect("device-0 connects"),
+            .expect("device-0 connects")
+            // `pair_approve` refuses the default in-memory pin book unless it is
+            // opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+            .with_pin_book(std::sync::Arc::new(
+                fabric_kit::PinBook::in_memory_unsafe_for_approvals("acct-dev"),
+            ))
+            .expect("pin book"),
     );
     let account = device0.session().account_id.clone();
 
