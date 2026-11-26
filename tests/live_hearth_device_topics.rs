@@ -210,6 +210,13 @@ async fn setup() -> World {
         .await
         .expect("device-0 connects");
     let account = device0.session().account_id.clone();
+    // `pair_approve` refuses a client on the default in-memory pin book unless it
+    // is opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+    let device0 = device0
+        .with_pin_book(std::sync::Arc::new(
+            fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),
+        ))
+        .expect("pin book");
 
     let (a_creds, a_kp) = pair_claimant(&device0, &device0_kp, "s0 device A").await;
     let (b_creds, b_kp) = pair_claimant(&device0, &device0_kp, "s0 device B").await;

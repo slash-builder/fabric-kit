@@ -121,6 +121,13 @@ async fn full_pairing_flow_via_the_sdk() {
 
     let existing = require_hub!("sdk-pairing-existing");
     let account = existing.session().account_id.clone();
+    // `pair_approve` refuses a client on the default in-memory pin book unless it
+    // is opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+    let existing = existing
+        .with_pin_book(std::sync::Arc::new(
+            fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),
+        ))
+        .expect("pin book");
 
     let (initiated, claim_waiter) = existing
         .pair_initiate("SDK integration test")

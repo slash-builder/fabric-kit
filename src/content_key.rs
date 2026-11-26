@@ -255,6 +255,9 @@ impl ContentKeyGrant {
 pub enum GrantorAuthority<'a> {
     /// A device whose pairing attestation chain verified to the household
     /// authority root. Only [`crate::roster::verify_roster`] produces these.
+    ///
+    /// Must carry a verified sealing key (a v2 attestation); a v1-attested
+    /// entry is refused as a grantor (XREVIEW-8 V2).
     RosterVerified(&'a VerifiedRosterEntry),
     /// The household authority root key itself (device-0 pre-handoff, or
     /// whatever key a verified `TransitionAttestation` chain currently
@@ -598,6 +601,19 @@ pub fn verify_content_key_grant(
                 .into(),
         )
     })?;
+    // A legacy v1-attested device (no verified sealing key) is not a grantor:
+    // a v1 attestation does not bind the device id (XREVIEW-6 F2), so "this key
+    // belongs to this device" was never established, and v1 pairing is off
+    // (S1 ruling 10, XREVIEW-8 V2).
+    if let GrantorAuthority::RosterVerified(entry) = &grantor {
+        if entry.sealing.is_none() {
+            return Err(FabricError::Protocol(
+                "content-key grant's grantor is a v1-attested device (no verified sealing key); \
+                 denying"
+                    .into(),
+            ));
+        }
+    }
     if grant.grantor_ed25519_pubkey != grantor.ed25519_pubkey() {
         // The wire-claimed signer does not match the identity the caller
         // actually verified against the roster — never trust the wire
@@ -708,7 +724,12 @@ mod tests {
         VerifiedRosterEntry {
             device_id: "dev-grantor".to_string(),
             ed25519_pubkey: identity.public_key_bytes(),
-            sealing: None, // irrelevant to this module; grantor's own sealing key is unused here
+            // A grantor must be v2-attested (XREVIEW-8 V2); its own sealing key
+            // is otherwise unused in this module.
+            sealing: Some(crate::roster::VerifiedSealingKey {
+                x25519_pubkey: [0x42; 32],
+                created_at_ms: 1,
+            }),
         }
     }
 
@@ -743,6 +764,47 @@ mod tests {
         .expect("verify");
 
         assert!(content_key.ct_eq(&recovered));
+    }
+
+    /// XREVIEW-8 V2: a legacy v1-attested device (no verified sealing key) is not
+    /// a grantor, even when its signature is otherwise perfect.
+    #[test]
+    fn a_v1_attested_device_is_not_accepted_as_a_grantor() {
+        let f = fixture("dev-recipient");
+        let content_key = SymmetricKey::generate();
+        let grant = grant_content_key(
+            &f.grantor_identity,
+            &content_key,
+            KEY_ID,
+            0,
+            ACCOUNT_ID,
+            &f.recipient_entry,
+        )
+        .expect("grant");
+        let bytes = grant.to_bytes().expect("serialize");
+        let mut v1_grantor = grantor_entry(&f.grantor_identity);
+        v1_grantor.sealing = None;
+        let res = verify_content_key_grant(
+            &bytes,
+            ACCOUNT_ID,
+            "dev-recipient",
+            &f.recipient_sealing,
+            Some(GrantorAuthority::RosterVerified(&v1_grantor)),
+            None,
+        );
+        assert!(res.is_err(), "a v1-attested grantor must be refused");
+        // Control: the same grant verifies when the grantor is v2.
+        assert!(verify_content_key_grant(
+            &bytes,
+            ACCOUNT_ID,
+            "dev-recipient",
+            &f.recipient_sealing,
+            Some(GrantorAuthority::RosterVerified(&grantor_entry(
+                &f.grantor_identity
+            ))),
+            None,
+        )
+        .is_ok());
     }
 
     #[test]

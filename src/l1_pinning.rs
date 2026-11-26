@@ -23,7 +23,8 @@ use crate::pin_store::{
 use crate::roster::{RosterFetch, VerifiedRosterEntry, VerifiedSealingKey};
 use crate::sealing::{SealingKeypair, SymmetricKey};
 use crate::xr6_regressions::{
-    approvals_seen, delivery, own_topic, recording_hub, signed, v2_notice, ACCT, OWN, T0,
+    approvals_seen, delivery, own_topic, recording_hub, recording_hub_plain, recording_hub_with,
+    signed, v2_notice, HubRoster, ACCT, OWN, T0,
 };
 
 const A: &str = "dev-a";
@@ -162,6 +163,11 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     d
 }
 
@@ -703,7 +709,9 @@ async fn pair_approve_refuses_an_id_pinned_in_an_earlier_session_even_if_the_hub
     // With the persisted book: refused, typed, nothing signed.
     let (client, seen) = recording_hub().await;
     let client = client
-        .with_pin_book(Arc::new(PinBook::open(ACCT, Box::new(storage)).unwrap()))
+        .with_pin_book(Arc::new(
+            PinBook::open(ACCT, Box::new(Durable(storage))).unwrap(),
+        ))
         .unwrap();
     let res = client.pair_approve("ps", &approver, &v2_notice(a_id)).await;
     match res {
@@ -793,4 +801,265 @@ async fn seal_to_devices_does_not_wrap_to_a_substituted_sealing_key() {
         ["dev-b"],
         "no grant is sealed to the substituted key"
     );
+}
+
+/// A `MemoryPinStorage` that reports itself durable: it stands for a file or a
+/// keychain that outlives the process, so the book may approve pairings.
+struct Durable(MemoryPinStorage);
+impl PinStorage for Durable {
+    fn is_durable(&self) -> bool {
+        true
+    }
+    fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
+        self.0.load()
+    }
+    fn update(
+        &self,
+        f: &mut dyn FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, PinStoreError>,
+    ) -> Result<(), PinStoreError> {
+        self.0.update(f)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XREVIEW-8 fixes.
+// ---------------------------------------------------------------------------
+
+fn wrap_entry(id: &str, ed: [u8; 32], x: [u8; 32]) -> VerifiedRosterEntry {
+    VerifiedRosterEntry {
+        device_id: id.into(),
+        ed25519_pubkey: ed,
+        sealing: Some(VerifiedSealingKey {
+            x25519_pubkey: x,
+            created_at_ms: 1,
+        }),
+    }
+}
+
+/// P1 (the reviewer's `xr8_seal_to_devices_duplicate_id_bypasses_the_pin`,
+/// converted). `seal_to_devices` used to filter the caller's list by device id:
+/// `[A_attacker, A_genuine]` with A pinned to the genuine key kept BOTH, and the
+/// content key was wrapped to the attacker's sealing key. Now a list that
+/// repeats an id is refused, and an entry is kept only if its own keys agree.
+#[tokio::test]
+async fn seal_to_devices_refuses_a_list_that_repeats_an_id_and_never_wraps_to_the_attacker() {
+    let (client, _) = recording_hub().await;
+    let grantor = DeviceKeypair::generate();
+    let genuine = wrap_entry(
+        "dev-a",
+        DeviceKeypair::generate().public_key_bytes(),
+        SealingKeypair::generate().public_key_bytes(),
+    );
+    let attacker = wrap_entry(
+        "dev-a",
+        DeviceKeypair::generate().public_key_bytes(),
+        SealingKeypair::generate().public_key_bytes(),
+    );
+    client
+        .pins()
+        .filter_roster(HashMap::from([("dev-a".to_string(), genuine.clone())]))
+        .unwrap();
+    let seal = |roster: &[VerifiedRosterEntry]| {
+        client.seal_to_devices(
+            &grantor,
+            &SymmetricKey::from_bytes([9; 32]),
+            [1; 16],
+            0,
+            &[7; 32],
+            roster,
+        )
+    };
+    // The reviewer's input, in both orders: refused outright, nothing sealed.
+    for list in [
+        [attacker.clone(), genuine.clone()],
+        [genuine.clone(), attacker.clone()],
+    ] {
+        match seal(&list) {
+            Err(FabricError::Protocol(m)) => assert!(m.contains("more than once"), "{m}"),
+            other => panic!(
+                "expected a refusal, got {:?}",
+                other.map(|r| r.sealed.len())
+            ),
+        }
+    }
+    // The attacker alone: no wrap. The genuine one alone: one wrap.
+    assert_eq!(seal(&[attacker]).unwrap().sealed.len(), 0);
+    assert_eq!(seal(&[genuine]).unwrap().sealed.len(), 1);
+}
+
+/// P3(a). An approver on an in-memory book would have forgotten every device
+/// after a restart, which is the state the R1 omission attack needs. It refuses
+/// to sign, typed, unless it opted in by name; a durable book approves.
+#[tokio::test]
+async fn pair_approve_refuses_to_run_on_an_in_memory_book_unless_opted_in() {
+    let approver = DeviceKeypair::generate();
+    let fresh = "0b6ea5c4-1c4e-4f43-8f43-2f3c1d5a7e90";
+
+    // The default book: refused, and nothing is sent (not even a roster question).
+    let (client, seen) = recording_hub_plain(HubRoster::Empty).await;
+    assert!(!client.pins().approvals_allowed());
+    match client
+        .pair_approve("ps", &approver, &v2_notice(fresh))
+        .await
+    {
+        Err(FabricError::PinStore(PinStoreError::NotDurable)) => {}
+        other => panic!("expected NotDurable, got {:?}", other.map(|_| "approved")),
+    }
+    assert!(approvals_seen(&seen).is_empty());
+    assert!(
+        !seen.lock().unwrap().iter().any(|f| matches!(
+            message_kit::decode(f.as_slice(), message_kit::MAX_ENVELOPE_BYTES)
+                .unwrap()
+                .body,
+            Some(message_kit::Body::TRoster(_))
+        )),
+        "refused before asking the hub anything"
+    );
+    // An opened book over a store that does not survive the process is the same.
+    let (client, _) = recording_hub_plain(HubRoster::Empty).await;
+    let client = client
+        .with_pin_book(Arc::new(
+            PinBook::open(ACCT, Box::new(MemoryPinStorage::new())).unwrap(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        client
+            .pair_approve("ps", &approver, &v2_notice(fresh))
+            .await,
+        Err(FabricError::PinStore(PinStoreError::NotDurable))
+    ));
+    // The v1 refusal still comes first (it is the more useful message).
+    assert!(matches!(
+        client
+            .pair_approve(
+                "ps",
+                &approver,
+                &crate::xr6_regressions::v1_notice(vec![7; 32])
+            )
+            .await,
+        Err(FabricError::PairingFormatRetired)
+    ));
+
+    // Opted in by name: approves.
+    let (client, seen) = recording_hub().await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        client.pair_approve("ps", &approver, &v2_notice(fresh)),
+    )
+    .await;
+    assert_eq!(approvals_seen(&seen).len(), 1, "the opt-in approves");
+    // A durable book approves.
+    let (client, seen) = recording_hub_plain(HubRoster::Empty).await;
+    let client = client
+        .with_pin_book(Arc::new(
+            PinBook::open(ACCT, Box::new(Durable(MemoryPinStorage::new()))).unwrap(),
+        ))
+        .unwrap();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        client.pair_approve("ps", &approver, &v2_notice(fresh)),
+    )
+    .await;
+    assert_eq!(approvals_seen(&seen).len(), 1, "a durable book approves");
+}
+
+/// P3(c), the ordering trap. Giving only the authenticator a persistent book
+/// would leave the client's approvals and wraps on an in-memory one; that is
+/// refused. The right order (the client first, the authenticator over it)
+/// shares one book.
+#[tokio::test]
+async fn the_authenticator_and_its_client_cannot_end_up_on_different_books() {
+    let root = [3u8; 32];
+    let durable =
+        || Arc::new(PinBook::open(ACCT, Box::new(Durable(MemoryPinStorage::new()))).unwrap());
+    let new_auth = |client: Arc<crate::FabricClient>| {
+        FrameAuthenticator::new(ACCT, OWN, Box::new(ClientRoster::new(client, root)))
+    };
+
+    // The trap: the client is on its default in-memory book; a persistent book
+    // given only to the authenticator is refused.
+    let (client, _) = recording_hub_plain(HubRoster::Empty).await;
+    let client = Arc::new(client);
+    let persistent = durable();
+    assert!(matches!(
+        new_auth(client.clone()).with_pins(persistent.clone()),
+        Err(PinStoreError::BookMismatch)
+    ));
+
+    // By default they share ONE book.
+    let au = new_auth(client.clone());
+    assert!(Arc::ptr_eq(au.pins(), client.pins()));
+
+    // The right order: install on the client, then build over that client.
+    let (client, _) = recording_hub_plain(HubRoster::Empty).await;
+    let book = durable();
+    let client = Arc::new(client.with_pin_book(book.clone()).unwrap());
+    let au = new_auth(client.clone()).with_pins(book.clone()).unwrap();
+    assert!(Arc::ptr_eq(au.pins(), &book) && Arc::ptr_eq(client.pins(), &book));
+    assert!(au.pins().approvals_allowed());
+}
+
+/// V2. A legacy v1-attested device is neither returned by `fetch_roster` nor
+/// accepted as a content-key grantor (v1 pairing is off).
+#[tokio::test]
+async fn a_v1_attested_entry_is_not_returned_by_fetch_roster() {
+    use crate::attestation::{attestation_material_v1, attestation_material_v2};
+    use crate::household::HouseholdAuthorityRoot;
+    use crate::sealing::cross_sign_sealing_key;
+    use message_kit::messages as v1;
+
+    let root = HouseholdAuthorityRoot::generate();
+    // A v1-attested device: the root signs the bare identity key.
+    let old = DeviceKeypair::generate();
+    let v1_entry = v1::RosterEntry {
+        device_id: "dev-old".into(),
+        ed25519_pubkey: old.public_key_bytes().to_vec(),
+        attestation: Some(v1::PairingAttestation {
+            version: 1,
+            approver_device_id: "root".into(),
+            approver_pubkey: root.public_key_bytes().to_vec(),
+            signature: root
+                .sign(&attestation_material_v1(&old.public_key_bytes()))
+                .to_vec(),
+            signed_at_ms: T0,
+        }),
+        ..Default::default()
+    };
+    // A v2 device.
+    let new = DeviceKeypair::generate();
+    let x = SealingKeypair::generate().public_key_bytes();
+    let v2_entry = v1::RosterEntry {
+        device_id: "dev-new".into(),
+        ed25519_pubkey: new.public_key_bytes().to_vec(),
+        x25519_pubkey: x.to_vec(),
+        sealing_binding_sig: cross_sign_sealing_key(&new, &x, T0).to_vec(),
+        sealing_created_at_ms: T0,
+        attestation: Some(v1::PairingAttestation {
+            version: 2,
+            approver_device_id: "root".into(),
+            approver_pubkey: root.public_key_bytes().to_vec(),
+            signature: root
+                .sign(&attestation_material_v2("dev-new", &new.public_key_bytes(), &x, T0).unwrap())
+                .to_vec(),
+            signed_at_ms: T0,
+        }),
+    };
+    let reply = v1::RRoster {
+        entries: vec![v1_entry, v2_entry],
+        household_authority_root_pubkey: root.public_key_bytes().to_vec(),
+        server_time_ms: T0,
+        ..Default::default()
+    };
+    let (client, _) = recording_hub_with(HubRoster::Serve(reply)).await;
+    let fetched = client
+        .fetch_roster(&[], &root.public_key_bytes())
+        .await
+        .expect("fetch");
+    assert!(fetched.entries.contains_key("dev-new"));
+    assert!(
+        !fetched.entries.contains_key("dev-old"),
+        "a v1-attested device is not returned"
+    );
+    // It is still a KNOWN id, so an approver never reuses it, and it is not pinned.
+    assert!(!client.pins().is_pinned("dev-old"));
 }

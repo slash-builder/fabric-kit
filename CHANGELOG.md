@@ -36,6 +36,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `a_changed_roster_key_is_refused_by_the_pin_...`); rotation needs the signed
   record of a later stage. Needs Rust 1.89 for `FilePinStorage` (`File::try_lock`).
 
+### Changed (review of the L1 pinning, XREVIEW-8)
+
+- **`pair_approve` refuses to run on an in-memory pin book** unless the caller
+  opts in by name (`PinBook::in_memory_unsafe_for_approvals`, or
+  `unsafe_allow_approvals_without_persistence`). An approver on an in-memory
+  book has forgotten every device after a restart, which is the state the R1
+  omission attack needs. It returns `FabricError::PinStore(PinStoreError::NotDurable)`
+  before anything is asked or signed. A book is durable when its `PinStorage`
+  says so (`PinStorage::is_durable`, default `true`; `MemoryPinStorage` says
+  `false`). **Every approver must now wire a persistent book
+  (`FabricClient::with_pin_book`) or opt in.**
+- **One book per client and authenticator.** `FrameAuthenticator::with_pins`
+  refuses (`PinStoreError::BookMismatch`) a book that is not the roster
+  source's own (a `ClientRoster` hands the authenticator its client's book), so
+  a persistent book given only to the authenticator can no longer leave the
+  client's approvals and wraps on an in-memory one. Install the book on the
+  client first, then build the authenticator over that client.
+- **`seal_to_devices` refuses a list that names a device id twice** and keeps
+  an entry only if its own keys agree with the pin (P1: `[attacker, genuine]`
+  used to wrap the content key to the attacker too).
+- **A non-zero pin sequence number is refused** when a store is read and never
+  wins a merge (P2): only the signed record of L2 may justify one.
+- **`FilePinStorage` refuses a store file or directory that group or others
+  can write** (Unix), creates its directory `0700`, and removes leftover temp
+  files under the lock (P5). `reset_trust` now documents that every process
+  using the store must be stopped first (P4).
+- **v1-attested devices** are dropped from `fetch_roster` and refused as
+  content-key grantors (`GrantorAuthority::RosterVerified` needs a verified
+  sealing key) (V2).
+
 ### Changed
 
 - **The v1 pairing format is switched off (S1 ruling 10, 2026-11-26).**
