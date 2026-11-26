@@ -12,7 +12,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 
 use crate::error::FabricError;
 
@@ -34,7 +34,9 @@ type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub async fn ws_connect(
     url: &str,
 ) -> Result<(Box<dyn TransportTx>, Box<dyn TransportRx>), FabricError> {
-    let (ws, _response) = connect_async(url)
+    // TCP_NODELAY: small request/response frames otherwise wait on Nagle's algorithm and the peer's delayed ACK (about 40 ms per call measured through
+    // the hub on 2026-11-25).
+    let (ws, _response) = connect_async_with_config(url, None, true)
         .await
         .map_err(|e| FabricError::Transport(e.to_string()))?;
     let (sink, stream) = ws.split();
