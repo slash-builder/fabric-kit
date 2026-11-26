@@ -40,6 +40,13 @@
 //! sender is not this node; the sender is in the **verified roster**; the
 //! signature verifies under that roster key (`verify_strict`); signed within
 //! 120 s and the hub's clock agrees; this `(sender, nonce)` has not been seen.
+//! (The "in the verified roster" check includes **key pinning**: a device the
+//! roster serves with keys other than the ones this device pinned is refused,
+//! counted as `dropped_pin`, and listed by `HearthProvider::pin_mismatches`.
+//! [`ProviderConfig::pins`] is required and must be a **durable**
+//! `fabric_kit::PinBook` that is also the `FabricClient`'s own; an in-memory
+//! book is refused at `start`, because after a restart it would trust a
+//! hostile hub's substituted key on first use again.)
 //! Then the provider adds its own checks:
 //!
 //! 1. the provider header parses, and its kind, the sealed inner type and the

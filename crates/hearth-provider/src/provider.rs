@@ -8,7 +8,7 @@ use bytes::Bytes;
 use fabric_kit::sealing::SymmetricKey;
 use fabric_kit::{
     AuthConfig, AuthError, ClientRoster, DeliveryOrigin, DeviceKeypair, FabricClient, FabricError,
-    FrameAuthenticator, Subscription,
+    FrameAuthenticator, PinBook, PinMismatch, PinStoreError, Subscription,
 };
 use message_kit::messages::DSessionRevoked;
 use message_kit::{
@@ -67,6 +67,17 @@ pub enum ProviderError {
     /// Linux and Android only).
     #[error("message-kit: {0}")]
     Message(#[from] MessageError),
+    /// The pin book in [`ProviderConfig::pins`] is not acceptable (XREVIEW-8 P3):
+    /// either its storage does not survive a restart
+    /// ([`PinStoreError::NotDurable`]), so a restarted provider would trust on
+    /// first use again and a hostile hub could substitute a device's key; or it
+    /// is not the book the client uses ([`PinStoreError::BookMismatch`]), so the
+    /// client's roster fetches and wraps would be pinned differently from this
+    /// provider's frame authentication. Install a persistent book on the client
+    /// (`FabricClient::with_pin_book`) before wrapping it in an `Arc`, and pass
+    /// the same `Arc` here.
+    #[error("pin book: {0}")]
+    PinBook(#[from] PinStoreError),
 }
 
 /// Tunables and key material for one provider. Build with [`ProviderConfig::new`]
@@ -83,6 +94,16 @@ pub struct ProviderConfig {
     /// This device's identity key: the key registered for this session's
     /// device id, which signs every frame the provider sends.
     pub identity: DeviceKeypair,
+    /// The pin book for this device (L1 key pinning; XREVIEW-8 P3). **Required,
+    /// with no default**: it must be durable (a persistent
+    /// [`PinStorage`](fabric_kit::PinStorage), not an in-memory book, which
+    /// forgets every device on restart and restores the hostile-hub
+    /// substitution the pins exist to stop), and it must be the same book the
+    /// `FabricClient` passed to [`HearthProvider::start`] uses
+    /// (`client.pins()`), so one book covers frame authentication, roster
+    /// fetches and wraps. [`HearthProvider::start`] refuses anything else.
+    /// Operators should read [`HearthProvider::pin_mismatches`].
+    pub pins: Arc<PinBook>,
     /// Tuning for the SDK's receiver (roster cache, refetch interval, replay
     /// memory). The 120 s freshness window is not tunable.
     pub auth: AuthConfig,
@@ -139,12 +160,14 @@ impl ProviderConfig {
         key_id: [u8; 16],
         authority_root: [u8; 32],
         identity: DeviceKeypair,
+        pins: Arc<PinBook>,
     ) -> Self {
         Self {
             content_key,
             key_id,
             authority_root,
             identity,
+            pins,
             auth: AuthConfig::default(),
             request_timeout: Duration::from_secs(20),
             max_in_flight: 64,
@@ -155,6 +178,17 @@ impl ProviderConfig {
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
+}
+
+/// The provider's pin-book rule (XREVIEW-8 P3): durable, and the client's own.
+fn check_pin_book(client: &FabricClient, pins: &Arc<PinBook>) -> Result<(), PinStoreError> {
+    if !pins.is_durable() {
+        return Err(PinStoreError::NotDurable);
+    }
+    if !Arc::ptr_eq(pins, client.pins()) {
+        return Err(PinStoreError::BookMismatch);
+    }
+    Ok(())
 }
 
 /// Counters, for operators and tests. Every drop reason has its own.
@@ -179,6 +213,7 @@ pub struct Stats {
     dropped_unsolicited_reply: AtomicU64,
     dropped_busy: AtomicU64,
     dropped_holdoff: AtomicU64,
+    dropped_pin: AtomicU64,
     synthesized_errors: AtomicU64,
 }
 
@@ -228,6 +263,12 @@ pub struct StatsSnapshot {
     /// A request or delivery that arrived inside the post-start hold-off
     /// ([`ProviderConfig::serve_holdoff`]).
     pub dropped_holdoff: u64,
+    /// A sender the verified roster serves with keys other than the ones this
+    /// device pinned for it (`AuthError::PinMismatch`), or a pin store that
+    /// could not be used (`AuthError::PinStore`). Non-zero means a hub is
+    /// serving a different key for a known device: read
+    /// [`HearthProvider::pin_mismatches`].
+    pub dropped_pin: u64,
     /// `RError`s this node fabricated for a local caller (timeout, link down).
     pub synthesized_errors: u64,
 }
@@ -255,6 +296,7 @@ impl Stats {
             dropped_unsolicited_reply: g(&self.dropped_unsolicited_reply),
             dropped_busy: g(&self.dropped_busy),
             dropped_holdoff: g(&self.dropped_holdoff),
+            dropped_pin: g(&self.dropped_pin),
             synthesized_errors: g(&self.synthesized_errors),
         }
     }
@@ -268,6 +310,10 @@ impl Stats {
             AuthError::UnknownSender { .. } | AuthError::RosterUnavailable(_) => {
                 &self.dropped_not_in_roster
             }
+            // A sender the roster serves with keys other than the pinned ones, or
+            // a pin store that could not be used: refused, and counted apart so
+            // an operator sees a hub serving a different key (XREVIEW-8 P3).
+            AuthError::PinMismatch { .. } | AuthError::PinStore(_) => &self.dropped_pin,
             AuthError::BadSignature { .. } => &self.dropped_bad_signature,
             AuthError::TimestampOutsideWindow { .. } | AuthError::ClockSkew { .. } => {
                 &self.dropped_stale
@@ -392,6 +438,13 @@ impl HearthProvider {
         config: ProviderConfig,
         policy: Arc<dyn PeerPolicy>,
     ) -> Result<Self, ProviderError> {
+        // XREVIEW-8 P3: refuse to start on a pin book that would restore the
+        // hostile-hub key substitution after a restart, or that is not the
+        // client's own (one book, or the client's wraps and approvals are pinned
+        // differently from this provider's frames). Nothing has been
+        // subscribed or registered yet.
+        check_pin_book(&client, &config.pins)?;
+
         let account = client.session().account_id.clone();
         let device = client.session().device_id.clone();
         let own_topic = device_topic(&account, &device);
@@ -409,6 +462,7 @@ impl HearthProvider {
             device.clone(),
             Box::new(ClientRoster::new(client.clone(), config.authority_root)),
         )
+        .with_pins(config.pins.clone())?
         .with_config(config.auth);
         let inner = Arc::new(Inner {
             authn,
@@ -483,6 +537,14 @@ impl HearthProvider {
     /// this is false).
     pub fn is_ready(&self) -> bool {
         self.inner.up.load(Ordering::SeqCst)
+    }
+
+    /// The distinct pin mismatches seen so far (a roster that served a device
+    /// with keys other than its pinned ones), at most the 256 most recent, for
+    /// an operator or a UI. Draining them is [`PinBook::take_mismatches`] on
+    /// `config.pins`.
+    pub fn pin_mismatches(&self) -> Vec<PinMismatch> {
+        self.inner.authn.pins().mismatches()
     }
 
     /// A copy of the counters.
@@ -1054,5 +1116,174 @@ mod tests {
         let env = decode(&f, MAX_ENVELOPE_BYTES).unwrap();
         assert_eq!(env.tag, 9);
         assert!(env.body.unwrap().is_terminal_reply());
+    }
+}
+
+/// XREVIEW-8 P3: the provider requires a durable pin book that is the client's
+/// own. Driven through `HearthProvider::start` against a mock hub that only
+/// completes the handshake: every refusal happens before anything is subscribed
+/// or registered, so nothing else of the hub is needed.
+#[cfg(test)]
+mod pin_book_tests {
+    use super::*;
+    use crate::DenyAll;
+    use fabric_kit::{FilePinStorage, MemoryPinStorage, PinStorage, PROTOCOL_VERSION};
+    use message_kit::messages as v1;
+    use tokio::sync::mpsc;
+
+    const ACCT: &str = "acct-1";
+
+    struct Tx(mpsc::Sender<Vec<u8>>);
+    #[async_trait]
+    impl fabric_kit::transport::TransportTx for Tx {
+        async fn send(&mut self, f: Vec<u8>) -> Result<(), FabricError> {
+            self.0.send(f).await.map_err(|_| FabricError::NotConnected)
+        }
+    }
+    struct Rx(mpsc::Receiver<Vec<u8>>);
+    #[async_trait]
+    impl fabric_kit::transport::TransportRx for Rx {
+        async fn recv(&mut self) -> Option<Result<Vec<u8>, FabricError>> {
+            self.0.recv().await.map(Ok)
+        }
+    }
+
+    /// A client over a mock hub that answers the handshake and nothing else.
+    async fn client() -> FabricClient {
+        let (c_tx, mut hub_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (hub_tx, c_rx) = mpsc::channel::<Vec<u8>>(32);
+        tokio::spawn(async move {
+            while let Some(f) = hub_rx.recv().await {
+                let env = decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap();
+                let reply = match env.body.unwrap() {
+                    Body::TVersion(_) => Some(Body::RVersion(v1::RVersion {
+                        version: PROTOCOL_VERSION.into(),
+                        max_envelope_size: 1 << 20,
+                        hello_challenge: Vec::new(),
+                        server_version: "mock".into(),
+                    })),
+                    Body::THello(_) => Some(Body::RHello(v1::RHello {
+                        session_id: "s".into(),
+                        account_id: ACCT.into(),
+                        server_time_ms: 1,
+                        ..Default::default()
+                    })),
+                    _ => None,
+                };
+                if let Some(b) = reply {
+                    let bytes = encode(&Envelope {
+                        tag: env.tag,
+                        body: Some(b),
+                    })
+                    .unwrap()
+                    .to_vec();
+                    let _ = hub_tx.send(bytes).await;
+                }
+            }
+        });
+        FabricClient::connect_over(Box::new(Tx(c_tx)), Box::new(Rx(c_rx)), "tok", "dev-p")
+            .await
+            .unwrap()
+    }
+
+    /// A storage that reports itself durable (it stands for a file or keychain).
+    struct Durable(MemoryPinStorage);
+    impl PinStorage for Durable {
+        fn is_durable(&self) -> bool {
+            true
+        }
+        fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
+            self.0.load()
+        }
+        fn update(
+            &self,
+            f: &mut dyn FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, PinStoreError>,
+        ) -> Result<(), PinStoreError> {
+            self.0.update(f)
+        }
+    }
+
+    fn config(pins: Arc<PinBook>) -> ProviderConfig {
+        ProviderConfig::new(
+            SymmetricKey::from_bytes([9; 32]),
+            [1; 16],
+            [2; 32],
+            DeviceKeypair::generate(),
+            pins,
+        )
+    }
+
+    async fn start(client: Arc<FabricClient>, pins: Arc<PinBook>) -> Result<(), ProviderError> {
+        HearthProvider::start(client, &Router::new(), config(pins), Arc::new(DenyAll))
+            .await
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn an_in_memory_book_is_refused() {
+        // The default book, and the explicit opt-in: neither survives a restart,
+        // and the provider has no opt-in (it is a receiver, not an approver).
+        for book in [
+            Arc::new(PinBook::in_memory(ACCT)),
+            Arc::new(PinBook::in_memory_unsafe_for_approvals(ACCT)),
+            Arc::new(PinBook::open(ACCT, Box::new(MemoryPinStorage::new())).unwrap()),
+        ] {
+            let c = client().await.with_pin_book(book.clone()).unwrap();
+            let res = start(Arc::new(c), book).await;
+            assert!(
+                matches!(res, Err(ProviderError::PinBook(PinStoreError::NotDurable))),
+                "{res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_durable_book_that_is_not_the_clients_is_refused() {
+        let ordering_trap =
+            Arc::new(PinBook::open(ACCT, Box::new(Durable(MemoryPinStorage::new()))).unwrap());
+        // The client is left on its default book; the config carries a durable one.
+        let c = Arc::new(client().await);
+        let res = start(c, ordering_trap).await;
+        assert!(
+            matches!(
+                res,
+                Err(ProviderError::PinBook(PinStoreError::BookMismatch))
+            ),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_durable_book_that_is_the_clients_is_accepted() {
+        let dir = std::env::temp_dir().join(format!("hp-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let book = Arc::new(
+            PinBook::open(ACCT, Box::new(FilePinStorage::new(dir.join("pins.bin")))).unwrap(),
+        );
+        assert!(book.is_durable());
+        let c = Arc::new(client().await.with_pin_book(book.clone()).unwrap());
+        // The mock hub does not answer the subscribe, so `start` gets past the
+        // pin-book rule and then waits on the hub: that is "accepted".
+        let res = tokio::time::timeout(Duration::from_millis(300), start(c, book)).await;
+        match res {
+            Err(_elapsed) => {}
+            Ok(Err(ProviderError::PinBook(e))) => panic!("rejected a good book: {e}"),
+            Ok(_) => {}
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `PinMismatch` and `PinStore` are counted apart from the seal failures, so
+    /// an operator can see a hub serving a different key.
+    #[test]
+    fn pin_refusals_are_counted_under_their_own_counter() {
+        let stats = Stats::default();
+        stats.count_auth_error(&AuthError::PinMismatch {
+            sender_device_id: "dev-a".into(),
+        });
+        stats.count_auth_error(&AuthError::PinStore(PinStoreError::NotDurable));
+        let snap = stats.snapshot();
+        assert_eq!(snap.dropped_pin, 2);
+        assert_eq!(snap.dropped_seal, 0);
     }
 }

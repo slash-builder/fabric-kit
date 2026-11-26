@@ -213,6 +213,9 @@ async fn pair_claimant(
 /// a provider (the household key it unwrapped from its OWN grant).
 struct Member {
     client: Arc<FabricClient>,
+    /// The pin book the client uses (a file in a private temp directory, so it
+    /// is durable: `HearthProvider::start` refuses an in-memory book).
+    pins: Arc<fabric_kit::PinBook>,
     id: String,
     /// The device identity key's seed (`DeviceKeypair` is not `Clone`).
     identity: [u8; 32],
@@ -242,6 +245,13 @@ async fn setup(n: usize) -> World {
             .await
             .expect("device-0 connects");
     let account = device0.session().account_id.clone();
+    // `pair_approve` refuses the default in-memory pin book unless it is opted
+    // in by name (XREVIEW-8 P3); this throwaway approver accepts the hole.
+    let device0 = device0
+        .with_pin_book(Arc::new(
+            fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),
+        ))
+        .expect("pin book");
 
     let mut paired = Vec::new();
     for i in 0..n {
@@ -272,6 +282,18 @@ async fn setup(n: usize) -> World {
 
     let mut members = Vec::new();
     for (creds, kp) in paired {
+        let dir = std::env::temp_dir().join(format!(
+            "hp-live-pins-{}-{:x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let pins = Arc::new(
+            fabric_kit::PinBook::open(
+                account.clone(),
+                Box::new(fabric_kit::FilePinStorage::new(dir.join("pins.bin"))),
+            )
+            .expect("open pins"),
+        );
         let client = FabricClient::connect_signed(
             &hub_url(),
             &creds.bearer_token,
@@ -280,7 +302,9 @@ async fn setup(n: usize) -> World {
             &kp,
         )
         .await
-        .expect("paired device connects with PoP");
+        .expect("paired device connects with PoP")
+        .with_pin_book(pins.clone())
+        .expect("pin book");
         let grant = sealed
             .sealed
             .iter()
@@ -302,6 +326,7 @@ async fn setup(n: usize) -> World {
         members.push(Member {
             id: creds.device_id.clone(),
             client: Arc::new(client),
+            pins,
             identity: kp.to_bytes(),
         });
     }
@@ -473,6 +498,7 @@ impl Node {
             KEY_ID,
             w.root,
             DeviceKeypair::from_bytes(m.identity),
+            m.pins.clone(),
         );
         cfg.request_timeout = timeout;
         cfg.serve_holdoff = Duration::ZERO;
