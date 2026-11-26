@@ -29,6 +29,17 @@
 //! this code does not recognize. v1 attestations also cannot be upgraded:
 //! the approver signed material that did not contain the sealing key and
 //! cannot be asked to re-sign the past.
+//!
+//! ## v1 is verify-only (S1 ruling 10, 2026-11-26)
+//!
+//! Nothing in this crate produces a v1 attestation any more:
+//! [`crate::client::FabricClient::pair_approve`] refuses a claim with no
+//! sealing key ([`crate::FabricError::PairingFormatRetired`]), and the hub
+//! rejects such a claim at CLAIM. The v1 material function and the v1 branch of
+//! the roster verifier stay so that devices paired in the v1 era keep
+//! verifying as roster entries (identity key only, no sealing key, not a
+//! frame sender, not a wrap target). Re-pairing replaces such a device with a
+//! v2 one.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
@@ -140,7 +151,8 @@ pub fn verify_attestation_v2(
 ///
 /// Present so that a v1 attestation already on file stays verifiable, and
 /// so that the difference between the two constructions is written down in
-/// code rather than remembered. Do not produce new v1 attestations.
+/// code rather than remembered. **Verify-only**: nothing signs this material
+/// any more (S1 ruling 10), and nothing should.
 pub fn attestation_material_v1(new_device_ed25519_pubkey: &[u8; 32]) -> Vec<u8> {
     new_device_ed25519_pubkey.to_vec()
 }
