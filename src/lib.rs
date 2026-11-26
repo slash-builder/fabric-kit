@@ -21,6 +21,7 @@ pub mod key_admission;
 pub mod pairing;
 pub mod payload;
 pub mod proto;
+pub mod raw;
 pub mod roster;
 pub mod scene;
 pub mod sealing;
@@ -30,10 +31,10 @@ pub mod transport;
 pub mod webrtc;
 
 pub use client::{
-    ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient, PairApproved, PairClaimNotice,
-    PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome, PendingPairing, PublishReceipt,
-    SessionInfo, SessionRevocation, SessionRevokeReason, Subscription, WireDirection, WireEvent,
-    WireTap, PROTOCOL_VERSION,
+    CatchUp, ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient, PairApproved,
+    PairClaimNotice, PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome, PendingPairing,
+    PublishReceipt, RawFrameChannel, SessionInfo, SessionRevocation, SessionRevokeReason,
+    Subscription, WireDirection, WireEvent, WireTap, PROTOCOL_VERSION,
 };
 // E0/E1 content-key delegation — `ContentKeyGrant` (§5.7, §5.8) and the
 // byte-exact wrapping around `sealing::wrap_key`/`unwrap_key`. As of
@@ -74,6 +75,8 @@ pub use household::{
     TransitionAttestation,
 };
 pub use pairing::DeviceKeypair;
+// S1a: raw frames, the tag partition, and the strict-open error (`raw`'s docs).
+pub use raw::{RawFrame, StrictOpenError};
 // D3 (`dlockamy/vault: wiki/decisions/d3-roster-read-wire-path.md`) — the
 // TRoster/RRoster client verifier. Live and callable
 // (`FabricClient::fetch_roster`), but nothing in this crate's own code
