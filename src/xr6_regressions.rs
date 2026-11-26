@@ -682,8 +682,11 @@ fn v1_notice(new_device_pubkey: Vec<u8>) -> PairClaimNotice {
 /// "pubkey". `pair_approve`'s v1 branch used to sign it raw, with no length
 /// check and no context string, and the signature was a valid frame signature
 /// by the approver that a content-key holder could seal into a frame
-/// authenticating "from the approver". Now `pair_approve` refuses a
+/// authenticating "from the approver". `pair_approve` refuses a
 /// `new_device_pubkey` that is not 32 bytes before signing or sending anything.
+/// Since S1 ruling 10 (v1 off) a sealing-less claim, whatever its key length,
+/// is refused one step earlier as `PairingFormatRetired`, so this test keeps
+/// the length rule alive on the v2 branch too (below).
 #[tokio::test]
 async fn xr_f1_pair_approve_will_not_sign_frame_material() {
     let (approver_client, seen) = recording_hub().await;
@@ -710,8 +713,8 @@ async fn xr_f1_pair_approve_will_not_sign_frame_material() {
         .await
         .expect("must refuse at once, not wait on the hub");
         assert!(
-            matches!(res, Err(FabricError::Protocol(_))),
-            "a {}-byte pubkey must be refused",
+            matches!(res, Err(FabricError::PairingFormatRetired)),
+            "a {}-byte pubkey in a sealing-less claim must be refused as the retired v1 format",
             len_variant.len()
         );
     }
@@ -739,24 +742,83 @@ async fn xr_f1_pair_approve_will_not_sign_frame_material() {
     );
 }
 
-/// F1, the control: an honest v1 claim (exactly the 32-byte identity key) is
-/// still approved with the bare-key signature, because pre-F7 claimants exist.
+/// S1 ruling 10 (v1 off), SDK half. A claim with no sealing key, even an honest
+/// 32-byte one (what a pre-F7 claimant sends), is refused with the typed
+/// `FabricError::PairingFormatRetired` before anything is signed or sent, and
+/// the refusal never touches the roster. This replaces the F1 control that used
+/// to assert such a claim *was* approved with the bare-key signature.
 #[tokio::test]
-async fn xr_f1_an_honest_32_byte_v1_claim_is_still_approved() {
+async fn v1_off_a_sealing_less_claim_is_refused_with_the_typed_error_and_nothing_is_sent() {
     let (approver_client, seen) = recording_hub().await;
     let approver = DeviceKeypair::generate();
     let claimant = DeviceKeypair::generate();
     let pk = claimant.public_key_bytes();
-    // The hub never answers TPair in this mock, so the call itself times out;
-    // what matters is what it sent.
+
+    // An honest 32-byte v1 claim, with and without a plausible device id (a hub
+    // that strips the sealing key from a v2 claim relays exactly this).
+    for id in ["", "0b6ea5c4-1c4e-4f43-8f43-2f3c1d5a7e90"] {
+        let mut notice = v1_notice(pk.to_vec());
+        notice.new_device_id = id.into();
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            approver_client.pair_approve("ps-1", &approver, &notice),
+        )
+        .await
+        .expect("must refuse at once, not wait on the hub");
+        match res {
+            Err(e @ FabricError::PairingFormatRetired) => {
+                // The message is what a user sees: it must say what to do.
+                let msg = e.to_string();
+                assert!(msg.contains("v1 pairing format"), "{msg}");
+                assert!(msg.contains("update"), "{msg}");
+                assert!(msg.contains("pair again"), "{msg}");
+            }
+            Err(other) => panic!("expected PairingFormatRetired, got {other:?}"),
+            Ok(_) => panic!("a v1 claim must never be approved"),
+        }
+    }
+
+    let frames = seen.lock().unwrap().clone();
+    assert!(
+        approvals_seen(&seen).is_empty(),
+        "no TPairApprove may have been sent"
+    );
+    let asked_roster = frames.iter().any(|f| {
+        matches!(
+            decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap().body,
+            Some(Body::TRoster(_))
+        )
+    });
+    assert!(
+        !asked_roster,
+        "the refusal comes before any roster question"
+    );
+}
+
+/// S1 ruling 10, the control: a v2 claim (sealing key present) is still
+/// approved, with a v2 attestation. (The R1 test above verifies the signature
+/// bytes; this one pins that the v1 switch-off did not break the v2 path.)
+#[tokio::test]
+async fn v1_off_a_v2_claim_is_still_approved_with_a_v2_attestation() {
+    let (approver_client, seen) = recording_hub().await;
+    let approver = DeviceKeypair::generate();
+    let fresh = "0b6ea5c4-1c4e-4f43-8f43-2f3c1d5a7e90";
+    let notice = v2_notice(fresh);
+    // The mock hub never answers TPair, so the call times out; what matters is
+    // what it sent.
     let _ = tokio::time::timeout(
-        Duration::from_millis(300),
-        approver_client.pair_approve("ps-1", &approver, &v1_notice(pk.to_vec())),
+        Duration::from_millis(400),
+        approver_client.pair_approve("ps-1", &approver, &notice),
     )
     .await;
     let sigs = approvals_seen(&seen);
-    assert_eq!(sigs.len(), 1);
-    assert_eq!(sigs[0], approver.sign(&pk).to_vec());
+    assert_eq!(sigs.len(), 1, "a v2 claim is approved");
+    assert_eq!(sigs[0].len(), 64);
+    let bare_key_signature = approver.sign(&notice.new_device_pubkey).to_vec();
+    assert_ne!(
+        sigs[0], bare_key_signature,
+        "the approval must not be the v1 bare-key signature"
+    );
 }
 
 // ---- (d) structured fuzz of the receive path --------------------------------

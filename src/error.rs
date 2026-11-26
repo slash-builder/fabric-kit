@@ -13,6 +13,21 @@ pub enum FabricError {
     #[error("key sealing failed or invalid")]
     InvalidSealing,
 
+    /// A pairing in the retired **v1** format was refused (S1 ruling 10,
+    /// 2026-11-26). v1 is a claim with no sealing key, approved with a bare
+    /// signature over the new device's identity key. This SDK no longer
+    /// produces that approval ([`FabricClient::pair_approve`](crate::FabricClient::pair_approve)
+    /// returns this before anything is signed or sent) and the hub no longer
+    /// accepts the claim. The device being paired is running a build older
+    /// than the sealing-key (F7) pairing; it must be updated, and then it
+    /// pairs again. Not retryable: the same claim fails the same way.
+    #[error(
+        "pairing refused: the v1 pairing format is no longer supported (the claim carries \
+         no sealing key). The device being paired is running an old build; update it, then \
+         pair again"
+    )]
+    PairingFormatRetired,
+
     #[error("transport: {0}")]
     Transport(String),
 

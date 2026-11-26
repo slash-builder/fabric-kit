@@ -459,6 +459,14 @@ pub struct PairClaimNotice {
     /// claim time (a v2 claim); `None` for a pre-F7 (v1) claim. Relayed
     /// verbatim from `DPairClaim` — the hub neither mints nor rewrites
     /// these fields.
+    ///
+    /// **`None` cannot be approved any more** (S1 ruling 10, 2026-11-26):
+    /// [`FabricClient::pair_approve`] returns
+    /// [`FabricError::PairingFormatRetired`] for it, and a current hub no
+    /// longer relays such a claim at all. The field stays an `Option` because
+    /// it mirrors the wire (a hostile or old hub can still send one), so a UI
+    /// should check it and tell the user to update the other device rather
+    /// than offer an approval that will be refused.
     pub sealing: Option<PairClaimSealing>,
 }
 
@@ -505,7 +513,9 @@ impl PairClaimNotice {
     /// material at all: there is no binding to check, and that absence is
     /// itself visible to the caller as `sealing == None`. It is **not**
     /// treated as a silent pass for a claim that *does* carry sealing
-    /// material.
+    /// material. (`Ok` here does not make a v1 claim approvable:
+    /// [`FabricClient::pair_approve`] refuses it as
+    /// [`FabricError::PairingFormatRetired`].)
     ///
     /// [`FabricClient::pair_approve`] calls this itself and refuses to sign
     /// on failure, so callers do not need to invoke it to be safe — only to
@@ -2335,27 +2345,33 @@ impl FabricClient {
     /// paired. See `DeviceKeypair`'s docs for why a device with no key of
     /// its own (never itself paired) cannot approve anything.
     ///
-    /// **F7.** Which material gets signed is decided by `notice`, never by
-    /// this device: `notice.sealing.is_some()` is exactly the same fact the
-    /// hub itself used to decide the session is v2 (`DPairClaim` relays the
-    /// `TPairClaim` sealing fields verbatim), so this can never drift from
-    /// what the hub will verify against. `Some` →
-    /// [`crate::attestation::sign_attestation_v2`], covering
+    /// **v2 only.** The signature is always the F7 v2 attestation
+    /// ([`crate::attestation::sign_attestation_v2`]), covering
     /// `notice.new_device_id`, the claimed Ed25519 identity key, and the
-    /// claimed X25519 sealing key. `None` → the pre-F7 bare-pubkey v1
-    /// signature, unchanged.
+    /// claimed X25519 sealing key. A claim with **no sealing key** (the
+    /// retired v1 format: a bare-key signature, no context string, no device
+    /// id) is refused with [`FabricError::PairingFormatRetired`] before
+    /// anything is signed or sent (S1 ruling 10, 2026-11-26; XREVIEW-6 F1/F2
+    /// are where the v1 path's holes came from). A hub that strips the sealing
+    /// key from `DPairClaim` therefore gets a refusal, never a v1 signature.
     ///
     /// **Refused before anything is signed** (XREVIEW-6 F1, XREVIEW-7 R1): a
-    /// `new_device_pubkey` that is not 32 bytes; and, on the v2 branch, a
-    /// `new_device_id` that is not a canonical UUIDv4 or that is already in use
-    /// (see [`note_known_devices`](Self::note_known_devices); the roster is
-    /// asked, and an unanswered question is a refusal).
+    /// `new_device_pubkey` that is not 32 bytes, and a `new_device_id` that
+    /// is not a canonical UUIDv4 or that is already in use (see
+    /// [`note_known_devices`](Self::note_known_devices); the roster is asked,
+    /// and an unanswered question is a refusal).
     pub async fn pair_approve(
         &self,
         pair_session_id: &str,
         keypair: &DeviceKeypair,
         notice: &PairClaimNotice,
     ) -> Result<PairApproved, FabricError> {
+        // S1 ruling 10: the v1 format is off. Checked first: it is the
+        // cheapest refusal and the one a caller most needs to read.
+        let Some(sealing) = &notice.sealing else {
+            return Err(FabricError::PairingFormatRetired);
+        };
+
         // QR-231. Before signing anything, establish that the sealing key
         // travelling with this claim is actually vouched for by the
         // claiming device's own identity key. Approving is the moment this
@@ -2369,16 +2385,8 @@ impl FabricClient {
         // here, not passed through for a roster reader to reject later.
         notice.verify_sealing_binding()?;
 
-        // XREVIEW-6 F1. A device identity key is 32 bytes. The v1 branch below
-        // signs `new_device_pubkey` verbatim with no context string, so a
-        // claim whose "key" is any other length (a hostile hub can inject a
-        // `DPairClaim`; a claimant can choose its own bytes) would make this
-        // device sign material of the claimant's choosing: for example the
-        // `qr-frame-sig-v1` material of a frame "from" this device, which a
-        // content-key holder then seals and every receiver accepts. Refused
-        // on both branches, before anything is signed or sent. A 32-byte
-        // message cannot be that material (a frame signature's is over 100
-        // bytes; a Hello proof is over 32).
+        // XREVIEW-6 F1. A device identity key is 32 bytes; anything else is
+        // refused before anything is signed or sent.
         if notice.new_device_pubkey.len() != 32 {
             return Err(FabricError::Protocol(format!(
                 "refusing to approve: new_device_pubkey is {} bytes, not a 32-byte Ed25519 key",
@@ -2387,52 +2395,40 @@ impl FabricClient {
         }
 
         // XREVIEW-7 R1: a v2 attestation binds `new_device_id`; make sure it is
-        // not an existing device's. (v1 binds no id.)
-        if notice.sealing.is_some() {
-            self.ensure_new_device_id_is_unused(&notice.new_device_id)
-                .await?;
-        }
+        // not an existing device's.
+        self.ensure_new_device_id_is_unused(&notice.new_device_id)
+            .await?;
 
         let signed_at_ms = now_ms();
-        let signature = match &notice.sealing {
-            Some(sealing) => {
-                let ed25519_pubkey: [u8; 32] = notice
-                    .new_device_pubkey
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| {
-                        FabricError::Protocol(
-                            "new_device_pubkey must be 32 bytes for a v2 attestation".into(),
-                        )
-                    })?;
-                let x25519_pubkey: [u8; 32] =
-                    sealing.x25519_pubkey.as_slice().try_into().map_err(|_| {
-                        FabricError::Protocol(
-                            "new_device_sealing_pubkey must be 32 bytes for a v2 attestation"
-                                .into(),
-                        )
-                    })?;
-                crate::attestation::sign_attestation_v2(
-                    keypair,
-                    &notice.new_device_id,
-                    &ed25519_pubkey,
-                    &x25519_pubkey,
-                    signed_at_ms,
-                )
-                .ok_or_else(|| {
+        let ed25519_pubkey: [u8; 32] =
+            notice
+                .new_device_pubkey
+                .as_slice()
+                .try_into()
+                .map_err(|_| {
                     FabricError::Protocol(
-                        "failed to build v2 attestation material (new_device_id too long)".into(),
+                        "new_device_pubkey must be 32 bytes for a v2 attestation".into(),
                     )
-                })?
-                .to_vec()
-            }
-            // Pre-F7 (v1) claim: the bare identity-key signature, unchanged
-            // from before F7 landed. `signed_at_ms` is inside the v2
-            // material only — the hub ignores it on this path — so sending
-            // `now_ms()` here is a harmless placeholder, not a claim that
-            // this branch produces a v2 attestation.
-            None => keypair.sign(&notice.new_device_pubkey).to_vec(),
-        };
+                })?;
+        let x25519_pubkey: [u8; 32] =
+            sealing.x25519_pubkey.as_slice().try_into().map_err(|_| {
+                FabricError::Protocol(
+                    "new_device_sealing_pubkey must be 32 bytes for a v2 attestation".into(),
+                )
+            })?;
+        let signature = crate::attestation::sign_attestation_v2(
+            keypair,
+            &notice.new_device_id,
+            &ed25519_pubkey,
+            &x25519_pubkey,
+            signed_at_ms,
+        )
+        .ok_or_else(|| {
+            FabricError::Protocol(
+                "failed to build v2 attestation material (new_device_id too long)".into(),
+            )
+        })?
+        .to_vec();
         let body = self
             .core
             .request(Body::TPair(v1::TPair {
@@ -3435,6 +3431,89 @@ mod tests {
             .await
             .expect("a TPing must fire before a 120s approval wait elapses")
             .expect("hub channel open");
+    }
+
+    /// S1 ruling 10 (v1 off), claimant side. Every claim this SDK sends is a v2
+    /// claim: all three sealing fields set, sized, and the binding signature
+    /// verifies under the claimant's own identity key. There is no code path
+    /// (and no toggle) that sends a sealing-less claim, so a build of this SDK
+    /// cannot be the source of a v1 claim.
+    #[tokio::test]
+    async fn pair_claim_over_sends_only_v2_claims() {
+        let (client_out_tx, mut client_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (hub_out_tx, hub_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (seen_tx, mut seen_rx) = mpsc::channel::<v1::TPairClaim>(4);
+        tokio::spawn(async move {
+            while let Some(frame) = client_out_rx.recv().await {
+                let env = decode(frame.as_slice(), MAX_ENVELOPE_BYTES).expect("decode");
+                let tag = env.tag;
+                match env.body.expect("body") {
+                    Body::TVersion(_) => {
+                        let _ = hub_out_tx
+                            .send(env_of(
+                                tag,
+                                Body::RVersion(v1::RVersion {
+                                    version: PROTOCOL_VERSION.to_string(),
+                                    max_envelope_size: 1024 * 1024,
+                                    hello_challenge: Vec::new(),
+                                    server_version: "mock-hub-test".to_string(),
+                                }),
+                            ))
+                            .await;
+                    }
+                    Body::TPair(v1::TPair {
+                        step_body: Some(v1::t_pair::StepBody::Claim(c)),
+                        ..
+                    }) => {
+                        let _ = hub_out_tx
+                            .send(env_of(
+                                tag,
+                                Body::RPair(v1::RPair {
+                                    step: v1::PairStep::Claim as i32,
+                                    step_body: Some(v1::r_pair::StepBody::Claimed(
+                                        v1::RPairClaimed {
+                                            pair_session_id: c.pair_session_id.clone(),
+                                            expires_at_ms: 60_000,
+                                        },
+                                    )),
+                                }),
+                            ))
+                            .await;
+                        let _ = seen_tx.send(c).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let kp = DeviceKeypair::generate();
+        let (_ack, _pending) = FabricClient::pair_claim_over(
+            Box::new(MockTx { tx: client_out_tx }),
+            Box::new(MockRx { rx: hub_out_rx }),
+            "pair-sess-v2",
+            &kp,
+            "New Device",
+        )
+        .await
+        .expect("claim");
+        let claim = seen_rx.recv().await.expect("the hub saw a claim");
+
+        assert_eq!(claim.new_device_sealing_pubkey.len(), 32);
+        assert_eq!(claim.new_device_sealing_binding_sig.len(), 64);
+        assert_ne!(claim.sealing_created_at_ms, 0);
+        // And the notice an approver would build from it verifies and carries
+        // `sealing`, so `pair_approve` would not refuse it as v1.
+        let notice = PairClaimNotice {
+            new_device_pubkey: claim.new_device_pubkey,
+            proposed_device_name: claim.proposed_device_name,
+            new_device_id: String::new(),
+            sealing: Some(PairClaimSealing {
+                x25519_pubkey: claim.new_device_sealing_pubkey,
+                binding_sig: claim.new_device_sealing_binding_sig,
+                created_at_ms: claim.sealing_created_at_ms,
+            }),
+        };
+        notice.verify_sealing_binding().expect("binding verifies");
     }
 
     /// The heartbeat must stop once the pairing outcome resolves and

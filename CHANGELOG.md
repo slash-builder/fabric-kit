@@ -8,6 +8,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The v1 pairing format is switched off (S1 ruling 10, 2026-11-26).**
+  `FabricClient::pair_approve` no longer signs the pre-F7 bare-key approval:
+  a `PairClaimNotice` with `sealing: None` (a claim with no sealing key, or one
+  whose sealing key a hub stripped) returns the new
+  `FabricError::PairingFormatRetired` before anything is signed or sent, with a
+  message that tells the user to update the device being paired and pair again.
+  The v2 path is unchanged. `pair_claim` / `pair_claim_over` were already v2
+  only (a test now pins it). v1 *verification* is untouched: devices paired in
+  the v1 era still appear in a verified roster (identity key, no sealing key,
+  not a frame sender, not a wrap target, as since XREVIEW-6 F2); re-pair them.
+  **API:** one new variant on the (not `#[non_exhaustive]`) `FabricError`,
+  which a caller with an exhaustive `match` must handle; none of the known
+  consumers (Courier, gateway, api, hearth-agent-poc, benix-claim-agent)
+  matches the enum exhaustively. Needs a hub that rejects v1 claims
+  (`quickring/hub` `s1/reject-v1-pairing`) to be complete, but works against
+  any hub.
+
 ### Fixed
 
 - **XREVIEW-6 review of the S1c layer (all inside the unreleased S1c work).**
