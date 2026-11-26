@@ -8,6 +8,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Receiver key pinning (device-lifecycle stage L1; S1 ruling 5, 2026-11-26).**
+  A receiver pins each device id to the first keys (identity, sealing, a
+  sequence number reserved for L2) it verified against the household root, and
+  refuses a roster that serves different keys for a pinned id. Closes the
+  XREVIEW-7 R1-bis residual (a hostile hub that omits an existing device from
+  the roster an approver sees) for every device that has seen the honest entry
+  once; the condition for merging #48. No wire change and no authority: a
+  mismatch is refused, logged once, and surfaced as a typed error naming the
+  device. New module `pin_store` (`PinBook`, the `PinStorage` trait with
+  `FilePinStorage` and `MemoryPinStorage`, `PinMismatch`, `first_use_rule`, the
+  version-1 file format). Pins are recorded on every verified fetch
+  (`FabricClient::fetch_roster`, the frame authenticator), and the same filter
+  applies to frame senders, to wrap targets (`seal_to_devices`), and to the
+  approver (`pair_approve` refuses a pinned id). **Grandfathering:** trust on
+  first use against a roster verified to the root; the whole rule is
+  `pin_store::first_use_rule`. **An in-memory book restores the R1 hole after a
+  restart**: wire a persistent one (`FabricClient::with_pin_book`,
+  `FrameAuthenticator::with_pins`, `FilePinStorage` or your own `PinStorage`).
+  **API (additive):** `AuthError::PinMismatch`, `AuthError::PinStore`,
+  `FabricError::DeviceIdPinned`, `FabricError::PinStore`, `RosterSource::pins`
+  (defaulted). **Behaviour change:** a device whose roster key changes under
+  the same id is now refused, where the authenticator used to pick up the new
+  key (`a_rotated_roster_key_is_picked_up...` is now
+  `a_changed_roster_key_is_refused_by_the_pin_...`); rotation needs the signed
+  record of a later stage. Needs Rust 1.89 for `FilePinStorage` (`File::try_lock`).
+
 ### Changed
 
 - **The v1 pairing format is switched off (S1 ruling 10, 2026-11-26).**

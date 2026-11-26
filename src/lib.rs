@@ -21,6 +21,7 @@ pub mod household;
 pub mod key_admission;
 pub mod pairing;
 pub mod payload;
+pub mod pin_store;
 pub mod proto;
 pub mod raw;
 pub mod roster;
@@ -76,6 +77,11 @@ pub use household::{
     TransitionAttestation,
 };
 pub use pairing::DeviceKeypair;
+// L1 (device lifecycle): receiver key pinning (`pin_store`'s docs).
+pub use pin_store::{
+    first_use_rule, FilePinStorage, MemoryPinStorage, PinBook, PinCheck, PinFiltered, PinMismatch,
+    PinState, PinStorage, PinStoreError, PinnedKeys,
+};
 // S1a: raw frames, the tag partition, and the strict-open error (`raw`'s docs).
 pub use raw::{RawFrame, StrictOpenError};
 // S1c: sender authentication inside the seal (`frame_sig`'s docs).
@@ -146,5 +152,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod l1_pinning;
 #[cfg(test)]
 mod xr6_regressions;

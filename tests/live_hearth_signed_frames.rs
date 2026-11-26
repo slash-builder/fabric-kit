@@ -958,3 +958,455 @@ async fn a_claim_relayed_with_an_existing_device_id_is_not_approved() {
         Some(w.a.identity.public_key_bytes())
     );
 }
+
+// ---------------------------------------------------------------------------
+// L1 receiver key pinning (S1 ruling 5), against the real hub.
+// ---------------------------------------------------------------------------
+
+mod l1 {
+    use super::*;
+    use async_trait::async_trait;
+    use fabric_kit::attestation::sign_attestation_v2;
+    use fabric_kit::sealing::{cross_sign_sealing_key, SealingKeypair};
+    use fabric_kit::transport::{ws_connect, TransportRx};
+    use fabric_kit::{FabricError, FilePinStorage, PinBook};
+    use message_kit::messages as v1;
+    use message_kit::{decode, encode, Body, Envelope, MAX_ENVELOPE_BYTES};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// What the hostile relay does to the roster replies the victim sees.
+    #[derive(Clone, Default)]
+    pub struct Hostility {
+        /// Remove `target`'s entry from every `RRoster`.
+        pub omit: Arc<AtomicBool>,
+        /// Replace `target`'s entry with this one (when set and `substitute` is on).
+        pub substitute: Arc<AtomicBool>,
+        pub replacement: Arc<std::sync::Mutex<Option<v1::RosterEntry>>>,
+        /// Rewrite `DPairClaim.new_device_id` to `target`.
+        pub rewrite_claim: Arc<AtomicBool>,
+    }
+
+    struct Relay {
+        inner: Box<dyn TransportRx>,
+        target: String,
+        h: Hostility,
+    }
+
+    #[async_trait]
+    impl TransportRx for Relay {
+        async fn recv(&mut self) -> Option<Result<Vec<u8>, FabricError>> {
+            let frame = match self.inner.recv().await? {
+                Ok(f) => f,
+                Err(e) => return Some(Err(e)),
+            };
+            let Ok(mut env) = decode(frame.as_slice(), MAX_ENVELOPE_BYTES) else {
+                return Some(Ok(frame));
+            };
+            let mut changed = false;
+            match env.body.as_mut() {
+                Some(Body::RRoster(r)) => {
+                    if self.h.omit.load(Ordering::SeqCst) {
+                        r.entries.retain(|e| e.device_id != self.target);
+                        changed = true;
+                    }
+                    if self.h.substitute.load(Ordering::SeqCst) {
+                        if let Some(rep) = self.h.replacement.lock().unwrap().clone() {
+                            for e in r.entries.iter_mut() {
+                                if e.device_id == self.target {
+                                    *e = rep.clone();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Body::DPairClaim(c)) if self.h.rewrite_claim.load(Ordering::SeqCst) => {
+                    c.new_device_id = self.target.clone();
+                    changed = true;
+                }
+                _ => {}
+            }
+            if changed {
+                let rewritten: Envelope = env;
+                return Some(Ok(encode(&rewritten).expect("encode").to_vec()));
+            }
+            Some(Ok(frame))
+        }
+    }
+
+    /// Connect `device_id` (signed) through the relay.
+    pub async fn via_relay(
+        token: &str,
+        device_id: &str,
+        account: &str,
+        kp: &DeviceKeypair,
+        target: &str,
+        h: &Hostility,
+    ) -> FabricClient {
+        let (tx, rx) = ws_connect(&hub_url()).await.expect("ws");
+        FabricClient::connect_signed_over(
+            tx,
+            Box::new(Relay {
+                inner: rx,
+                target: target.to_string(),
+                h: h.clone(),
+            }),
+            token,
+            device_id,
+            account,
+            kp,
+        )
+        .await
+        .expect("connects through the relay")
+    }
+
+    /// A roster entry for `target`'s id with the attacker's keys, attested
+    /// directly by the household authority root (device-0 in this harness): the
+    /// entry a hostile hub could serve once an approver had signed for it.
+    pub fn substitute_entry(
+        root_signer: &DeviceKeypair,
+        target: &str,
+        evil: &DeviceKeypair,
+    ) -> v1::RosterEntry {
+        let x = SealingKeypair::generate().public_key_bytes();
+        let ed = evil.public_key_bytes();
+        let at = now_ms();
+        let sig = sign_attestation_v2(root_signer, target, &ed, &x, at).expect("sign");
+        v1::RosterEntry {
+            device_id: target.to_string(),
+            ed25519_pubkey: ed.to_vec(),
+            x25519_pubkey: x.to_vec(),
+            sealing_binding_sig: cross_sign_sealing_key(evil, &x, at).to_vec(),
+            sealing_created_at_ms: at,
+            attestation: Some(v1::PairingAttestation {
+                version: 2,
+                approver_device_id: "device-0".into(),
+                approver_pubkey: root_signer.public_key_bytes().to_vec(),
+                signature: sig.to_vec(),
+                signed_at_ms: at,
+            }),
+        }
+    }
+
+    pub fn tmp_store(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "fk-live-pin-{tag}-{}-{:x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Authenticate one delivery on C's topic with C's content key.
+    async fn live(
+        au: &FrameAuthenticator,
+        w: &World,
+        d: Delivery,
+    ) -> Result<fabric_kit::AuthenticatedDelivery, AuthError> {
+        let topic = device_topic(&w.account, w.c.id());
+        au.authenticate(d, DeliveryOrigin::Live, &topic, &w.c.key)
+            .await
+    }
+
+    fn book(path: &std::path::Path, account: &str) -> Arc<PinBook> {
+        Arc::new(PinBook::open(account, Box::new(FilePinStorage::new(path))).expect("open pins"))
+    }
+
+    /// XREVIEW-7 R1-bis, the reviewer's omission relay (`xr8_...`), now
+    /// refused. Session 1: device-0 fetches the honest roster directly and its
+    /// persistent pin book records A. Session 2 (a new connection, the same
+    /// book file): the hub omits A from every roster device-0 sees and relays a
+    /// claim carrying A's id. `pair_approve` refuses with `DeviceIdPinned` and
+    /// signs nothing. The control (a fresh in-memory book, no persisted pins)
+    /// passes every local check and is stopped only by the honest real hub
+    /// (code 42), exactly as the reviewer found.
+    #[tokio::test]
+    async fn the_omission_relay_is_refused_by_an_approver_that_pinned_a() {
+        let _serial = serial_guard().await;
+        if !stack_available().await {
+            return;
+        }
+        let w = setup().await;
+        let device0_kp = DeviceKeypair::from_bytes(w.device0_seed);
+        let dir = tmp_store("approver");
+        let path = dir.join("pins.bin");
+
+        // Session 1: honest, direct. Pins every v2 device the roster serves.
+        {
+            let d0 = FabricClient::connect_signed(
+                &hub_url(),
+                "dev-token",
+                "device-0",
+                &w.account,
+                &device0_kp,
+            )
+            .await
+            .expect("device-0 connects")
+            .with_pin_book(book(&path, &w.account))
+            .unwrap();
+            let r = d0
+                .fetch_roster(&[], &w.authority_root)
+                .await
+                .expect("whole roster");
+            assert!(r.entries.contains_key(w.a.id()), "A is in the roster");
+            assert!(d0.pins().is_pinned(w.a.id()), "and is now pinned");
+        }
+
+        let h = Hostility::default();
+        h.omit.store(true, Ordering::SeqCst);
+        h.rewrite_claim.store(true, Ordering::SeqCst);
+
+        // One pair session for both halves (the hub allows three open at once
+        // per account and a refused approval leaves the session open).
+        let relayed = via_relay(
+            "dev-token",
+            "device-0",
+            &w.account,
+            &device0_kp,
+            w.a.id(),
+            &h,
+        )
+        .await;
+        let (initiated, waiter) = relayed.pair_initiate("l1 omission").await.expect("init");
+        let evil = DeviceKeypair::generate();
+        let (_a, pending) =
+            FabricClient::pair_claim(&hub_url(), &initiated.pair_session_id, &evil, "evil tablet")
+                .await
+                .expect("claim");
+        let notice = waiter.wait(Duration::from_secs(5)).await.expect("notice");
+        assert_eq!(
+            notice.new_device_id,
+            w.a.id(),
+            "the relay put A's id on the claim"
+        );
+
+        // Control: no persisted pins (the default in-memory book). The omission
+        // gets past every local check; only the honest real hub refuses (the
+        // reviewer's result: code 42, "approval signature did not verify").
+        let res = relayed
+            .pair_approve(&initiated.pair_session_id, &device0_kp, &notice)
+            .await;
+        match res {
+            Err(FabricError::Hub { .. }) => {}
+            other => panic!(
+                "control: expected the real hub to be the only refusal, got {:?}",
+                other.map(|_| "approved")
+            ),
+        }
+
+        // With the persisted pins: the same session, now refused locally,
+        // typed, and nothing is sent.
+        let relayed = relayed.with_pin_book(book(&path, &w.account)).unwrap();
+        let res = relayed
+            .pair_approve(&initiated.pair_session_id, &device0_kp, &notice)
+            .await;
+        match res {
+            Err(FabricError::DeviceIdPinned { device_id }) => assert_eq!(device_id, w.a.id()),
+            other => panic!(
+                "expected DeviceIdPinned, got {:?}",
+                other.map(|_| "approved")
+            ),
+        }
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(1500),
+            pending.wait_for_result(Duration::from_secs(1)),
+        )
+        .await;
+        assert!(
+            !matches!(outcome, Ok(Ok(PairOutcome::Approved(_)))),
+            "the attacker's device must not be approved"
+        );
+        let fetched =
+            w.c.client
+                .fetch_roster(&[w.a.id().to_string()], &w.authority_root)
+                .await
+                .expect("roster");
+        assert_eq!(
+            fetched.entries.get(w.a.id()).map(|e| e.ed25519_pubkey),
+            Some(w.a.identity.public_key_bytes()),
+            "A's roster entry is still A's"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The receiver side, live. C pins A over a real session; a relay between C
+    /// and the hub then serves an entry for A's id with the attacker's keys,
+    /// **root-attested and so fully valid** (it verifies against the real
+    /// household root: that is what a hub holding an approver's signature
+    /// for the attacker's device would serve). The attacker's validly signed
+    /// frame is refused as a pin mismatch, also in a NEW process that
+    /// reloads the pin file. Controls: a receiver with no pins accepts the
+    /// attacker (the stated first-use residual), and A's own frames work again
+    /// once the hub serves A's real entry.
+    #[tokio::test]
+    async fn a_receiver_that_pinned_a_refuses_a_root_attested_substitute() {
+        let _serial = serial_guard().await;
+        if !stack_available().await {
+            return;
+        }
+        let w = setup().await;
+        let device0_kp = DeviceKeypair::from_bytes(w.device0_seed);
+        let c_kp_seed_source = &w.c;
+        let _ = c_kp_seed_source;
+        let evil = DeviceKeypair::generate();
+        let dir = tmp_store("receiver");
+        let path = dir.join("pins.bin");
+        let topic_c = device_topic(&w.account, w.c.id());
+
+        // The relay-connected C needs C's own identity key (a PoP-signed Hello).
+        let c_identity = DeviceKeypair::from_bytes(w.c.identity.to_bytes());
+        let h = Hostility::default();
+        *h.replacement.lock().unwrap() = Some(substitute_entry(&device0_kp, w.a.id(), &evil));
+
+        let attack_frame = |now: i64| Delivery {
+            topic: topic_c.clone(),
+            message_id: "m".into(),
+            sender_device_id: w.a.id().to_string(),
+            sender_account_id: w.account.clone(),
+            server_time_ms: now,
+            payload: encode_signed_frame(
+                &w.c.key,
+                w.key_id,
+                &topic_c,
+                &FrameSigner::new(w.a.id(), &evil, now),
+                Some(SVC),
+                BODY,
+            )
+            .unwrap(),
+            payload_type: Some(SENTINEL.into()),
+        };
+        // The honest frame for the same receiver, A's real key.
+        let honest_frame = |now: i64| Delivery {
+            topic: topic_c.clone(),
+            message_id: "m".into(),
+            sender_device_id: w.a.id().to_string(),
+            sender_account_id: w.account.clone(),
+            server_time_ms: now,
+            payload: encode_signed_frame(
+                &w.c.key,
+                w.key_id,
+                &topic_c,
+                &FrameSigner::new(w.a.id(), &w.a.identity, now),
+                Some(SVC),
+                BODY,
+            )
+            .unwrap(),
+            payload_type: Some(SENTINEL.into()),
+        };
+
+        // Phase 1: honest. C (a real session through the pass-through relay)
+        // authenticates an honest A frame, which pins A in the file.
+        let client = Arc::new(
+            via_relay(
+                &w.c.creds.bearer_token,
+                w.c.id(),
+                &w.account,
+                &c_identity,
+                w.a.id(),
+                &h,
+            )
+            .await,
+        );
+        let pins = book(&path, &w.account);
+        let au = FrameAuthenticator::new(
+            w.account.clone(),
+            w.c.id().to_string(),
+            Box::new(ClientRoster::new(client.clone(), w.authority_root)),
+        )
+        .with_pins(pins.clone())
+        .unwrap();
+        let ok = live(&au, &w, honest_frame(now_ms()))
+            .await
+            .expect("honest A");
+        assert_eq!(ok.sender_public_key, w.a.identity.public_key_bytes());
+        assert!(pins.is_pinned(w.a.id()));
+        assert!(pins.is_pinned(w.b.id()), "every verified entry is pinned");
+        drop(au);
+        drop(client);
+
+        // Phase 2: a NEW process (reload the file, a new session) whose hub now
+        // serves the attacker's root-attested entry for A.
+        h.substitute.store(true, Ordering::SeqCst);
+        let client = Arc::new(
+            via_relay(
+                &w.c.creds.bearer_token,
+                w.c.id(),
+                &w.account,
+                &c_identity,
+                w.a.id(),
+                &h,
+            )
+            .await,
+        );
+        let pins = book(&path, &w.account);
+        let au = FrameAuthenticator::new(
+            w.account.clone(),
+            w.c.id().to_string(),
+            Box::new(ClientRoster::new(client.clone(), w.authority_root)),
+        )
+        .with_pins(pins.clone())
+        .unwrap();
+        match live(&au, &w, attack_frame(now_ms())).await {
+            Err(AuthError::PinMismatch { sender_device_id }) => {
+                assert_eq!(sender_device_id, w.a.id())
+            }
+            other => panic!("expected PinMismatch, got {other:?}"),
+        }
+        let events = pins.mismatches();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].offered_ed25519, evil.public_key_bytes());
+        assert_eq!(events[0].pinned.ed25519, w.a.identity.public_key_bytes());
+        // A's own frames are refused while the hub serves the substitute...
+        assert!(matches!(
+            live(&au, &w, honest_frame(now_ms())).await,
+            Err(AuthError::PinMismatch { .. })
+        ));
+        // ...a sibling that was not tampered with still authenticates.
+        {
+            let now = now_ms();
+            let d = Delivery {
+                topic: topic_c.clone(),
+                message_id: "m".into(),
+                sender_device_id: w.b.id().to_string(),
+                sender_account_id: w.account.clone(),
+                server_time_ms: now,
+                payload: encode_signed_frame(
+                    &w.c.key,
+                    w.key_id,
+                    &topic_c,
+                    &FrameSigner::new(w.b.id(), &w.b.identity, now),
+                    Some(SVC),
+                    BODY,
+                )
+                .unwrap(),
+                payload_type: Some(SENTINEL.into()),
+            };
+            live(&au, &w, d).await.expect("B is unaffected");
+        }
+
+        // Control: a receiver with NO pins (cold start) accepts the attacker.
+        // The substituted entry is valid against the real root, so it is the pin
+        // alone that stops it.
+        let cold = FrameAuthenticator::new(
+            w.account.clone(),
+            w.c.id().to_string(),
+            Box::new(ClientRoster::new(client.clone(), w.authority_root)),
+        )
+        .with_pins(Arc::new(PinBook::in_memory(w.account.clone())))
+        .unwrap();
+        let cold_ok = live(&cold, &w, attack_frame(now_ms())).await;
+        assert!(
+            cold_ok.is_ok(),
+            "control: with no pins the substitute is trusted on first use: {cold_ok:?}"
+        );
+
+        // Recovery: the hub stops substituting, A's real entry is served again.
+        h.substitute.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1100)).await; // past the refetch floor
+        live(&au, &w, honest_frame(now_ms()))
+            .await
+            .expect("A's pinned key works again");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
