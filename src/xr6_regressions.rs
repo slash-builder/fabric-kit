@@ -24,10 +24,10 @@ use crate::roster::{verify_roster, RosterFetch, VerifiedRosterEntry};
 use crate::sealing::{self, SymmetricKey};
 use crate::transport::{TransportRx, TransportTx};
 
-const ACCT: &str = "acct-1";
-const OWN: &str = "dev-c";
-const T0: i64 = 1_700_000_000_000;
-const KEY_ID: [u8; 16] = [0x22; 16];
+pub(crate) const ACCT: &str = "acct-1";
+pub(crate) const OWN: &str = "dev-c";
+pub(crate) const T0: i64 = 1_700_000_000_000;
+pub(crate) const KEY_ID: [u8; 16] = [0x22; 16];
 
 struct Roster {
     keys: Mutex<HashMap<String, [u8; 32]>>,
@@ -102,11 +102,11 @@ fn authn(r: Arc<Roster>, clock: Arc<AtomicI64>, cfg: AuthConfig) -> FrameAuthent
         .with_clock(move || clock.load(Ordering::SeqCst))
 }
 
-fn own_topic() -> String {
+pub(crate) fn own_topic() -> String {
     format!("account/{ACCT}/device/{OWN}")
 }
 
-fn delivery(frame: Vec<u8>, sender: &str, server_time_ms: i64) -> Delivery {
+pub(crate) fn delivery(frame: Vec<u8>, sender: &str, server_time_ms: i64) -> Delivery {
     Delivery {
         topic: own_topic(),
         message_id: "m".into(),
@@ -118,7 +118,7 @@ fn delivery(frame: Vec<u8>, sender: &str, server_time_ms: i64) -> Delivery {
     }
 }
 
-fn signed(key: &SymmetricKey, kp: &DeviceKeypair, sender: &str, at: i64) -> Vec<u8> {
+pub(crate) fn signed(key: &SymmetricKey, kp: &DeviceKeypair, sender: &str, at: i64) -> Vec<u8> {
     encode_signed_frame(
         key,
         KEY_ID,
@@ -575,13 +575,13 @@ impl TransportRx for Rx {
 
 /// A mock hub that completes the handshake and records every frame the client
 /// sends, so a test can say what did and did not go out.
-async fn recording_hub() -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
+pub(crate) async fn recording_hub() -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
     recording_hub_with(HubRoster::Empty).await
 }
 
 /// How the mock hub answers `TRoster`.
 #[derive(Clone)]
-enum HubRoster {
+pub(crate) enum HubRoster {
     /// A roster with no entry for what is asked.
     Empty,
     /// A roster that serves an entry for each of these ids when asked.
@@ -590,7 +590,9 @@ enum HubRoster {
     Fails,
 }
 
-async fn recording_hub_with(roster_mode: HubRoster) -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
+pub(crate) async fn recording_hub_with(
+    roster_mode: HubRoster,
+) -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
     let (c_tx, mut hub_rx) = mpsc::channel::<Vec<u8>>(32);
     let (hub_tx, c_rx) = mpsc::channel::<Vec<u8>>(32);
     let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
@@ -652,7 +654,7 @@ async fn recording_hub_with(roster_mode: HubRoster) -> (FabricClient, Arc<Mutex<
 }
 
 /// The `TPairApprove` signatures the hub saw.
-fn approvals_seen(seen: &Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<Vec<u8>> {
+pub(crate) fn approvals_seen(seen: &Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<Vec<u8>> {
     seen.lock()
         .unwrap()
         .iter()
@@ -1056,7 +1058,7 @@ async fn xr7_r3_a_failing_roster_fetch_is_shared_by_the_waiters() {
 
 /// A v2 claim by an attacker-held device, carrying `new_device_id` as relayed
 /// by the hub (the reviewer's builder).
-fn v2_notice(new_device_id: &str) -> PairClaimNotice {
+pub(crate) fn v2_notice(new_device_id: &str) -> PairClaimNotice {
     use crate::client::PairClaimSealing;
     let evil = DeviceKeypair::generate();
     let x = sealing::SealingKeypair::generate().public_key_bytes();

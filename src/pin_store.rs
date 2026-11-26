@@ -1,0 +1,1703 @@
+//! Receiver key pinning (device-lifecycle stage L1, S1 ruling 5): every
+//! device id is pinned to the first keys this device verified for it, and a
+//! different key for a pinned id is refused.
+//!
+//! ## Why this exists
+//!
+//! The hub is a directory, not an authority. Against a hostile hub the
+//! verified roster (§5.4.5) proves that every entry *served* is vouched for by
+//! a chain to the household authority root; it cannot prove that nothing was
+//! *left out*. XREVIEW-7 (second verification) showed the consequence: a hub
+//! that omits an existing device `A` from the roster an approver sees gets the
+//! approver to sign a genuine v2 attestation binding `A`'s id to an attacker's
+//! keys (R1), then serves only that entry, and every receiver accepts the
+//! attacker as `A`. Pinning closes this for every device that has seen `A`
+//! honestly even once: the receiver remembers `A`'s keys, so a later entry for
+//! `A` with other keys is refused no matter what the hub omits or serves.
+//!
+//! ## What is pinned
+//!
+//! Per device id (and per account; a store belongs to one account):
+//! the **identity key** (Ed25519), the **sealing key** (X25519), a **sequence
+//! number** and the time the pin was first made. The sequence number is `0`
+//! for every pin made in L1. It is reserved for the signed key-change record
+//! of a later stage (L2 and after), where a higher sequence will be allowed to
+//! replace a pin; nothing in L1 ever raises it.
+//!
+//! ## When a pin is recorded: the grandfathering rule (one place to change)
+//!
+//! [`first_use_rule`] is the single function that decides whether a roster
+//! entry may become a pin. The rule is **trust on first use against a roster
+//! verified to the root**:
+//!
+//! 1. The entry came out of [`crate::roster`]'s `verify_roster` against the
+//!    household authority root this device holds (every §5.4.5 step: the
+//!    root or a verified transition to it, the approver chain, the duplicate
+//!    device-id denial, the sealing binding). [`crate::VerifiedRosterEntry`]
+//!    is only produced there, and every fetch path in this crate pins from
+//!    that output and nothing else.
+//! 2. The entry carries a **verified v2 sealing key** (`sealing.is_some()`),
+//!    the same filter as a frame sender or a wrap target. A v1-attested entry
+//!    does not bind the device id, so it is never pinned (and never a sender).
+//! 3. The device id has **no pin yet** in the merged view of the in-memory
+//!    state and the store.
+//!
+//! This is also how existing devices are grandfathered at upgrade: there is no
+//! migration. The first verified roster a device fetches after upgrading pins
+//! every v2 entry it serves. **A substitution made before the upgrade is
+//! therefore pinned as if genuine.** That is the accepted residual of the
+//! design's decision 5 (low risk while the hub is Lockamy-operated and honest);
+//! to change the policy (for example to require the entry to be attested by
+//! the root directly, the later `require_root_enrol` of stage L5), edit
+//! [`first_use_rule`] and nothing else.
+//!
+//! A pin is written on **every** verified fetch for every qualifying id, not
+//! only for the sender of a frame: [`crate::FabricClient::fetch_roster`], the
+//! frame authenticator's refresh and fetch-before-wrap all go through
+//! [`PinBook::filter_roster`]. A receiver that saw `A` once while the hub was
+//! honest is protected even if `A` never sent it a frame.
+//!
+//! ## What a pin does: it only narrows trust
+//!
+//! A roster entry is acceptable only when it **agrees with the pin**: same
+//! identity key, and (when the entry carries a sealing key) the same sealing
+//! key. A pin never admits an entry the verified roster does not serve, and
+//! it never revives a device the roster dropped. The same filter is applied
+//! to frame senders ([`crate::FrameAuthenticator`]), to wrap and seal targets
+//! ([`crate::FabricClient::seal_to_devices`]), to the entries
+//! [`crate::FabricClient::fetch_roster`] returns (so a content-key grantor
+//! lookup sees only agreeing entries), and to the approver
+//! ([`crate::FabricClient::pair_approve`] refuses a new device whose id is
+//! already pinned).
+//!
+//! **Absence is not removal.** A pinned device that is missing from a later
+//! roster stays pinned. L1 has no removal: removing a device needs a signed
+//! record (L2 and later), which does not exist yet.
+//!
+//! On a mismatch the entry is refused, the event is logged once per
+//! `(device id, offered keys)` (never per frame), and it is surfaced as a
+//! typed [`PinMismatch`] ([`PinBook::mismatches`]) and, on the receive path, as
+//! [`crate::AuthError::PinMismatch`] naming the device id. There is **no
+//! rotation in L1**: a pin is never replaced. Frames from the pinned key stay
+//! refused for as long as the hub keeps serving a different key (a denial of
+//! service a hub can already cause by omitting the device). An id whose merged
+//! state is [`PinState::Conflicted`] (two stores recorded different keys on
+//! first use) is refused outright.
+//!
+//! ## Storage
+//!
+//! This SDK has no storage abstraction: every other piece of device state
+//! (`DeviceKeypair`, `SealingKeypair`, the household root) is exposed as bytes
+//! and "key storage is the caller's job" (`pairing.rs`, `household.rs`). So
+//! the pin store follows the same split with one small trait,
+//! [`PinStorage`]: `load` the whole blob, and `update` it read-modify-write
+//! under whatever exclusion the backend has. Courier (keychain or its own
+//! database) and the gateway (its state directory) implement it themselves;
+//! the SDK ships two implementations:
+//!
+//! - [`FilePinStorage`]: one file, written atomically (temp file in the same
+//!   directory, `fsync`, rename, directory `fsync`), mode `0600` on Unix, and
+//!   serialised across processes by an OS advisory lock on a sibling
+//!   `<file>.lock`. This needs a toolchain with `File::try_lock` (Rust 1.89).
+//!   On a filesystem that cannot take the lock the update fails (an `Io`
+//!   error, so the caller refuses); it never proceeds unlocked.
+//! - [`MemoryPinStorage`]: for tests and for a node that explicitly accepts
+//!   losing its pins on restart. **An in-memory store restores the R1 hole
+//!   after every restart**: a fresh process has no pins and trusts on first
+//!   use again. A device that is meant to be protected must use a persistent
+//!   store. [`crate::FrameAuthenticator::new`] and [`crate::FabricClient`]
+//!   default to an in-memory book, so that pinning is on within a process
+//!   even when the application has not wired storage; an application that
+//!   wants it across restarts must call [`crate::FabricClient::with_pin_book`]
+//!   and [`crate::FrameAuthenticator::with_pins`] (or share one book through
+//!   [`crate::ClientRoster`]).
+//!
+//! ### File format, version 1
+//!
+//! ```text
+//! "QRPINSTO"            8 bytes, magic
+//! format                u8, 1
+//! len16 account_id      the account this store belongs to
+//! count                 be32
+//! count x record, sorted by device id, no duplicates:
+//!     len16 device_id
+//!     state             u8: 1 Pinned, 2 Conflicted
+//!     Pinned:     ed25519 (32) x25519 (32) seq be32 first_seen_ms be64
+//!     Conflicted: ed25519 x25519 (64) ed25519 x25519 (64) first_seen_ms be64
+//! sha256 of every byte above (32)
+//! ```
+//!
+//! A reader refuses (fails closed, [`PinStoreError`]) a store with a wrong
+//! magic, an unknown format or state byte, a bad checksum, truncation, trailing
+//! bytes, duplicate ids, or another account's id. A newer format is never read
+//! as an older one. The contents are public keys, so the file is not secret;
+//! the checksum is there to turn bit rot and a truncated write into an error
+//! instead of a silently wrong pin, not to defend against a writer (an
+//! attacker who can write this file can already read the identity seed).
+//!
+//! ## Restarts, corruption, several processes
+//!
+//! - **Restart.** [`PinBook::open`] loads the store first. A missing store is a
+//!   first run (empty). A store that cannot be read or does not parse is an
+//!   **error**, never an empty book: a caller that cannot open its book cannot
+//!   build an authenticator over it, so it refuses every sender. Nothing is
+//!   rebuilt automatically, because starting over would restore the R1 hole.
+//!   [`PinBook::reset_trust`] is the explicit user action that does it.
+//! - **A store that cannot be written** fails closed: a first sight of a device
+//!   that cannot be recorded is refused ([`PinStoreError`], surfaced as
+//!   [`crate::AuthError::PinStore`] or [`crate::FabricError::PinStore`]); a
+//!   device already pinned keeps working.
+//! - **Two processes** (an app and its provider on one device) share one store.
+//!   Before a pin is decided on, and after any mismatch, the process takes the
+//!   storage's exclusion, loads the stored state, **merges** it with its own
+//!   and writes the union. Merging is a commutative, idempotent maximum, so a
+//!   lost race only delays: the second process finds the first one's pin and
+//!   refuses a different key. If two stores *did* record different keys for one
+//!   id (a backend without exclusion, or two files merged by hand) the merge
+//!   makes the id [`PinState::Conflicted`], which is refused until the user
+//!   resets trust.
+//!
+//! ## What pinning does not close
+//!
+//! - **A first-use attack.** A device that has never verified an honest entry
+//!   for `A` pins whatever a hostile hub serves first (cold start, reinstall,
+//!   a newly paired device, an in-memory store after a restart, or a
+//!   substitution made before the upgrade).
+//! - **A stale roster.** Pinning refuses a *different* key; it cannot make a
+//!   hub deliver news. A hub that serves an old roster is not detected.
+//! - **Omission** is still denial of service for the omitted device.
+//! - **A v1-attested device is not pinned** (it is not a sender or a wrap
+//!   target either); the approver's persisted known-id set therefore covers v2
+//!   devices only.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::roster::VerifiedRosterEntry;
+
+/// The on-disk format version this build reads and writes.
+pub const PIN_STORE_FORMAT_VERSION: u8 = 1;
+
+const MAGIC: &[u8; 8] = b"QRPINSTO";
+const STATE_PINNED: u8 = 1;
+const STATE_CONFLICTED: u8 = 2;
+
+/// Upper bound on pinned ids in one store. A roster verified to the root can
+/// only name devices an approver attested, so this is generous; it exists so a
+/// damaged or hostile store cannot make a reader allocate without bound.
+pub const MAX_PINNED_DEVICES: usize = 10_000;
+
+/// How many distinct mismatch events are remembered for [`PinBook::mismatches`].
+const MAX_EVENTS: usize = 256;
+
+/// How long [`FilePinStorage`] waits for another process's lock.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Why the pin store could not be used. Every variant means "refuse"; none of
+/// them is ever treated as "no pins".
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PinStoreError {
+    /// Reading or writing the backing storage failed.
+    #[error("pin store I/O: {0}")]
+    Io(String),
+    /// The stored bytes do not parse, are truncated, or fail their checksum.
+    #[error("pin store is corrupt: {0}")]
+    Corrupt(String),
+    /// The store was written by a newer format than this build reads.
+    #[error("pin store format {found} is not supported (this build reads format {supported})")]
+    UnsupportedFormat { found: u8, supported: u8 },
+    /// The store belongs to a different account.
+    #[error("pin store belongs to account {stored:?}, not {expected:?}")]
+    WrongAccount { stored: String, expected: String },
+    /// Another process held the store's lock for longer than the timeout.
+    #[error("pin store is locked by another process")]
+    LockTimeout,
+    /// More than [`MAX_PINNED_DEVICES`] ids.
+    #[error("pin store would hold more than {MAX_PINNED_DEVICES} devices")]
+    TooManyDevices,
+    /// An in-process lock was poisoned by a panic.
+    #[error("pin store lock poisoned")]
+    Poisoned,
+}
+
+/// The keys a device id is pinned to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PinnedKeys {
+    pub ed25519: [u8; 32],
+    pub x25519: [u8; 32],
+}
+
+impl PinnedKeys {
+    /// The fingerprint a person can compare (`fingerprint::device_fingerprint`).
+    pub fn fingerprint(&self) -> String {
+        crate::fingerprint::device_fingerprint(&self.ed25519, &self.x25519)
+    }
+}
+
+/// What this device remembers about one device id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PinState {
+    /// Pinned to one set of keys. `seq` is `0` in L1 (see the module docs).
+    Pinned {
+        keys: PinnedKeys,
+        seq: u32,
+        first_seen_ms: i64,
+    },
+    /// Two different key sets were recorded for the same id and sequence (two
+    /// stores merged). Refused until trust is reset. The two are kept in a
+    /// fixed order so merging stays commutative.
+    Conflicted {
+        keys: [PinnedKeys; 2],
+        first_seen_ms: i64,
+    },
+}
+
+/// A roster entry that disagreed with its pin and was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinMismatch {
+    pub device_id: String,
+    /// What this device pinned (for a conflicted id, the first of the two).
+    pub pinned: PinnedKeys,
+    /// True when the id is [`PinState::Conflicted`] rather than pinned.
+    pub conflicted: bool,
+    /// The identity key the roster served.
+    pub offered_ed25519: [u8; 32],
+    /// The sealing key the roster served, when the entry had one.
+    pub offered_x25519: Option<[u8; 32]>,
+    /// When the mismatch was first seen (this device's clock, unix ms).
+    pub seen_at_ms: i64,
+}
+
+impl PinMismatch {
+    /// A short sentence an app can show, naming the id and both fingerprints.
+    pub fn describe(&self) -> String {
+        let pinned = self.pinned.fingerprint();
+        let offered = match self.offered_x25519 {
+            Some(x) => crate::fingerprint::device_fingerprint(&self.offered_ed25519, &x),
+            None => crate::fingerprint::identity_only_fingerprint(&self.offered_ed25519),
+        };
+        if self.conflicted {
+            format!(
+                "device {} has conflicting pinned keys on this device (first {pinned}); \
+                 the hub served {offered}",
+                self.device_id
+            )
+        } else {
+            format!(
+                "the hub served a different key for device {} (pinned {pinned}, served {offered})",
+                self.device_id
+            )
+        }
+    }
+}
+
+/// How a key relates to the pin for its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinCheck {
+    /// No pin for this id.
+    Unpinned,
+    /// The key agrees with the pin.
+    Match,
+    /// The key differs from the pin (or the id is conflicted).
+    Mismatch,
+}
+
+/// The result of [`PinBook::filter_roster`].
+#[derive(Debug)]
+pub struct PinFiltered {
+    /// The entries that agree with their pins (or have none, and were just
+    /// pinned or are not pinnable). Everything else was removed.
+    pub entries: HashMap<String, VerifiedRosterEntry>,
+    /// The entries removed because they disagreed with a pin.
+    pub refused: Vec<PinMismatch>,
+}
+
+// ---------------------------------------------------------------------------
+// The grandfathering rule.
+// ---------------------------------------------------------------------------
+
+/// **The** place that decides whether a roster entry may become a pin. See the
+/// module docs ("When a pin is recorded"). Precondition (not checkable here):
+/// `entry` came from a roster verified against the household authority root.
+///
+/// Today: trust on first use, for an entry with a verified v2 sealing key.
+/// Change the policy here and nowhere else.
+pub fn first_use_rule(entry: &VerifiedRosterEntry) -> Option<PinnedKeys> {
+    let sealing = entry.sealing?;
+    Some(PinnedKeys {
+        ed25519: entry.ed25519_pubkey,
+        x25519: sealing.x25519_pubkey,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Merge (a join semilattice per id).
+// ---------------------------------------------------------------------------
+
+fn first_seen(s: &PinState) -> i64 {
+    match s {
+        PinState::Pinned { first_seen_ms, .. } | PinState::Conflicted { first_seen_ms, .. } => {
+            *first_seen_ms
+        }
+    }
+}
+
+/// The join of two states for one id. Commutative, associative in effect and
+/// idempotent, so applying stores in any order, any number of times, gives
+/// the same answer. `Conflicted` outranks `Pinned`; a higher `seq` outranks a
+/// lower one; the same `seq` with different keys becomes `Conflicted`.
+pub(crate) fn merge_state(a: &PinState, b: &PinState) -> PinState {
+    use PinState::*;
+    let first = first_seen(a).min(first_seen(b));
+    match (a, b) {
+        (
+            Pinned {
+                keys: k1, seq: s1, ..
+            },
+            Pinned {
+                keys: k2, seq: s2, ..
+            },
+        ) => {
+            if k1 == k2 {
+                Pinned {
+                    keys: *k1,
+                    seq: (*s1).max(*s2),
+                    first_seen_ms: first,
+                }
+            } else if s1 > s2 {
+                Pinned {
+                    keys: *k1,
+                    seq: *s1,
+                    first_seen_ms: first,
+                }
+            } else if s2 > s1 {
+                Pinned {
+                    keys: *k2,
+                    seq: *s2,
+                    first_seen_ms: first,
+                }
+            } else {
+                let mut keys = [*k1, *k2];
+                keys.sort();
+                Conflicted {
+                    keys,
+                    first_seen_ms: first,
+                }
+            }
+        }
+        (Conflicted { keys, .. }, Pinned { .. }) | (Pinned { .. }, Conflicted { keys, .. }) => {
+            Conflicted {
+                keys: *keys,
+                first_seen_ms: first,
+            }
+        }
+        (Conflicted { keys: k1, .. }, Conflicted { keys: k2, .. }) => Conflicted {
+            keys: *k1.min(k2),
+            first_seen_ms: first,
+        },
+    }
+}
+
+fn merge_into(base: &mut BTreeMap<String, PinState>, other: BTreeMap<String, PinState>) {
+    for (id, theirs) in other {
+        match base.get(&id) {
+            Some(mine) => {
+                let joined = merge_state(mine, &theirs);
+                base.insert(id, joined);
+            }
+            None => {
+                base.insert(id, theirs);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding.
+// ---------------------------------------------------------------------------
+
+fn corrupt(why: impl Into<String>) -> PinStoreError {
+    PinStoreError::Corrupt(why.into())
+}
+
+pub(crate) fn encode(
+    account_id: &str,
+    pins: &BTreeMap<String, PinState>,
+) -> Result<Vec<u8>, PinStoreError> {
+    let mut out = Vec::with_capacity(64 + pins.len() * 128);
+    out.extend_from_slice(MAGIC);
+    out.push(PIN_STORE_FORMAT_VERSION);
+    put_str(&mut out, account_id)?;
+    out.extend_from_slice(&(pins.len() as u32).to_be_bytes());
+    for (id, state) in pins {
+        put_str(&mut out, id)?;
+        match state {
+            PinState::Pinned {
+                keys,
+                seq,
+                first_seen_ms,
+            } => {
+                out.push(STATE_PINNED);
+                out.extend_from_slice(&keys.ed25519);
+                out.extend_from_slice(&keys.x25519);
+                out.extend_from_slice(&seq.to_be_bytes());
+                out.extend_from_slice(&first_seen_ms.to_be_bytes());
+            }
+            PinState::Conflicted {
+                keys,
+                first_seen_ms,
+            } => {
+                out.push(STATE_CONFLICTED);
+                for k in keys {
+                    out.extend_from_slice(&k.ed25519);
+                    out.extend_from_slice(&k.x25519);
+                }
+                out.extend_from_slice(&first_seen_ms.to_be_bytes());
+            }
+        }
+    }
+    let digest = Sha256::digest(&out);
+    out.extend_from_slice(&digest);
+    Ok(out)
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), PinStoreError> {
+    let len = u16::try_from(s.len()).map_err(|_| corrupt("identifier longer than 65535 bytes"))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], PinStoreError> {
+        let end = self
+            .at
+            .checked_add(n)
+            .filter(|e| *e <= self.buf.len())
+            .ok_or_else(|| corrupt("truncated"))?;
+        let s = &self.buf[self.at..end];
+        self.at = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, PinStoreError> {
+        Ok(self.take(1)?[0])
+    }
+    fn arr<const N: usize>(&mut self) -> Result<[u8; N], PinStoreError> {
+        Ok(self.take(N)?.try_into().expect("take(N) returns N bytes"))
+    }
+    fn str(&mut self) -> Result<String, PinStoreError> {
+        let len = u16::from_be_bytes(self.arr::<2>()?) as usize;
+        String::from_utf8(self.take(len)?.to_vec()).map_err(|_| corrupt("identifier is not UTF-8"))
+    }
+    fn keys(&mut self) -> Result<PinnedKeys, PinStoreError> {
+        Ok(PinnedKeys {
+            ed25519: self.arr()?,
+            x25519: self.arr()?,
+        })
+    }
+}
+
+fn decode(bytes: &[u8]) -> Result<(String, BTreeMap<String, PinState>), PinStoreError> {
+    // Magic and version first, so a newer format is reported as such rather
+    // than as a checksum failure.
+    if bytes.len() < MAGIC.len() + 1 || &bytes[..MAGIC.len()] != MAGIC {
+        return Err(corrupt("not a pin store (bad magic)"));
+    }
+    let version = bytes[MAGIC.len()];
+    if version != PIN_STORE_FORMAT_VERSION {
+        return Err(PinStoreError::UnsupportedFormat {
+            found: version,
+            supported: PIN_STORE_FORMAT_VERSION,
+        });
+    }
+    if bytes.len() < MAGIC.len() + 1 + 32 {
+        return Err(corrupt("truncated"));
+    }
+    let (body, checksum) = bytes.split_at(bytes.len() - 32);
+    if Sha256::digest(body).as_slice() != checksum {
+        return Err(corrupt("checksum mismatch (truncated or damaged)"));
+    }
+    let mut r = Reader {
+        buf: body,
+        at: MAGIC.len() + 1,
+    };
+    let account = r.str()?;
+    let count = u32::from_be_bytes(r.arr::<4>()?) as usize;
+    if count > MAX_PINNED_DEVICES {
+        return Err(corrupt("device count exceeds the limit"));
+    }
+    let mut pins = BTreeMap::new();
+    for _ in 0..count {
+        let id = r.str()?;
+        let state = match r.u8()? {
+            STATE_PINNED => PinState::Pinned {
+                keys: r.keys()?,
+                seq: u32::from_be_bytes(r.arr::<4>()?),
+                first_seen_ms: i64::from_be_bytes(r.arr::<8>()?),
+            },
+            STATE_CONFLICTED => PinState::Conflicted {
+                keys: [r.keys()?, r.keys()?],
+                first_seen_ms: i64::from_be_bytes(r.arr::<8>()?),
+            },
+            other => return Err(corrupt(format!("unknown state byte {other}"))),
+        };
+        if pins.insert(id, state).is_some() {
+            return Err(corrupt("duplicate device id"));
+        }
+    }
+    if r.at != body.len() {
+        return Err(corrupt("trailing bytes"));
+    }
+    Ok((account, pins))
+}
+
+// ---------------------------------------------------------------------------
+// Storage.
+// ---------------------------------------------------------------------------
+
+/// Where the pin store's bytes live. Implement this to keep pins in a
+/// keychain, a database or a state directory; the SDK owns the format, the
+/// merge and the policy, the backend owns durability and exclusion.
+///
+/// Both methods are synchronous and are called with the book's in-process lock
+/// held, so they should return quickly.
+pub trait PinStorage: Send + Sync {
+    /// The stored bytes, or `Ok(None)` if nothing was ever written (a first
+    /// run). An unreadable store is an `Err`, never `Ok(None)`.
+    fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError>;
+
+    /// Read-modify-write. Take whatever exclusion the backend has (an OS lock
+    /// for a file, a transaction for a database), read the current bytes,
+    /// call `f` with them, and if `f` returns `Some(bytes)` replace the stored
+    /// bytes with them **atomically** (a reader sees the old bytes or the new
+    /// ones, never a mix). `f` may be called at most once. A failure to write
+    /// must be an `Err`: the caller treats it as "not recorded" and refuses.
+    fn update(
+        &self,
+        f: &mut dyn FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, PinStoreError>,
+    ) -> Result<(), PinStoreError>;
+}
+
+/// A pin store held in memory. Cloning shares the same store (so a test can
+/// model two processes on one device). **Pins are lost when the process
+/// exits, which restores the R1 hole after every restart** (module docs).
+#[derive(Clone, Default)]
+pub struct MemoryPinStorage {
+    bytes: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl MemoryPinStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PinStorage for MemoryPinStorage {
+    fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
+        Ok(self
+            .bytes
+            .lock()
+            .map_err(|_| PinStoreError::Poisoned)?
+            .clone())
+    }
+
+    fn update(
+        &self,
+        f: &mut dyn FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, PinStoreError>,
+    ) -> Result<(), PinStoreError> {
+        let mut guard = self.bytes.lock().map_err(|_| PinStoreError::Poisoned)?;
+        if let Some(new) = f(guard.clone())? {
+            *guard = Some(new);
+        }
+        Ok(())
+    }
+}
+
+/// A pin store in one file: atomic replace, `0600` on Unix, and an OS advisory
+/// lock on `<file>.lock` so two processes on one device cannot interleave a
+/// read-modify-write. See the module docs for the format.
+///
+/// The directory is the caller's: keep it next to the device identity seed,
+/// per user. A missing parent directory is created.
+#[derive(Debug, Clone)]
+pub struct FilePinStorage {
+    path: PathBuf,
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl FilePinStorage {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        let mut name = self
+            .path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        name.push(".lock");
+        self.path.with_file_name(name)
+    }
+
+    fn io(e: std::io::Error, what: &str) -> PinStoreError {
+        PinStoreError::Io(format!("{what}: {e}"))
+    }
+
+    fn read(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
+        match fs::read(&self.path) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Self::io(e, "read pin store")),
+        }
+    }
+
+    /// Temp file in the same directory, `fsync`, rename over the target,
+    /// `fsync` the directory.
+    fn write_atomic(&self, bytes: &[u8]) -> Result<(), PinStoreError> {
+        let dir = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "pins".into());
+        let tmp = dir.join(format!(
+            ".{name}.tmp.{}.{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&tmp)
+                .map_err(|e| Self::io(e, "create temp file"))?;
+            f.write_all(bytes)
+                .map_err(|e| Self::io(e, "write temp file"))?;
+            f.sync_all().map_err(|e| Self::io(e, "sync temp file"))?;
+            drop(f);
+            fs::rename(&tmp, &self.path).map_err(|e| Self::io(e, "rename over pin store"))?;
+            #[cfg(unix)]
+            {
+                File::open(dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|e| Self::io(e, "sync pin store directory"))?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
+impl PinStorage for FilePinStorage {
+    fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
+        self.read()
+    }
+
+    fn update(
+        &self,
+        f: &mut dyn FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, PinStoreError>,
+    ) -> Result<(), PinStoreError> {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| Self::io(e, "create pin store directory"))?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let lock = opts
+            .open(self.lock_path())
+            .map_err(|e| Self::io(e, "open pin store lock"))?;
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(PinStoreError::LockTimeout);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(Self::io(e, "lock pin store"));
+                }
+            }
+        }
+        // The lock is released when `lock` is dropped, including on every
+        // early return below.
+        let current = self.read()?;
+        match f(current)? {
+            Some(bytes) => self.write_atomic(&bytes),
+            None => Ok(()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The book.
+// ---------------------------------------------------------------------------
+
+struct Inner {
+    pins: BTreeMap<String, PinState>,
+    events: VecDeque<PinMismatch>,
+    event_keys: HashSet<(String, [u8; 32], Option<[u8; 32]>)>,
+}
+
+type ClockFn = Box<dyn Fn() -> i64 + Send + Sync>;
+
+/// One device's pin book for one account: the in-memory view and its storage.
+/// `Send + Sync`; share it in an `Arc` between the client, the authenticator
+/// and anything else on this device.
+pub struct PinBook {
+    account_id: String,
+    storage: Box<dyn PinStorage>,
+    clock: ClockFn,
+    inner: Mutex<Inner>,
+}
+
+fn system_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+impl PinBook {
+    /// A book over an in-memory store. **Pins do not survive a restart.**
+    pub fn in_memory(account_id: impl Into<String>) -> Self {
+        Self {
+            account_id: account_id.into(),
+            storage: Box::new(MemoryPinStorage::new()),
+            clock: Box::new(system_now_ms),
+            inner: Mutex::new(Inner::empty()),
+        }
+    }
+
+    /// Open the book over `storage`, loading what it holds. A store that was
+    /// never written is a first run (empty). A store that cannot be read, does
+    /// not parse, is a newer format, or belongs to another account is an
+    /// **error**, never an empty book; see the module docs.
+    pub fn open(
+        account_id: impl Into<String>,
+        storage: Box<dyn PinStorage>,
+    ) -> Result<Self, PinStoreError> {
+        let account_id = account_id.into();
+        let pins = match storage.load()? {
+            None => BTreeMap::new(),
+            Some(bytes) => {
+                let (stored_account, pins) = decode(&bytes)?;
+                if stored_account != account_id {
+                    return Err(PinStoreError::WrongAccount {
+                        stored: stored_account,
+                        expected: account_id,
+                    });
+                }
+                pins
+            }
+        };
+        Ok(Self {
+            account_id,
+            storage,
+            clock: Box::new(system_now_ms),
+            inner: Mutex::new(Inner {
+                pins,
+                ..Inner::empty()
+            }),
+        })
+    }
+
+    /// Replace the clock (unix ms) used for `first_seen_ms`. For tests.
+    pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        self.clock = Box::new(clock);
+        self
+    }
+
+    /// The explicit "reset trust" user action: replace whatever `storage`
+    /// holds (including a corrupt store) with an empty book for `account_id`.
+    /// Every device is then trusted on first use again.
+    pub fn reset_trust(account_id: &str, storage: &dyn PinStorage) -> Result<(), PinStoreError> {
+        let empty = encode(account_id, &BTreeMap::new())?;
+        storage.update(&mut |_ignored| Ok(Some(empty.clone())))
+    }
+
+    /// The account this book belongs to.
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, PinStoreError> {
+        self.inner.lock().map_err(|_| PinStoreError::Poisoned)
+    }
+
+    /// How `ed25519` relates to the pin for `device_id`. In-memory only (no
+    /// storage access); an unreadable lock counts as a mismatch.
+    pub fn check(&self, device_id: &str, ed25519: &[u8; 32]) -> PinCheck {
+        let Ok(inner) = self.lock() else {
+            return PinCheck::Mismatch;
+        };
+        match inner.pins.get(device_id) {
+            None => PinCheck::Unpinned,
+            Some(PinState::Pinned { keys, .. }) if keys.ed25519 == *ed25519 => PinCheck::Match,
+            Some(_) => PinCheck::Mismatch,
+        }
+    }
+
+    /// What is remembered about `device_id`.
+    pub fn get(&self, device_id: &str) -> Option<PinState> {
+        self.lock().ok()?.pins.get(device_id).cloned()
+    }
+
+    /// Whether `device_id` has any pin state (pinned or conflicted). This is
+    /// the approver's persisted known-id set.
+    pub fn is_pinned(&self, device_id: &str) -> bool {
+        self.lock()
+            .map(|i| i.pins.contains_key(device_id))
+            .unwrap_or(true)
+    }
+
+    /// Every pinned id, sorted.
+    pub fn pinned_device_ids(&self) -> Vec<String> {
+        self.lock()
+            .map(|i| i.pins.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The distinct mismatches seen since the last [`take_mismatches`](Self::take_mismatches)
+    /// (at most the 256 most recent). One per `(device id, offered keys)`.
+    pub fn mismatches(&self) -> Vec<PinMismatch> {
+        self.lock()
+            .map(|i| i.events.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Drain the mismatch events (an app that has shown them to the user).
+    /// A mismatch seen again afterwards is logged and reported again.
+    pub fn take_mismatches(&self) -> Vec<PinMismatch> {
+        let Ok(mut inner) = self.lock() else {
+            return Vec::new();
+        };
+        inner.event_keys.clear();
+        inner.events.drain(..).collect()
+    }
+
+    /// Apply the pins to a verified roster: record a pin for every entry
+    /// [`first_use_rule`] admits and that has none, and remove every entry that
+    /// disagrees with its pin. Entries for ids that cannot be pinned (a v1
+    /// entry) pass through unchanged.
+    ///
+    /// `entries` MUST come from a roster verified against the household
+    /// authority root ([`first_use_rule`]'s precondition).
+    ///
+    /// Storage is touched only when a new pin must be recorded or an entry
+    /// disagreed (to merge another process's pins before deciding). A failure
+    /// to read or write the store returns `Err` and nothing is recorded: the
+    /// caller must refuse, not fall back to the unfiltered entries.
+    pub fn filter_roster(
+        &self,
+        entries: HashMap<String, VerifiedRosterEntry>,
+    ) -> Result<PinFiltered, PinStoreError> {
+        let mut inner = self.lock()?;
+        let now = (self.clock)();
+
+        let mut adds: Vec<(String, PinnedKeys)> = Vec::new();
+        let mut disagrees = false;
+        for (id, entry) in &entries {
+            match verdict(&inner.pins, id, entry) {
+                PinCheck::Unpinned => {
+                    if let Some(keys) = first_use_rule(entry) {
+                        adds.push((id.clone(), keys));
+                    }
+                }
+                PinCheck::Mismatch => disagrees = true,
+                PinCheck::Match => {}
+            }
+        }
+
+        if !adds.is_empty() || disagrees {
+            self.sync(&mut inner, &adds, now)?;
+        }
+
+        let mut kept = HashMap::with_capacity(entries.len());
+        let mut refused = Vec::new();
+        for (id, entry) in entries {
+            if verdict(&inner.pins, &id, &entry) == PinCheck::Mismatch {
+                let mismatch = mismatch_event(&inner.pins, &id, &entry, now);
+                record_event(&mut inner, &mismatch);
+                refused.push(mismatch);
+            } else {
+                kept.insert(id, entry);
+            }
+        }
+        Ok(PinFiltered {
+            entries: kept,
+            refused,
+        })
+    }
+
+    /// Merge the stored state with this process's, add `adds` that are still
+    /// unpinned after the merge, and write the union. Nothing in `inner`
+    /// changes unless the whole read-merge-write succeeded.
+    fn sync(
+        &self,
+        inner: &mut Inner,
+        adds: &[(String, PinnedKeys)],
+        now: i64,
+    ) -> Result<(), PinStoreError> {
+        let mut next: Option<BTreeMap<String, PinState>> = None;
+        let base = &inner.pins;
+        let account = &self.account_id;
+        self.storage.update(&mut |stored| {
+            let mut merged = base.clone();
+            if let Some(bytes) = &stored {
+                let (stored_account, theirs) = decode(bytes)?;
+                if &stored_account != account {
+                    return Err(PinStoreError::WrongAccount {
+                        stored: stored_account,
+                        expected: account.clone(),
+                    });
+                }
+                merge_into(&mut merged, theirs);
+            }
+            for (id, keys) in adds {
+                merged.entry(id.clone()).or_insert(PinState::Pinned {
+                    keys: *keys,
+                    seq: 0,
+                    first_seen_ms: now,
+                });
+            }
+            if merged.len() > MAX_PINNED_DEVICES {
+                return Err(PinStoreError::TooManyDevices);
+            }
+            let encoded = encode(account, &merged)?;
+            let changed = stored.as_deref() != Some(encoded.as_slice());
+            next = Some(merged);
+            Ok(changed.then_some(encoded))
+        })?;
+        if let Some(merged) = next {
+            inner.pins = merged;
+        }
+        Ok(())
+    }
+}
+
+impl Inner {
+    fn empty() -> Self {
+        Self {
+            pins: BTreeMap::new(),
+            events: VecDeque::new(),
+            event_keys: HashSet::new(),
+        }
+    }
+}
+
+/// How one served entry relates to the pin for its id: the identity key must
+/// match, and the sealing key too when the entry carries one.
+fn verdict(pins: &BTreeMap<String, PinState>, id: &str, entry: &VerifiedRosterEntry) -> PinCheck {
+    match pins.get(id) {
+        None => PinCheck::Unpinned,
+        Some(PinState::Pinned { keys, .. }) => {
+            let ed_ok = keys.ed25519 == entry.ed25519_pubkey;
+            let x_ok = entry
+                .sealing
+                .map(|s| s.x25519_pubkey == keys.x25519)
+                .unwrap_or(true);
+            if ed_ok && x_ok {
+                PinCheck::Match
+            } else {
+                PinCheck::Mismatch
+            }
+        }
+        Some(PinState::Conflicted { .. }) => PinCheck::Mismatch,
+    }
+}
+
+fn mismatch_event(
+    pins: &BTreeMap<String, PinState>,
+    id: &str,
+    entry: &VerifiedRosterEntry,
+    now: i64,
+) -> PinMismatch {
+    let (pinned, conflicted) = match pins.get(id) {
+        Some(PinState::Pinned { keys, .. }) => (*keys, false),
+        Some(PinState::Conflicted { keys, .. }) => (keys[0], true),
+        None => unreachable!("a mismatch needs a pin"),
+    };
+    PinMismatch {
+        device_id: id.to_string(),
+        pinned,
+        conflicted,
+        offered_ed25519: entry.ed25519_pubkey,
+        offered_x25519: entry.sealing.map(|s| s.x25519_pubkey),
+        seen_at_ms: now,
+    }
+}
+
+/// Log and remember a mismatch the first time this `(id, offered keys)` is
+/// seen; repeated sightings change nothing.
+fn record_event(inner: &mut Inner, m: &PinMismatch) {
+    let key = (m.device_id.clone(), m.offered_ed25519, m.offered_x25519);
+    if !inner.event_keys.insert(key) {
+        return;
+    }
+    tracing::warn!(
+        device_id = %m.device_id,
+        conflicted = m.conflicted,
+        "{}",
+        m.describe()
+    );
+    inner.events.push_back(m.clone());
+    while inner.events.len() > MAX_EVENTS {
+        if let Some(old) = inner.events.pop_front() {
+            inner
+                .event_keys
+                .remove(&(old.device_id, old.offered_ed25519, old.offered_x25519));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::roster::VerifiedSealingKey;
+
+    fn entry(id: &str, ed: u8, x: Option<u8>) -> VerifiedRosterEntry {
+        VerifiedRosterEntry {
+            device_id: id.to_string(),
+            ed25519_pubkey: [ed; 32],
+            sealing: x.map(|x| VerifiedSealingKey {
+                x25519_pubkey: [x; 32],
+                created_at_ms: 1,
+            }),
+        }
+    }
+
+    fn one(e: VerifiedRosterEntry) -> HashMap<String, VerifiedRosterEntry> {
+        HashMap::from([(e.device_id.clone(), e)])
+    }
+
+    fn keys(ed: u8, x: u8) -> PinnedKeys {
+        PinnedKeys {
+            ed25519: [ed; 32],
+            x25519: [x; 32],
+        }
+    }
+
+    fn pinned(ed: u8, x: u8, first: i64) -> PinState {
+        PinState::Pinned {
+            keys: keys(ed, x),
+            seq: 0,
+            first_seen_ms: first,
+        }
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "fk-pin-{tag}-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    // ---- the rule ---------------------------------------------------------
+
+    #[test]
+    fn only_a_v2_entry_with_a_sealing_key_is_pinnable() {
+        assert_eq!(first_use_rule(&entry("a", 1, Some(2))), Some(keys(1, 2)));
+        assert_eq!(first_use_rule(&entry("a", 1, None)), None);
+    }
+
+    #[test]
+    fn first_sight_pins_and_a_different_key_is_then_refused() {
+        let book = PinBook::in_memory("acct");
+        let out = book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        assert!(out.entries.contains_key("a") && out.refused.is_empty());
+        match book.get("a") {
+            Some(PinState::Pinned {
+                keys: k, seq: 0, ..
+            }) => assert_eq!(k, keys(1, 2)),
+            other => panic!("expected a pin at seq 0, got {other:?}"),
+        }
+
+        // A different identity key, the same sealing key.
+        let out = book.filter_roster(one(entry("a", 9, Some(2)))).unwrap();
+        assert!(out.entries.is_empty());
+        assert_eq!(out.refused.len(), 1);
+        assert_eq!(out.refused[0].device_id, "a");
+        // The same identity key, a different sealing key.
+        let out = book.filter_roster(one(entry("a", 1, Some(9)))).unwrap();
+        assert!(out.entries.is_empty());
+        // The honest entry is still accepted.
+        let out = book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        assert!(out.entries.contains_key("a"));
+    }
+
+    #[test]
+    fn an_entry_without_a_sealing_key_cannot_carry_a_different_identity_key() {
+        let book = PinBook::in_memory("acct");
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        // Same identity key and no sealing key: narrows nothing, passes.
+        let out = book.filter_roster(one(entry("a", 1, None))).unwrap();
+        assert!(out.entries.contains_key("a"));
+        // A different identity key with no sealing key (a v1 entry): refused.
+        let out = book.filter_roster(one(entry("a", 7, None))).unwrap();
+        assert!(out.entries.is_empty());
+        assert_eq!(out.refused[0].offered_x25519, None);
+    }
+
+    #[test]
+    fn a_v1_entry_is_never_pinned_and_passes_through() {
+        let book = PinBook::in_memory("acct");
+        let out = book.filter_roster(one(entry("old", 1, None))).unwrap();
+        assert!(out.entries.contains_key("old"));
+        assert!(!book.is_pinned("old"));
+    }
+
+    #[test]
+    fn absence_is_not_removal() {
+        let book = PinBook::in_memory("acct");
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        // A later roster that does not mention `a` at all.
+        book.filter_roster(one(entry("b", 3, Some(4)))).unwrap();
+        assert!(book.is_pinned("a"), "the pin outlives an absent entry");
+        let out = book.filter_roster(one(entry("a", 8, Some(2)))).unwrap();
+        assert!(out.entries.is_empty(), "and still refuses a different key");
+    }
+
+    #[test]
+    fn a_pin_never_revives_a_device_the_roster_does_not_serve() {
+        let book = PinBook::in_memory("acct");
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        let out = book.filter_roster(HashMap::new()).unwrap();
+        assert!(out.entries.is_empty());
+    }
+
+    #[test]
+    fn mismatch_events_are_deduplicated_and_bounded() {
+        let book = PinBook::in_memory("acct");
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        for _ in 0..5 {
+            book.filter_roster(one(entry("a", 9, Some(2)))).unwrap();
+        }
+        assert_eq!(book.mismatches().len(), 1, "once per (id, offered keys)");
+        book.filter_roster(one(entry("a", 8, Some(2)))).unwrap();
+        assert_eq!(book.mismatches().len(), 2);
+        assert!(book.mismatches()[0]
+            .describe()
+            .contains("different key for device a"));
+        assert_eq!(book.take_mismatches().len(), 2);
+        assert!(book.mismatches().is_empty());
+        for i in 0..(MAX_EVENTS as u32 + 40) {
+            let mut e = entry("a", 1, Some(2));
+            e.ed25519_pubkey[..4].copy_from_slice(&(i + 1).to_be_bytes());
+            e.ed25519_pubkey[31] = 0xEE;
+            book.filter_roster(one(e)).unwrap();
+        }
+        assert_eq!(book.mismatches().len(), MAX_EVENTS);
+    }
+
+    // ---- merge ------------------------------------------------------------
+
+    #[test]
+    fn merge_is_commutative_idempotent_and_conflicts_on_the_same_seq() {
+        let a = pinned(1, 2, 50);
+        let b = pinned(3, 4, 70);
+        let c = PinState::Conflicted {
+            keys: [keys(1, 2), keys(3, 4)],
+            first_seen_ms: 50,
+        };
+        let higher = PinState::Pinned {
+            keys: keys(3, 4),
+            seq: 1,
+            first_seen_ms: 90,
+        };
+        let all = [a.clone(), b.clone(), c.clone(), higher.clone()];
+        for x in &all {
+            assert_eq!(&merge_state(x, x), x, "idempotent");
+            for y in &all {
+                assert_eq!(merge_state(x, y), merge_state(y, x), "commutative");
+                // Joining twice changes nothing more.
+                let j = merge_state(x, y);
+                assert_eq!(merge_state(&j, y), j);
+                assert_eq!(merge_state(&j, x), j);
+            }
+        }
+        assert_eq!(merge_state(&a, &b), c, "same seq, different keys");
+        // A higher seq wins, keeping the earliest first_seen.
+        assert_eq!(
+            merge_state(&a, &higher),
+            PinState::Pinned {
+                keys: keys(3, 4),
+                seq: 1,
+                first_seen_ms: 50
+            }
+        );
+        // Conflicted outranks Pinned.
+        assert!(matches!(merge_state(&c, &a), PinState::Conflicted { .. }));
+    }
+
+    #[test]
+    fn a_conflicted_id_is_refused_even_for_one_of_its_keys() {
+        let storage = MemoryPinStorage::new();
+        let mut pins = BTreeMap::new();
+        pins.insert(
+            "a".to_string(),
+            PinState::Conflicted {
+                keys: [keys(1, 2), keys(3, 4)],
+                first_seen_ms: 5,
+            },
+        );
+        storage
+            .update(&mut |_| Ok(Some(encode("acct", &pins).unwrap())))
+            .unwrap();
+        let book = PinBook::open("acct", Box::new(storage)).unwrap();
+        for ed in [1u8, 3, 9] {
+            let x = if ed == 3 { 4 } else { 2 };
+            let out = book.filter_roster(one(entry("a", ed, Some(x)))).unwrap();
+            assert!(out.entries.is_empty());
+            assert!(out.refused[0].conflicted);
+        }
+        assert_eq!(book.check("a", &[1; 32]), PinCheck::Mismatch);
+    }
+
+    // ---- codec ------------------------------------------------------------
+
+    fn sample_store() -> (Vec<u8>, BTreeMap<String, PinState>) {
+        let mut pins = BTreeMap::new();
+        pins.insert("dev-a".to_string(), pinned(1, 2, 1000));
+        pins.insert(
+            "dev-b".to_string(),
+            PinState::Conflicted {
+                keys: [keys(3, 4), keys(5, 6)],
+                first_seen_ms: 2000,
+            },
+        );
+        (encode("acct", &pins).unwrap(), pins)
+    }
+
+    #[test]
+    fn the_format_round_trips_and_is_deterministic() {
+        let (bytes, pins) = sample_store();
+        let (acct, back) = decode(&bytes).unwrap();
+        assert_eq!(acct, "acct");
+        assert_eq!(back, pins);
+        assert_eq!(encode("acct", &back).unwrap(), bytes);
+        assert_eq!(&bytes[..8], b"QRPINSTO");
+        assert_eq!(bytes[8], PIN_STORE_FORMAT_VERSION);
+    }
+
+    #[test]
+    fn every_truncation_and_every_flipped_byte_is_refused() {
+        let (bytes, _) = sample_store();
+        for n in 0..bytes.len() {
+            assert!(decode(&bytes[..n]).is_err(), "truncated to {n}");
+        }
+        for i in 0..bytes.len() {
+            let mut b = bytes.clone();
+            b[i] ^= 0x01;
+            assert!(decode(&b).is_err(), "byte {i} flipped");
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(decode(&extra).is_err(), "trailing byte");
+    }
+
+    #[test]
+    fn a_newer_format_is_named_not_misread() {
+        let (mut bytes, _) = sample_store();
+        bytes[8] = 2;
+        assert_eq!(
+            decode(&bytes).unwrap_err(),
+            PinStoreError::UnsupportedFormat {
+                found: 2,
+                supported: 1
+            }
+        );
+    }
+
+    #[test]
+    fn duplicate_ids_and_unknown_states_are_refused_even_with_a_valid_checksum() {
+        // Hand-build a body with a valid checksum but a bad record.
+        fn seal(mut body: Vec<u8>) -> Vec<u8> {
+            let d = Sha256::digest(&body);
+            body.extend_from_slice(&d);
+            body
+        }
+        let mut head = MAGIC.to_vec();
+        head.push(1);
+        put_str(&mut head, "acct").unwrap();
+        let rec = |state: u8| {
+            let mut r = Vec::new();
+            put_str(&mut r, "x").unwrap();
+            r.push(state);
+            r.extend_from_slice(&[7; 64]);
+            r.extend_from_slice(&0u32.to_be_bytes());
+            r.extend_from_slice(&0i64.to_be_bytes());
+            r
+        };
+        let mut dup = head.clone();
+        dup.extend_from_slice(&2u32.to_be_bytes());
+        dup.extend(rec(1));
+        dup.extend(rec(1));
+        assert!(matches!(decode(&seal(dup)), Err(PinStoreError::Corrupt(_))));
+        let mut bad = head.clone();
+        bad.extend_from_slice(&1u32.to_be_bytes());
+        bad.extend(rec(9));
+        assert!(matches!(decode(&seal(bad)), Err(PinStoreError::Corrupt(_))));
+        let mut huge = head;
+        huge.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            decode(&seal(huge)),
+            Err(PinStoreError::Corrupt(_))
+        ));
+    }
+
+    // ---- storage: memory --------------------------------------------------
+
+    #[test]
+    fn pins_persist_through_the_storage_and_survive_a_reopen() {
+        let storage = MemoryPinStorage::new();
+        {
+            let book = PinBook::open("acct", Box::new(storage.clone())).unwrap();
+            book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        }
+        let book = PinBook::open("acct", Box::new(storage)).unwrap();
+        assert!(book.is_pinned("a"));
+        let out = book.filter_roster(one(entry("a", 9, Some(2)))).unwrap();
+        assert!(out.entries.is_empty(), "refused after a restart");
+    }
+
+    #[test]
+    fn a_fresh_in_memory_book_forgets_everything_which_restores_first_use() {
+        let book = PinBook::in_memory("acct");
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        let restarted = PinBook::in_memory("acct");
+        let out = restarted
+            .filter_roster(one(entry("a", 9, Some(2))))
+            .unwrap();
+        assert!(
+            out.entries.contains_key("a"),
+            "characterization: an in-memory store restores the R1 hole after a restart"
+        );
+    }
+
+    #[test]
+    fn a_store_for_another_account_is_refused() {
+        let storage = MemoryPinStorage::new();
+        PinBook::open("acct", Box::new(storage.clone()))
+            .unwrap()
+            .filter_roster(one(entry("a", 1, Some(2))))
+            .unwrap();
+        assert!(matches!(
+            PinBook::open("other", Box::new(storage)),
+            Err(PinStoreError::WrongAccount { .. })
+        ));
+    }
+
+    /// A storage that models two processes without an exclusion: while `gated`,
+    /// both read the same stale bytes before either writes (a lost update).
+    struct Unlocked {
+        shared: Arc<Mutex<Option<Vec<u8>>>>,
+        gate: Arc<std::sync::Barrier>,
+        gated: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl PinStorage for Unlocked {
+        fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
+            Ok(self.shared.lock().unwrap().clone())
+        }
+        fn update(
+            &self,
+            f: &mut dyn FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, PinStoreError>,
+        ) -> Result<(), PinStoreError> {
+            let read = self.shared.lock().unwrap().clone();
+            if self.gated.load(Ordering::SeqCst) {
+                self.gate.wait(); // both have read before either writes
+            }
+            if let Some(new) = f(read)? {
+                *self.shared.lock().unwrap() = Some(new);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn two_stores_that_pinned_different_keys_merge_to_conflicted_and_the_id_is_refused() {
+        let shared = Arc::new(Mutex::new(None));
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let gated = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mk = || {
+            Arc::new(
+                PinBook::open(
+                    "acct",
+                    Box::new(Unlocked {
+                        shared: shared.clone(),
+                        gate: gate.clone(),
+                        gated: gated.clone(),
+                    }),
+                )
+                .unwrap(),
+            )
+        };
+        let (p1, p2) = (mk(), mk());
+        // Both processes see `a` for the first time at the same instant, with
+        // different keys, over a backend with no exclusion: a lost update.
+        let h1 = {
+            let p = p1.clone();
+            std::thread::spawn(move || p.filter_roster(one(entry("a", 1, Some(2)))).unwrap())
+        };
+        let h2 = {
+            let p = p2.clone();
+            std::thread::spawn(move || p.filter_roster(one(entry("a", 5, Some(6)))).unwrap())
+        };
+        let (r1, r2) = (h1.join().unwrap(), h2.join().unwrap());
+        assert!(
+            r1.entries.contains_key("a") && r2.entries.contains_key("a"),
+            "each accepted its own first sight: that is what the lost race looks like"
+        );
+        // The next time either needs the store, the merge sees both and the
+        // id becomes Conflicted: refused, in both processes, and persisted.
+        gated.store(false, Ordering::SeqCst);
+        // Two rounds: the writer whose pin is in the store merges nothing new
+        // in round one; the other conflicts it; round two carries it back.
+        for _round in 0..2 {
+            for p in [&p1, &p2] {
+                let out = p.filter_roster(one(entry("a", 9, Some(9)))).unwrap();
+                assert!(out.entries.is_empty());
+            }
+        }
+        for p in [&p1, &p2] {
+            assert!(
+                matches!(p.get("a"), Some(PinState::Conflicted { .. })),
+                "{:?}",
+                p.get("a")
+            );
+            // Neither of the two original keys is accepted any more.
+            for (ed, x) in [(1, 2), (5, 6)] {
+                let out = p.filter_roster(one(entry("a", ed, Some(x)))).unwrap();
+                assert!(
+                    out.entries.is_empty(),
+                    "conflicted ids are refused outright"
+                );
+            }
+        }
+        let reread = PinBook::open(
+            "acct",
+            Box::new(Unlocked {
+                shared: shared.clone(),
+                gate: gate.clone(),
+                gated: gated.clone(),
+            }),
+        )
+        .unwrap();
+        assert!(matches!(reread.get("a"), Some(PinState::Conflicted { .. })));
+    }
+
+    #[test]
+    fn two_books_over_one_locked_store_agree_and_the_second_refuses_a_different_key() {
+        let storage = MemoryPinStorage::new();
+        let p1 = PinBook::open("acct", Box::new(storage.clone())).unwrap();
+        let p2 = PinBook::open("acct", Box::new(storage)).unwrap();
+        let r1 = p1.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        assert!(r1.entries.contains_key("a"));
+        // p2 has not seen `a`; its sync merges p1's pin before deciding.
+        let r2 = p2.filter_roster(one(entry("a", 5, Some(6)))).unwrap();
+        assert!(
+            r2.entries.is_empty(),
+            "p1's pin was merged in before p2 decided"
+        );
+        assert_eq!(r2.refused[0].pinned, keys(1, 2));
+    }
+
+    // ---- storage: file ----------------------------------------------------
+
+    #[test]
+    fn the_file_store_round_trips_is_private_and_leaves_no_temp_files() {
+        let dir = tmpdir("file");
+        let path = dir.join("state").join("pins.bin");
+        {
+            let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+            book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        }
+        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        assert!(book.is_pinned("a"));
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_or_truncated_file_fails_closed_and_is_not_rebuilt() {
+        let dir = tmpdir("corrupt");
+        let path = dir.join("pins.bin");
+        {
+            let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+            book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        }
+        let good = fs::read(&path).unwrap();
+        // Truncated mid-record.
+        fs::write(&path, &good[..good.len() - 10]).unwrap();
+        assert!(matches!(
+            PinBook::open("acct", Box::new(FilePinStorage::new(&path))),
+            Err(PinStoreError::Corrupt(_))
+        ));
+        // Garbage.
+        fs::write(&path, b"hello").unwrap();
+        assert!(PinBook::open("acct", Box::new(FilePinStorage::new(&path))).is_err());
+        // Open did not touch it.
+        assert_eq!(fs::read(&path).unwrap(), b"hello");
+        // The explicit user action rebuilds it, empty.
+        PinBook::reset_trust("acct", &FilePinStorage::new(&path)).unwrap();
+        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        assert!(book.pinned_device_ids().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_corrupted_while_running_refuses_the_next_new_device() {
+        let dir = tmpdir("midrun");
+        let path = dir.join("pins.bin");
+        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        fs::write(&path, b"damaged").unwrap();
+        // A device already pinned in memory still works (no storage access)...
+        assert!(book
+            .filter_roster(one(entry("a", 1, Some(2))))
+            .unwrap()
+            .entries
+            .contains_key("a"));
+        // ...but a first sight needs the store, finds it damaged and fails.
+        let err = book.filter_roster(one(entry("b", 3, Some(4)))).unwrap_err();
+        assert!(matches!(err, PinStoreError::Corrupt(_)), "{err:?}");
+        assert!(!book.is_pinned("b"), "nothing recorded on failure");
+        // A mismatch also consults the store and fails closed.
+        assert!(book.filter_roster(one(entry("a", 9, Some(2)))).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_that_cannot_be_written_fails_closed_and_records_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("ro");
+        let sub = dir.join("s");
+        fs::create_dir_all(&sub).unwrap();
+        let path = sub.join("pins.bin");
+        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
+        // Running as root ignores directory permissions; skip then.
+        let probe = sub.join("probe");
+        let can_write_anyway = fs::write(&probe, b"x").is_ok();
+        if can_write_anyway {
+            let _ = fs::remove_file(&probe);
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("SKIPPED: directory permissions are not enforced for this user");
+            return;
+        }
+        let err = book.filter_roster(one(entry("b", 3, Some(4)))).unwrap_err();
+        assert!(matches!(err, PinStoreError::Io(_)), "{err:?}");
+        assert!(
+            !book.is_pinned("b"),
+            "an unrecorded pin is not kept in memory"
+        );
+        // A device that is already pinned keeps working.
+        assert!(book
+            .filter_roster(one(entry("a", 1, Some(2))))
+            .unwrap()
+            .entries
+            .contains_key("a"));
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_file_books_share_the_store_under_the_os_lock() {
+        let dir = tmpdir("two");
+        let path = dir.join("pins.bin");
+        let p1 = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        let p2 = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        p1.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        let out = p2.filter_roster(one(entry("a", 5, Some(6)))).unwrap();
+        assert!(out.entries.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn many_threads_racing_on_one_file_store_pin_exactly_one_key() {
+        let dir = tmpdir("race");
+        let path = dir.join("pins.bin");
+        let mut handles = Vec::new();
+        for i in 1..=16u8 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                // One book per "process".
+                let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+                let out = book.filter_roster(one(entry("a", i, Some(i)))).unwrap();
+                (i, out.entries.contains_key("a"))
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let accepted: Vec<_> = results.iter().filter(|(_, ok)| *ok).collect();
+        assert_eq!(
+            accepted.len(),
+            1,
+            "exactly one key wins first use: {results:?}"
+        );
+        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        match book.get("a") {
+            Some(PinState::Pinned { keys, .. }) => assert_eq!(keys.ed25519, [accepted[0].0; 32]),
+            other => panic!("expected the winner's pin, got {other:?}"),
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

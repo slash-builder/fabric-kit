@@ -57,7 +57,7 @@
 //! | 4 | the seal opens (§6.3 AAD) | [`AuthError::Decrypt`] |
 //! | 5 | `flags` bit 1 is set | [`AuthError::Unsigned`] |
 //! | 6 | `sender_device_id` is not this device | [`AuthError::Reflection`] |
-//! | 7 | the sender is in the **verified** roster **with a v2 attestation** (a sealing key) | [`AuthError::UnknownSender`], [`AuthError::RosterUnavailable`] |
+//! | 7 | the sender is in the **verified** roster **with a v2 attestation** (a sealing key), **and its keys agree with the pin** this device made for that id (L1) | [`AuthError::UnknownSender`], [`AuthError::RosterUnavailable`], [`AuthError::PinMismatch`], [`AuthError::PinStore`] |
 //! | 8 | the signature verifies (`verify_strict`) under that entry's key | [`AuthError::BadSignature`] |
 //! | 9 | `|now - signed_at_ms| <= 120 s`, and the hub's own clock agrees with ours to the same bound | [`AuthError::TimestampOutsideWindow`], [`AuthError::ClockSkew`] |
 //! | 10 | `(sender, nonce)` not seen; recorded only here, after 8 and 9 | [`AuthError::Replay`], [`AuthError::SenderReplayQuota`], [`AuthError::ReplayCacheFull`] |
@@ -70,6 +70,20 @@
 //! the device id, so it cannot say that a key belongs to *this* device id
 //! (XREVIEW-6 F2). A v1-attested device is therefore not a frame sender; it has
 //! no sealing key, so it could not hold the content key in any case.
+//!
+//! **Key pinning (S1 ruling 5, device-lifecycle stage L1).** Every verified
+//! roster this authenticator fetches is recorded in a [`PinBook`]: the first
+//! keys verified for a device id are pinned, and a later roster that serves
+//! different keys for that id is refused ([`AuthError::PinMismatch`], naming
+//! the device), whatever else the hub omits or serves. This closes XREVIEW-7's
+//! R1-bis (a hub that omits an existing device from the roster an approver sees)
+//! for every receiver that verified the honest entry once, **provided the
+//! book is persistent**: [`FrameAuthenticator::new`] defaults to an in-memory
+//! book, which restores the hole after every restart
+//! ([`FrameAuthenticator::with_pins`]). A pin only narrows trust and never
+//! admits a device the roster does not serve; there is no rotation in L1, so a
+//! legitimately changed key is refused too. The exact rule, the storage trait,
+//! the file format and what pinning does not close are in [`crate::pin_store`].
 //!
 //! Only then is an [`AuthenticatedDelivery`] returned. Its `sender_device_id`
 //! is the id the **signature** was verified for, not merely the id the hub
@@ -136,7 +150,7 @@
 //! signature. It is **not** the cache §5.4.4 forbids: a wrap or a seal still
 //! goes through [`crate::FabricClient::fetch_roster`] every time.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -150,6 +164,7 @@ use crate::payload::{
     join_inner_payload_type, open_frame, seal_frame_with, split_inner_payload_type,
     FLAG_INNER_PAYLOAD_TYPE, FLAG_SENDER_SIGNATURE, HEADER_LEN, NONCE_LEN,
 };
+use crate::pin_store::{PinBook, PinCheck, PinStoreError};
 use crate::roster::RosterFetch;
 use crate::sealing::SymmetricKey;
 
@@ -366,6 +381,17 @@ pub enum AuthError {
     /// Step 7: the roster could not be fetched or verified. Fail closed: a
     /// stale entry is never used in its place.
     RosterUnavailable(FabricError),
+    /// Step 7 (L1 key pinning): the verified roster serves this sender with
+    /// keys that differ from the ones this device pinned for that id the first
+    /// time it verified them (or the id is conflicted). The hub is serving a
+    /// different key than it did, or two stores disagree. Not retryable: the
+    /// frame stays refused for as long as the roster serves the different
+    /// key. The detail (both fingerprints) is in
+    /// [`PinBook::mismatches`](crate::pin_store::PinBook::mismatches).
+    PinMismatch { sender_device_id: String },
+    /// Step 7 (L1 key pinning): the pin store could not be read or written, so
+    /// whether this sender agrees with its pin is unknown. Fail closed.
+    PinStore(PinStoreError),
     /// Step 8: the signature does not verify under the roster key (checked a
     /// second time against freshly fetched data when the first key failed).
     BadSignature { sender_device_id: String },
@@ -420,6 +446,12 @@ impl std::fmt::Display for AuthError {
                  (roster truncated: {roster_truncated})"
             ),
             Self::RosterUnavailable(e) => write!(f, "refused: verified roster unavailable: {e}"),
+            Self::PinMismatch { sender_device_id } => write!(
+                f,
+                "refused: the roster serves a different key for sender {sender_device_id:?} \
+                 than the one pinned for it"
+            ),
+            Self::PinStore(e) => write!(f, "refused: pin store unavailable: {e}"),
             Self::BadSignature { sender_device_id } => write!(
                 f,
                 "refused: signature does not verify for sender {sender_device_id:?}"
@@ -450,6 +482,7 @@ impl std::error::Error for AuthError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Decrypt(e) | Self::RosterUnavailable(e) => Some(e),
+            Self::PinStore(e) => Some(e),
             _ => None,
         }
     }
@@ -492,6 +525,13 @@ pub trait RosterSource: Send + Sync {
         &self,
         device_ids: &[String],
     ) -> Result<RosterFetch, FabricError>;
+
+    /// The pin book this source's owner already uses (L1), if any, so the
+    /// authenticator shares it instead of keeping a second, separate memory
+    /// of the same devices. [`ClientRoster`] returns its client's book.
+    fn pins(&self) -> Option<Arc<PinBook>> {
+        None
+    }
 }
 
 /// A [`RosterSource`] backed by a live session: [`FabricClient::fetch_roster`]
@@ -516,9 +556,15 @@ impl RosterSource for ClientRoster {
         &self,
         device_ids: &[String],
     ) -> Result<RosterFetch, FabricError> {
+        // Not `fetch_roster`: the authenticator applies the pins itself so it
+        // can tell "refused by a pin" from "absent from the roster".
         self.client
-            .fetch_roster(device_ids, &self.authority_root)
+            .fetch_roster_unpinned(device_ids, &self.authority_root)
             .await
+    }
+
+    fn pins(&self) -> Option<Arc<PinBook>> {
+        Some(self.client.pins().clone())
     }
 }
 
@@ -601,7 +647,18 @@ type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 struct CachedRoster {
     fetched_at_ms: i64,
     keys: HashMap<String, [u8; 32]>,
+    /// Ids the roster served that the pins refused (L1), so a sender that is
+    /// missing from `keys` can be told apart from one the roster never served.
+    pin_refused: HashSet<String>,
     truncated: bool,
+}
+
+/// What [`FrameAuthenticator::refresh`] learned about one sender.
+struct Refreshed {
+    key: Option<[u8; 32]>,
+    truncated: bool,
+    /// The roster served the sender, but with keys that disagree with its pin.
+    pin_refused: bool,
 }
 
 #[derive(Default)]
@@ -682,6 +739,9 @@ pub struct FrameAuthenticator {
     own_device_id: String,
     own_topic: String,
     roster: Box<dyn RosterSource>,
+    /// L1 key pinning (`crate::pin_store`): the same filter every roster the
+    /// authenticator fetches goes through before a key is cached or used.
+    pins: Arc<PinBook>,
     cfg: AuthConfig,
     clock: ClockFn,
     state: Mutex<State>,
@@ -701,16 +761,44 @@ impl FrameAuthenticator {
         let own_account_id = account_id.into();
         let own_device_id = device_id.into();
         let own_topic = format!("account/{own_account_id}/device/{own_device_id}");
+        // Pinning is always on. Share the roster source's book when it has one
+        // (so a client and its authenticator agree); otherwise keep an
+        // in-memory book, which forgets everything on restart
+        // ([`with_pins`](Self::with_pins) installs a persistent one).
+        let pins = roster
+            .pins()
+            .unwrap_or_else(|| Arc::new(PinBook::in_memory(own_account_id.clone())));
         Self {
             own_account_id,
             own_device_id,
             own_topic,
             roster,
+            pins,
             cfg: AuthConfig::default(),
             clock: Arc::new(system_now_ms),
             state: Mutex::new(State::default()),
             fetch_gate: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Use `book` for key pinning (L1) instead of the roster source's book or
+    /// the default **in-memory** one. A persistent book is what keeps the R1
+    /// protection across restarts. Refuses a book for another account.
+    pub fn with_pins(mut self, book: Arc<PinBook>) -> Result<Self, PinStoreError> {
+        if book.account_id() != self.own_account_id {
+            return Err(PinStoreError::WrongAccount {
+                stored: book.account_id().to_string(),
+                expected: self.own_account_id.clone(),
+            });
+        }
+        self.pins = book;
+        Ok(self)
+    }
+
+    /// The pin book in use: read [`PinBook::mismatches`](crate::pin_store::PinBook::mismatches)
+    /// to show the user that a hub served a different key.
+    pub fn pins(&self) -> &Arc<PinBook> {
+        &self.pins
     }
 
     /// Replace the tuning. Does not touch any state already collected.
@@ -863,7 +951,7 @@ impl FrameAuthenticator {
     /// Steps 7 and 8. The cache is consulted first (at most `roster_ttl_ms`
     /// old). On a miss, or when the cached key does not verify, the roster is
     /// refetched once and the same check is made on the fresh data, never a
-    /// relaxed one.
+    /// relaxed one. Every key used, cached or fresh, agrees with its pin (L1).
     async fn verify_against_roster(
         &self,
         sender: &str,
@@ -874,14 +962,11 @@ impl FrameAuthenticator {
         let mut fresh = false;
         let mut key = self.cached_key(sender, now);
         if key.is_none() {
-            let (looked_up, truncated) = self.refresh(sender).await?;
+            let r = self.refresh(sender).await?;
             fresh = true;
-            key = looked_up;
+            key = r.key;
             if key.is_none() {
-                return Err(AuthError::UnknownSender {
-                    sender_device_id: sender.to_string(),
-                    roster_truncated: truncated,
-                });
+                return Err(r.absent(sender));
             }
         }
         let key = key.expect("checked above");
@@ -894,12 +979,9 @@ impl FrameAuthenticator {
             });
         }
         // The cached key failed: the device's key may have rotated.
-        let (looked_up, truncated) = self.refresh(sender).await?;
-        match looked_up {
-            None => Err(AuthError::UnknownSender {
-                sender_device_id: sender.to_string(),
-                roster_truncated: truncated,
-            }),
+        let r = self.refresh(sender).await?;
+        match r.key {
+            None => Err(r.absent(sender)),
             Some(k) if verify_signature(&k, material, signature) => Ok(k),
             Some(_) => Err(AuthError::BadSignature {
                 sender_device_id: sender.to_string(),
@@ -907,7 +989,9 @@ impl FrameAuthenticator {
         }
     }
 
-    /// The sender's key from the cache, if the cache is within its TTL.
+    /// The sender's key from the cache, if the cache is within its TTL and the
+    /// key still agrees with the pin (a pin another process merged since the
+    /// fetch takes effect here without waiting for the next fetch).
     fn cached_key(&self, sender: &str, now: i64) -> Option<[u8; 32]> {
         let state = self.state.lock().expect("frame auth state lock");
         let cached = state.roster.as_ref()?;
@@ -915,7 +999,34 @@ impl FrameAuthenticator {
         if !(0..=self.cfg.roster_ttl_ms).contains(&age) {
             return None;
         }
-        cached.keys.get(sender).copied()
+        let key = cached.keys.get(sender).copied()?;
+        match self.pins.check(sender, &key) {
+            PinCheck::Mismatch => None,
+            PinCheck::Match | PinCheck::Unpinned => Some(key),
+        }
+    }
+
+    /// Run a fetched roster through the pins and keep the frame-sender keys.
+    /// Ids the pins refused are added to `refused`. A store failure is an
+    /// error (and a fetch failure for the backoff: a broken store must not make
+    /// every frame cost a roster fetch).
+    fn pinned_sender_keys(
+        &self,
+        entries: HashMap<String, crate::roster::VerifiedRosterEntry>,
+        refused: &mut HashSet<String>,
+    ) -> Result<HashMap<String, [u8; 32]>, AuthError> {
+        match self.pins.filter_roster(entries) {
+            Ok(filtered) => {
+                refused.extend(filtered.refused.into_iter().map(|m| m.device_id));
+                Ok(frame_sender_keys(filtered.entries))
+            }
+            Err(e) => {
+                let mut state = self.state.lock().expect("frame auth state lock");
+                state.last_failure = Some(((self.clock)(), format!("pin store: {e}")));
+                state.failure_gen += 1;
+                Err(AuthError::PinStore(e))
+            }
+        }
     }
 
     /// Refetch the verified roster and look `sender` up. **Single-flight**
@@ -926,8 +1037,10 @@ impl FrameAuthenticator {
     /// last fetch (that roster counts as already fresh). Fails closed on a
     /// fetch error. Only entries with a **v2** attestation (a verified
     /// sealing key) are kept: a v1 attestation does not bind the device id
-    /// (XREVIEW-6 F2).
-    async fn refresh(&self, sender: &str) -> Result<(Option<[u8; 32]>, bool), AuthError> {
+    /// (XREVIEW-6 F2). Entries are filtered through the pins first (L1): a
+    /// device that is served with keys other than its pinned ones is not a
+    /// sender.
+    async fn refresh(&self, sender: &str) -> Result<Refreshed, AuthError> {
         let (gen_before, failure_gen_before) = {
             let state = self.state.lock().expect("frame auth state lock");
             (state.roster_gen, state.failure_gen)
@@ -953,7 +1066,17 @@ impl FrameAuthenticator {
                 if state.roster_gen != gen_before
                     || (0..self.cfg.refetch_min_interval_ms).contains(&age)
                 {
-                    return Ok((cached.keys.get(sender).copied(), cached.truncated));
+                    // Still re-check the pin: it may have changed (a conflict
+                    // merged from another process) since this roster was fetched.
+                    let key = cached.keys.get(sender).copied();
+                    let key_ok =
+                        key.is_some_and(|k| self.pins.check(sender, &k) != PinCheck::Mismatch);
+                    return Ok(Refreshed {
+                        key: if key_ok { key } else { None },
+                        truncated: cached.truncated,
+                        pin_refused: cached.pin_refused.contains(sender)
+                            || (key.is_some() && !key_ok),
+                    });
                 }
             }
         }
@@ -963,12 +1086,13 @@ impl FrameAuthenticator {
             Err(e) => return Err(self.record_fetch_failure(e)),
         };
         let truncated = fetched.truncated;
-        let mut keys = frame_sender_keys(fetched.entries);
+        let mut pin_refused = HashSet::new();
+        let mut keys = self.pinned_sender_keys(fetched.entries, &mut pin_refused)?;
         // The hub cuts a whole-roster reply at a cap. Absence from a cut reply
         // proves nothing (§5.4.4), so ask for the sender by name. A scoped
         // reply verifies only the entries whose approver chain resolves inside
         // it; anything else stays absent, and absent is a refusal.
-        if truncated && !keys.contains_key(sender) {
+        if truncated && !keys.contains_key(sender) && !pin_refused.contains(sender) {
             let scoped = match self
                 .roster
                 .fetch_verified_roster(&[sender.to_string()])
@@ -977,18 +1101,41 @@ impl FrameAuthenticator {
                 Ok(f) => f,
                 Err(e) => return Err(self.record_fetch_failure(e)),
             };
-            keys.extend(frame_sender_keys(scoped.entries));
+            let more = self.pinned_sender_keys(scoped.entries, &mut pin_refused)?;
+            keys.extend(more);
         }
-        let result = (keys.get(sender).copied(), truncated);
+        let result = Refreshed {
+            key: keys.get(sender).copied(),
+            truncated,
+            pin_refused: pin_refused.contains(sender),
+        };
         let mut state = self.state.lock().expect("frame auth state lock");
         state.roster = Some(CachedRoster {
             fetched_at_ms: started_at_ms,
             keys,
+            pin_refused,
             truncated,
         });
         state.roster_gen += 1;
         state.last_failure = None;
         Ok(result)
+    }
+}
+
+impl Refreshed {
+    /// The refusal for a sender that has no usable key: a pin mismatch when the
+    /// roster did serve the sender but with other keys, otherwise unknown.
+    fn absent(&self, sender: &str) -> AuthError {
+        if self.pin_refused {
+            AuthError::PinMismatch {
+                sender_device_id: sender.to_string(),
+            }
+        } else {
+            AuthError::UnknownSender {
+                sender_device_id: sender.to_string(),
+                roster_truncated: self.truncated,
+            }
+        }
     }
 }
 
@@ -1533,13 +1680,18 @@ mod tests {
         assert_err!(f.live(f.good()).await, AuthError::RosterUnavailable(_));
     }
 
-    /// The roster key for A rotates while the cache still holds the old one.
+    /// The roster key for A changes while the cache still holds the old one.
+    /// Before L1 key pinning this was "rotation": one refetch and the new key
+    /// was accepted. A hub cannot be told apart from a rotation, and a hostile
+    /// one could use it to substitute a key (XREVIEW-7 R1-bis), so with pins
+    /// (S1 ruling 5) the new key is **refused** until an authorised rotation
+    /// exists (stage L2 and later). The refusal costs exactly one refetch.
     #[tokio::test]
-    async fn a_rotated_roster_key_is_picked_up_with_exactly_one_refetch() {
+    async fn a_changed_roster_key_is_refused_by_the_pin_after_exactly_one_refetch() {
         let f = fx();
         f.live(f.good())
             .await
-            .expect("primes the cache with A's old key");
+            .expect("primes the cache with A's key, and pins it");
         assert_eq!(f.fetches(), 1);
 
         let new_a = DeviceKeypair::generate();
@@ -1550,15 +1702,16 @@ mod tests {
             .insert(A.to_string(), new_a.public_key_bytes());
         let t = f.own_topic();
 
-        // A frame signed with the NEW key verifies after one refetch.
+        // A frame signed with the NEW key: the cached (pinned) key fails the
+        // signature, one refetch serves the new key, and the pin refuses it.
         let d = f.delivery(f.frame(&new_a, A, &t, f.now()), &t, A);
-        let ok = f.live(d).await.expect("new key accepted");
-        assert_eq!(ok.sender_public_key, new_a.public_key_bytes());
+        assert_err!(f.live(d).await, AuthError::PinMismatch { .. });
         assert_eq!(f.fetches(), 2);
 
-        // The retired key no longer verifies, on the same fresh data.
+        // The pinned key's frames are refused too while the roster serves the
+        // other key (the denial of service the design names).
         let d = f.delivery(f.frame(&f.a, A, &t, f.now()), &t, A);
-        assert_err!(f.live(d).await, AuthError::BadSignature { .. });
+        assert_err!(f.live(d).await, AuthError::PinMismatch { .. });
     }
 
     #[tokio::test]

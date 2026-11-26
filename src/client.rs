@@ -1138,6 +1138,11 @@ pub struct FabricClient {
     /// (XREVIEW-7 R1): it is the approver's own view, which a hub that can
     /// omit a device from one roster reply cannot rewrite.
     known_devices: Mutex<std::collections::HashSet<String>>,
+    /// L1 receiver key pinning (`crate::pin_store`): every verified roster this
+    /// client fetches is recorded here, and an entry that disagrees with a pin
+    /// is refused. An in-memory book unless the application supplies a
+    /// persistent one ([`FabricClient::with_pin_book`]).
+    pins: Arc<crate::pin_store::PinBook>,
 }
 
 impl FabricClient {
@@ -1327,11 +1332,48 @@ impl FabricClient {
         });
 
         let known_devices = Mutex::new(std::collections::HashSet::from([device_id.to_string()]));
+        let pins = Arc::new(crate::pin_store::PinBook::in_memory(
+            session.account_id.clone(),
+        ));
         Ok(Self {
             core,
             session,
             known_devices,
+            pins,
         })
+    }
+
+    /// Use `book` (typically over a [`FilePinStorage`](crate::pin_store::FilePinStorage)
+    /// or the application's own [`PinStorage`](crate::pin_store::PinStorage))
+    /// instead of the default **in-memory** pin book.
+    ///
+    /// A client always pins what it verifies ([`fetch_roster`](Self::fetch_roster),
+    /// [`seal_to_devices`](Self::seal_to_devices), [`pair_approve`](Self::pair_approve));
+    /// the default book just forgets everything when the process exits, which
+    /// restores the XREVIEW-7 R1 hole after every restart. Share the same
+    /// `Arc` with the [`FrameAuthenticator`] (a
+    /// [`ClientRoster`](crate::ClientRoster) already does). Refuses a book for
+    /// another account.
+    pub fn with_pin_book(
+        mut self,
+        book: Arc<crate::pin_store::PinBook>,
+    ) -> Result<Self, FabricError> {
+        if book.account_id() != self.session.account_id {
+            return Err(FabricError::PinStore(
+                crate::pin_store::PinStoreError::WrongAccount {
+                    stored: book.account_id().to_string(),
+                    expected: self.session.account_id.clone(),
+                },
+            ));
+        }
+        self.pins = book;
+        Ok(self)
+    }
+
+    /// This client's pin book (the default in-memory one, or what
+    /// [`with_pin_book`](Self::with_pin_book) installed).
+    pub fn pins(&self) -> &Arc<crate::pin_store::PinBook> {
+        &self.pins
     }
 
     /// Facts about this session (account, other devices' presence at Hello).
@@ -1882,6 +1924,16 @@ impl FabricClient {
     /// only through a verified `TransitionAttestation` chaining from it —
     /// never on the hub's word alone.
     ///
+    /// **Key pinning (S1 ruling 5, stage L1).** The reply is also run through
+    /// this client's [`PinBook`](crate::pin_store::PinBook): every v2 entry
+    /// with no pin is pinned (trust on first use against a roster just verified
+    /// to the root; see [`crate::pin_store`]) and an entry whose keys differ
+    /// from its pin is **removed from the result** and reported through
+    /// [`PinBook::mismatches`](crate::pin_store::PinBook::mismatches). So a
+    /// wrap target or a content-key grantor taken from this result already
+    /// agrees with the pins. If the pin store cannot be read or written the
+    /// call fails with [`FabricError::PinStore`].
+    ///
     /// Every entry in the returned [`crate::roster::RosterFetch`] has
     /// already passed all seven §5.4.5 checks; an entry that fails any of
     /// them is absent from the result, not present-with-a-warning. A
@@ -1889,6 +1941,28 @@ impl FabricClient {
     /// surfaces as `Err` rather than an empty result — see
     /// [`crate::roster::verify_roster`]'s docs.
     pub async fn fetch_roster(
+        &self,
+        device_ids: &[String],
+        known_authority_root_pubkey: &[u8; 32],
+    ) -> Result<crate::roster::RosterFetch, FabricError> {
+        let mut verified = self
+            .fetch_roster_unpinned(device_ids, known_authority_root_pubkey)
+            .await?;
+        // L1 key pinning: record a pin for every v2 entry not seen before and
+        // drop every entry that disagrees with its pin (S1 ruling 5). A store
+        // that cannot be used is an error, never "no pins".
+        let filtered = self
+            .pins
+            .filter_roster(std::mem::take(&mut verified.entries))?;
+        verified.entries = filtered.entries;
+        Ok(verified)
+    }
+
+    /// [`fetch_roster`](Self::fetch_roster) without the pin filter: the
+    /// verified roster exactly as the hub served it. Crate-private on purpose.
+    /// The frame authenticator applies the pins itself, so that it can tell
+    /// "refused by a pin" from "not in the roster".
+    pub(crate) async fn fetch_roster_unpinned(
         &self,
         device_ids: &[String],
         known_authority_root_pubkey: &[u8; 32],
@@ -1940,7 +2014,11 @@ impl FabricClient {
     /// 1. it is a canonical UUIDv4 (what the hub mints), which rules out the
     ///    fixed ids (`device-0`) and every human-chosen label;
     /// 2. it is not an id this client already knows (its own, a verified roster
-    ///    entry seen earlier, a device it approved, a seeded id);
+    ///    entry seen earlier, a device it approved, a seeded id) and **not an id
+    ///    pinned** in this client's [`PinBook`](crate::pin_store::PinBook), which
+    ///    is the persistent form of that set (L1; a persistent book carries it
+    ///    across sessions and restarts, so a hub that omits the device from this
+    ///    session's rosters cannot make it look new);
     /// 3. the hub's roster, asked for that id, serves **no entry for it**,
     ///    verified or not (presence is all that matters: an entry that would
     ///    not verify still means the id is taken). If the roster cannot be
@@ -1974,6 +2052,14 @@ impl FabricClient {
             .contains(new_device_id)
         {
             return Err(taken("this device already knows it"));
+        }
+        // L1: an id pinned by an earlier verified roster, possibly in another
+        // session or before a restart. This is the approver's persisted
+        // known-id set, which no roster reply a hub chooses can rewrite.
+        if self.pins.is_pinned(new_device_id) {
+            return Err(FabricError::DeviceIdPinned {
+                device_id: new_device_id.to_string(),
+            });
         }
         let body = self
             .core
@@ -2058,6 +2144,22 @@ impl FabricClient {
         // it. `account_id` comes from this device's own session, never from
         // anything wire-supplied — that is what binds each record to this
         // household.
+        //
+        // L1: wrap only to entries that agree with their pins (the same filter
+        // `fetch_roster` applied; running it again here covers a roster the
+        // caller assembled itself). Wrapping the content key to a substituted
+        // sealing key would be a confidentiality break, worse than a forged
+        // frame, so a disagreeing target is dropped, not wrapped.
+        let by_id: std::collections::HashMap<_, _> = roster
+            .iter()
+            .map(|e| (e.device_id.clone(), e.clone()))
+            .collect();
+        let agreeing = self.pins.filter_roster(by_id)?.entries;
+        let roster: Vec<_> = roster
+            .iter()
+            .filter(|e| agreeing.contains_key(&e.device_id))
+            .cloned()
+            .collect();
         crate::content_key::seal_content_key_to_roster(
             grantor_identity,
             content_key,
@@ -2065,7 +2167,7 @@ impl FabricClient {
             epoch,
             &self.session.account_id,
             authority_root_pubkey,
-            roster,
+            &roster,
         )
     }
 
