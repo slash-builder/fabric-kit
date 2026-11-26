@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::error::FabricError;
+use crate::frame_sig::{AuthError, AuthenticatedDelivery, DeliveryOrigin, FrameAuthenticator};
 use crate::pairing::DeviceKeypair;
 use crate::raw::{RawFrame, StrictOpenError, SESSION_TAG_MIN};
 use crate::transport::{self, TransportRx, TransportTx};
@@ -161,13 +162,37 @@ pub struct PublishReceipt {
 pub struct Subscription {
     pub subscription_id: String,
     pub topic: String,
-    rx: mpsc::Receiver<Delivery>,
+    rx: mpsc::Receiver<Inbound>,
+}
+
+/// What the read task hands a subscription: the delivery and the one wire
+/// fact `Delivery` does not carry (`DDeliver.retained`).
+struct Inbound {
+    delivery: Delivery,
+    retained: bool,
 }
 
 impl Subscription {
     /// Receive next delivery from subscription.
     pub async fn next(&mut self) -> Option<Delivery> {
-        self.rx.recv().await
+        self.rx.recv().await.map(|i| i.delivery)
+    }
+
+    /// [`next`](Self::next), plus how the delivery arrived: a live publish
+    /// ([`DeliveryOrigin::Live`]) or a retained last value replayed at
+    /// subscribe time ([`DeliveryOrigin::RetainedReplay`], from
+    /// `DDeliver.retained`). `Delivery` itself does not carry that bit, so the
+    /// authenticated receive path needs this method to tell the two apart
+    /// ([`open_authenticated`](Self::open_authenticated), step 3).
+    pub async fn next_with_origin(&mut self) -> Option<(Delivery, DeliveryOrigin)> {
+        self.rx.recv().await.map(|i| {
+            let origin = if i.retained {
+                DeliveryOrigin::RetainedReplay
+            } else {
+                DeliveryOrigin::Live
+            };
+            (i.delivery, origin)
+        })
     }
 
     /// Decrypt a sealed delivery (E1) if encrypted with qr.seal/box sentinel.
@@ -259,12 +284,11 @@ impl Subscription {
     /// sibling's id and the stamp follows. Sender authentication is a
     /// separate piece of work.
     ///
-    // TODO(sender-auth): the sender check plugs in HERE, after the seal opens
-    // and before the plaintext is returned: verify an in-seal signature by
-    // `delivery.sender_device_id` against a roster-verified key (or rely on a
-    // hub that mandates proof-of-possession). Deliberately not done in S1a.
-    // The marker test is `sender_check_plugs_in_at_open_strict` in
-    // tests/live_hearth_sdk_primitives.rs.
+    /// **Sender authentication is
+    /// [`open_authenticated`](Self::open_authenticated)** (S1c), a separate
+    /// method: this one is unchanged and still proves only "some household
+    /// member sealed it". A receiver that acts on *who* sent a frame must use
+    /// `open_authenticated`.
     pub fn open_strict(
         &self,
         delivery: Delivery,
@@ -289,9 +313,48 @@ impl Subscription {
             ..delivery
         })
     }
+
+    /// Open a sealed delivery **and authenticate who sent it** (S1c, layer B
+    /// of the Hearth sender-authentication design): the sealed frame must
+    /// carry an Ed25519 signature by `delivery.sender_device_id` that verifies
+    /// against the **verified roster**, inside the freshness window, and not
+    /// seen before. Ten checks, in a fixed order, each failing closed with its
+    /// own [`AuthError`] variant: see [`crate::frame_sig`] for the table.
+    ///
+    /// `origin` says how `delivery` arrived: pass what
+    /// [`next_with_origin`](Self::next_with_origin) returned, or
+    /// [`DeliveryOrigin::CatchUp`] for a member of a
+    /// [`FabricClient::catch_up`] page. Anything but `Live` is refused.
+    ///
+    /// Unlike [`open_strict`](Self::open_strict) this is `async` (a miss in the
+    /// roster cache refetches the roster) and needs a
+    /// [`FrameAuthenticator`], which owns the roster cache and the replay
+    /// memory. Pair it with
+    /// [`FabricClient::publish_signed_typed_no_retain`] on the sending side.
+    ///
+    /// `open_strict` and `decrypt_if_sealed` are unchanged.
+    pub async fn open_authenticated(
+        &self,
+        delivery: Delivery,
+        origin: DeliveryOrigin,
+        content_key: &crate::sealing::SymmetricKey,
+        authenticator: &FrameAuthenticator,
+    ) -> Result<AuthenticatedDelivery, AuthError> {
+        authenticator
+            .authenticate(delivery, origin, &self.topic, content_key)
+            .await
+    }
 }
 
 /// One page of `TCatchUp` results.
+///
+/// **A catch-up page is never live.** Its deliveries are plain [`Delivery`]
+/// values, indistinguishable by type from live ones: to authenticate one, pass
+/// [`DeliveryOrigin::CatchUp`] to [`Subscription::open_authenticated`] (which
+/// refuses it as `NotLive`). Passing `Live` for a member of a page is a
+/// caller error that nothing in the types prevents (XREVIEW-6 N1; a distinct
+/// type is a breaking change to this struct and to `next_with_origin`, left
+/// for a decision).
 #[derive(Debug, Clone)]
 pub struct CatchUp {
     /// The retained deliveries after `since_ms`, oldest first as the hub
@@ -396,6 +459,14 @@ pub struct PairClaimNotice {
     /// claim time (a v2 claim); `None` for a pre-F7 (v1) claim. Relayed
     /// verbatim from `DPairClaim` — the hub neither mints nor rewrites
     /// these fields.
+    ///
+    /// **`None` cannot be approved any more** (S1 ruling 10, 2026-11-26):
+    /// [`FabricClient::pair_approve`] returns
+    /// [`FabricError::PairingFormatRetired`] for it, and a current hub no
+    /// longer relays such a claim at all. The field stays an `Option` because
+    /// it mirrors the wire (a hostile or old hub can still send one), so a UI
+    /// should check it and tell the user to update the other device rather
+    /// than offer an approval that will be refused.
     pub sealing: Option<PairClaimSealing>,
 }
 
@@ -442,7 +513,9 @@ impl PairClaimNotice {
     /// material at all: there is no binding to check, and that absence is
     /// itself visible to the caller as `sealing == None`. It is **not**
     /// treated as a silent pass for a claim that *does* carry sealing
-    /// material.
+    /// material. (`Ok` here does not make a v1 claim approvable:
+    /// [`FabricClient::pair_approve`] refuses it as
+    /// [`FabricError::PairingFormatRetired`].)
     ///
     /// [`FabricClient::pair_approve`] calls this itself and refuses to sign
     /// on failure, so callers do not need to invoke it to be safe — only to
@@ -763,9 +836,9 @@ struct Shared {
     /// Outstanding request tags → reply channels.
     pending: Mutex<HashMap<u32, ReplyTx>>,
     /// Subscribes in flight: tag → the delivery channel to register on RSubscribe.
-    pending_subs: Mutex<HashMap<u32, mpsc::Sender<Delivery>>>,
+    pending_subs: Mutex<HashMap<u32, mpsc::Sender<Inbound>>>,
     /// Live subscriptions: subscription_id → delivery channel.
-    subs: Mutex<HashMap<String, mpsc::Sender<Delivery>>>,
+    subs: Mutex<HashMap<String, mpsc::Sender<Inbound>>>,
     /// `TPair(INITIATE)`/`TPair(CLAIM)` in flight: tag → the waiter to
     /// rekey into `pending_pair_events` once the reply reveals the
     /// hub-generated `pair_session_id`. Mirrors `pending_subs`'s
@@ -1058,6 +1131,18 @@ fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn Transpo
 pub struct FabricClient {
     core: Core,
     session: SessionInfo,
+    /// Device ids this client has seen vouched for in this session: its own,
+    /// every id in a verified roster it fetched, every device it approved, and
+    /// whatever the application seeded ([`FabricClient::note_known_devices`]).
+    /// `pair_approve` refuses to sign an attestation for any of them
+    /// (XREVIEW-7 R1): it is the approver's own view, which a hub that can
+    /// omit a device from one roster reply cannot rewrite.
+    known_devices: Mutex<std::collections::HashSet<String>>,
+    /// L1 receiver key pinning (`crate::pin_store`): every verified roster this
+    /// client fetches is recorded here, and an entry that disagrees with a pin
+    /// is refused. An in-memory book unless the application supplies a
+    /// persistent one ([`FabricClient::with_pin_book`]).
+    pins: Arc<crate::pin_store::PinBook>,
 }
 
 impl FabricClient {
@@ -1108,6 +1193,25 @@ impl FabricClient {
         Self::connect_over_inner(tx, rx, bearer_token, device_id, Some(signer)).await
     }
 
+    /// [`connect_signed`](Self::connect_signed) over any transport pair: the
+    /// signed counterpart of [`connect_over`](Self::connect_over), for in-memory
+    /// mocks and for tests that put a hostile relay between a device and the
+    /// hub.
+    pub async fn connect_signed_over(
+        tx_half: Box<dyn TransportTx>,
+        rx_half: Box<dyn TransportRx>,
+        bearer_token: &str,
+        device_id: &str,
+        account_id: &str,
+        keypair: &DeviceKeypair,
+    ) -> Result<Self, FabricError> {
+        let signer = DeviceSigner {
+            account_id,
+            keypair,
+        };
+        Self::connect_over_inner(tx_half, rx_half, bearer_token, device_id, Some(signer)).await
+    }
+
     async fn connect_over_inner(
         tx_half: Box<dyn TransportTx>,
         rx_half: Box<dyn TransportRx>,
@@ -1145,6 +1249,18 @@ impl FabricClient {
         // Device proof-of-possession: sign (challenge ‖ account_id ‖ device_id)
         // with the device key, when both a signer and a challenge are present.
         // No challenge → no signature (graceful fallback to bearer-only).
+        // XREVIEW-7 R4: a challenge is exactly 32 bytes (what the hub issues).
+        // The signed material is `challenge ‖ account ‖ device` with no
+        // context string and no length prefix, so a hub that picked a longer
+        // or shorter "challenge" would choose how that message divides into
+        // fields. Anything but empty (no proof asked for) or 32 bytes is
+        // refused when this client is going to sign.
+        if signer.is_some() && !hello_challenge.is_empty() && hello_challenge.len() != 32 {
+            return Err(FabricError::Protocol(format!(
+                "refusing to sign a Hello challenge of {} bytes (a challenge is 32 bytes)",
+                hello_challenge.len()
+            )));
+        }
         let device_key_signature = match &signer {
             Some(s) if !hello_challenge.is_empty() => {
                 let mut msg = Vec::with_capacity(
@@ -1215,7 +1331,49 @@ impl FabricClient {
             }
         });
 
-        Ok(Self { core, session })
+        let known_devices = Mutex::new(std::collections::HashSet::from([device_id.to_string()]));
+        let pins = Arc::new(crate::pin_store::PinBook::in_memory(
+            session.account_id.clone(),
+        ));
+        Ok(Self {
+            core,
+            session,
+            known_devices,
+            pins,
+        })
+    }
+
+    /// Use `book` (typically over a [`FilePinStorage`](crate::pin_store::FilePinStorage)
+    /// or the application's own [`PinStorage`](crate::pin_store::PinStorage))
+    /// instead of the default **in-memory** pin book.
+    ///
+    /// A client always pins what it verifies ([`fetch_roster`](Self::fetch_roster),
+    /// [`seal_to_devices`](Self::seal_to_devices), [`pair_approve`](Self::pair_approve));
+    /// the default book just forgets everything when the process exits, which
+    /// restores the XREVIEW-7 R1 hole after every restart. Share the same
+    /// `Arc` with the [`FrameAuthenticator`] (a
+    /// [`ClientRoster`](crate::ClientRoster) already does). Refuses a book for
+    /// another account.
+    pub fn with_pin_book(
+        mut self,
+        book: Arc<crate::pin_store::PinBook>,
+    ) -> Result<Self, FabricError> {
+        if book.account_id() != self.session.account_id {
+            return Err(FabricError::PinStore(
+                crate::pin_store::PinStoreError::WrongAccount {
+                    stored: book.account_id().to_string(),
+                    expected: self.session.account_id.clone(),
+                },
+            ));
+        }
+        self.pins = book;
+        Ok(self)
+    }
+
+    /// This client's pin book (the default in-memory one, or what
+    /// [`with_pin_book`](Self::with_pin_book) installed).
+    pub fn pins(&self) -> &Arc<crate::pin_store::PinBook> {
+        &self.pins
     }
 
     /// Facts about this session (account, other devices' presence at Hello).
@@ -1581,6 +1739,43 @@ impl FabricClient {
             .await
     }
 
+    /// Sealed, **signed**, and not retained (S1c): the sending half of sender
+    /// authentication. Like
+    /// [`publish_encrypted_typed_no_retain`](Self::publish_encrypted_typed_no_retain),
+    /// but the frame carries `flags` bit 1 and a signature by `identity` over
+    /// the header, topic, this session's device id, a timestamp and a digest of
+    /// the content (`qr-frame-sig-v1`, [`crate::frame_sig`]). The receiver
+    /// checks it with [`Subscription::open_authenticated`].
+    ///
+    /// `identity` MUST be the key registered for this session's device id.
+    /// There is deliberately no retained variant: a signed request is
+    /// ephemeral traffic.
+    ///
+    /// **Never send this toward a reader that has not been upgraded.** An
+    /// older `decode_frame` denies bit 1 (fail closed, by design), so such a
+    /// reader drops the frame, and the typed/untyped decrypt paths in this
+    /// crate that predate S1c do the same.
+    pub async fn publish_signed_typed_no_retain(
+        &self,
+        topic: &str,
+        content_key: &crate::sealing::SymmetricKey,
+        key_id: [u8; 16],
+        identity: &DeviceKeypair,
+        payload_type: &str,
+        plaintext: &[u8],
+    ) -> Result<PublishReceipt, FabricError> {
+        let frame = crate::frame_sig::encode_signed_frame(
+            content_key,
+            key_id,
+            topic,
+            &crate::frame_sig::FrameSigner::new(&self.session.device_id, identity, now_ms()),
+            Some(payload_type),
+            plaintext,
+        )?;
+        self.publish_no_retain(topic, frame, Some("qr.seal/box".to_string()))
+            .await
+    }
+
     /// `TCatchUp` for a live subscription: the retained deliveries on its topic
     /// with `server_time_ms > since_ms`, at most `limit` (the hub may return
     /// fewer) (S1a). The subscription is what authorises the topic, so a
@@ -1729,6 +1924,20 @@ impl FabricClient {
     /// only through a verified `TransitionAttestation` chaining from it —
     /// never on the hub's word alone.
     ///
+    /// **Key pinning (S1 ruling 5, stage L1).** The reply is also run through
+    /// this client's [`PinBook`](crate::pin_store::PinBook): every v2 entry
+    /// with no pin is pinned (trust on first use against a roster just verified
+    /// to the root; see [`crate::pin_store`]) and an entry whose keys differ
+    /// from its pin is **removed from the result** and reported through
+    /// [`PinBook::mismatches`](crate::pin_store::PinBook::mismatches). So a
+    /// wrap target or a content-key grantor taken from this result already
+    /// agrees with the pins. If the pin store cannot be read or written the
+    /// call fails with [`FabricError::PinStore`].
+    ///
+    /// **v1-attested entries are dropped from the result** (XREVIEW-8 V2): a v1
+    /// attestation does not bind the device id, v1 pairing is off, and such a
+    /// device is neither a sender, a wrap target nor a content-key grantor.
+    ///
     /// Every entry in the returned [`crate::roster::RosterFetch`] has
     /// already passed all seven §5.4.5 checks; an entry that fails any of
     /// them is absent from the result, not present-with-a-warning. A
@@ -1736,6 +1945,34 @@ impl FabricClient {
     /// surfaces as `Err` rather than an empty result — see
     /// [`crate::roster::verify_roster`]'s docs.
     pub async fn fetch_roster(
+        &self,
+        device_ids: &[String],
+        known_authority_root_pubkey: &[u8; 32],
+    ) -> Result<crate::roster::RosterFetch, FabricError> {
+        let mut verified = self
+            .fetch_roster_unpinned(device_ids, known_authority_root_pubkey)
+            .await?;
+        // L1 key pinning: record a pin for every v2 entry not seen before and
+        // drop every entry that disagrees with its pin (S1 ruling 5). A store
+        // that cannot be used is an error, never "no pins".
+        let filtered = self
+            .pins
+            .filter_roster(std::mem::take(&mut verified.entries))?;
+        verified.entries = filtered.entries;
+        // v1-attested entries are neither wrap targets nor frame senders, and
+        // (XREVIEW-8 V2) not grantors either; v1 pairing is off. Drop them here
+        // so nothing downstream can mistake one for a verified device. They are
+        // still *known* (`note_known_devices` ran on the unfiltered roster), so
+        // the approver will not reuse their ids.
+        verified.entries.retain(|_, e| e.sealing.is_some());
+        Ok(verified)
+    }
+
+    /// [`fetch_roster`](Self::fetch_roster) without the pin filter: the
+    /// verified roster exactly as the hub served it. Crate-private on purpose.
+    /// The frame authenticator applies the pins itself, so that it can tell
+    /// "refused by a pin" from "not in the roster".
+    pub(crate) async fn fetch_roster_unpinned(
         &self,
         device_ids: &[String],
         known_authority_root_pubkey: &[u8; 32],
@@ -1754,11 +1991,106 @@ impl FabricClient {
                 )))
             }
         };
-        crate::roster::verify_roster(
+        let verified = crate::roster::verify_roster(
             &reply,
             known_authority_root_pubkey,
             &self.session.account_id,
-        )
+        )?;
+        self.note_known_devices(verified.entries.keys().cloned());
+        Ok(verified)
+    }
+
+    /// Record device ids this application knows to exist (for example from its
+    /// own persisted device list), so [`pair_approve`](Self::pair_approve)
+    /// will never sign a v2 attestation that gives a new device one of them.
+    /// A client also learns ids by itself: its own, those in a verified
+    /// [`fetch_roster`](Self::fetch_roster), and those it approves.
+    pub fn note_known_devices<I>(&self, ids: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        if let Ok(mut known) = self.known_devices.lock() {
+            known.extend(ids);
+        }
+    }
+
+    /// XREVIEW-7 R1. The hub mints the new device's id at CLAIM and relays it,
+    /// and a v2 attestation binds that id to the claimant's keys. An id the
+    /// hub reuses from an existing device would let it later serve only the
+    /// new, attacker-held entry for that device, with one copy so no
+    /// duplicate-id rule could notice. So before signing, the approver
+    /// establishes that the id is unused:
+    ///
+    /// 1. it is a canonical UUIDv4 (what the hub mints), which rules out the
+    ///    fixed ids (`device-0`) and every human-chosen label;
+    /// 2. it is not an id this client already knows (its own, a verified roster
+    ///    entry seen earlier, a device it approved, a seeded id) and **not an id
+    ///    pinned** in this client's [`PinBook`](crate::pin_store::PinBook), which
+    ///    is the persistent form of that set (L1; a persistent book carries it
+    ///    across sessions and restarts, so a hub that omits the device from this
+    ///    session's rosters cannot make it look new);
+    /// 3. the hub's roster, asked for that id, serves **no entry for it**,
+    ///    verified or not (presence is all that matters: an entry that would
+    ///    not verify still means the id is taken). If the roster cannot be
+    ///    fetched the approval is refused: fail closed.
+    ///
+    /// This is not airtight against a hub that **omits** an existing device
+    /// from this one reply and whose id this client has never seen; no check
+    /// that asks the hub can be, and verifying the entries would not help (it
+    /// authenticates what is served, not what is left out). Seeding the
+    /// application's own device list with
+    /// [`note_known_devices`](Self::note_known_devices) is what closes that.
+    async fn ensure_new_device_id_is_unused(&self, new_device_id: &str) -> Result<(), FabricError> {
+        let canonical = uuid::Uuid::parse_str(new_device_id)
+            .ok()
+            .filter(|u| u.get_version_num() == 4 && u.hyphenated().to_string() == new_device_id);
+        if canonical.is_none() {
+            return Err(FabricError::Protocol(format!(
+                "refusing to approve: new_device_id {new_device_id:?} is not a canonical UUIDv4 \
+                 (the hub mints these; anything else may be an existing device's id)"
+            )));
+        }
+        let taken = |why: &str| {
+            FabricError::Protocol(format!(
+                "refusing to approve: new_device_id {new_device_id} is already in use ({why})"
+            ))
+        };
+        if self
+            .known_devices
+            .lock()
+            .map_err(|_| FabricError::Protocol("known-devices lock poisoned".into()))?
+            .contains(new_device_id)
+        {
+            return Err(taken("this device already knows it"));
+        }
+        // L1: an id pinned by an earlier verified roster, possibly in another
+        // session or before a restart. This is the approver's persisted
+        // known-id set, which no roster reply a hub chooses can rewrite.
+        if self.pins.is_pinned(new_device_id) {
+            return Err(FabricError::DeviceIdPinned {
+                device_id: new_device_id.to_string(),
+            });
+        }
+        let body = self
+            .core
+            .request(Body::TRoster(v1::TRoster {
+                device_ids: vec![new_device_id.to_string()],
+            }))
+            .await
+            .map_err(|e| {
+                FabricError::Protocol(format!(
+                    "refusing to approve: could not establish that new_device_id is unused: {e}"
+                ))
+            })?;
+        match body {
+            Body::RRoster(r) if r.entries.iter().any(|e| e.device_id == new_device_id) => {
+                Err(taken("the roster serves an entry for it"))
+            }
+            Body::RRoster(_) => Ok(()),
+            other => Err(FabricError::Protocol(format!(
+                "refusing to approve: expected RRoster, got {other:?}"
+            ))),
+        }
     }
 
     /// Seal a household content key to every eligible device on a
@@ -1822,6 +2154,37 @@ impl FabricClient {
         // it. `account_id` comes from this device's own session, never from
         // anything wire-supplied — that is what binds each record to this
         // household.
+        //
+        // L1: wrap only to entries that agree with their pins (the same filter
+        // `fetch_roster` applied; running it again here covers a roster the
+        // caller assembled itself). Wrapping the content key to a substituted
+        // sealing key would be a confidentiality break, worse than a forged
+        // frame, so a disagreeing target is dropped, not wrapped.
+        //
+        // The list is refused if it repeats a device id (XREVIEW-8 P1): with two
+        // entries for one id the filter would have to choose, and `[attacker,
+        // genuine]` once kept both. And an entry is kept only if **its own**
+        // keys are the ones that agreed, not merely because its id did.
+        let mut by_id = std::collections::HashMap::with_capacity(roster.len());
+        for e in roster {
+            if by_id.insert(e.device_id.clone(), e.clone()).is_some() {
+                return Err(FabricError::Protocol(format!(
+                    "refusing to seal: the roster list names device {} more than once",
+                    e.device_id
+                )));
+            }
+        }
+        let agreeing = self.pins.filter_roster(by_id)?.entries;
+        let roster: Vec<_> = roster
+            .iter()
+            .filter(|e| {
+                agreeing.get(&e.device_id).is_some_and(|a| {
+                    a.ed25519_pubkey == e.ed25519_pubkey
+                        && a.sealing.map(|s| s.x25519_pubkey) == e.sealing.map(|s| s.x25519_pubkey)
+                })
+            })
+            .cloned()
+            .collect();
         crate::content_key::seal_content_key_to_roster(
             grantor_identity,
             content_key,
@@ -1829,7 +2192,7 @@ impl FabricClient {
             epoch,
             &self.session.account_id,
             authority_root_pubkey,
-            roster,
+            &roster,
         )
     }
 
@@ -2109,21 +2472,43 @@ impl FabricClient {
     /// paired. See `DeviceKeypair`'s docs for why a device with no key of
     /// its own (never itself paired) cannot approve anything.
     ///
-    /// **F7.** Which material gets signed is decided by `notice`, never by
-    /// this device: `notice.sealing.is_some()` is exactly the same fact the
-    /// hub itself used to decide the session is v2 (`DPairClaim` relays the
-    /// `TPairClaim` sealing fields verbatim), so this can never drift from
-    /// what the hub will verify against. `Some` →
-    /// [`crate::attestation::sign_attestation_v2`], covering
+    /// **v2 only.** The signature is always the F7 v2 attestation
+    /// ([`crate::attestation::sign_attestation_v2`]), covering
     /// `notice.new_device_id`, the claimed Ed25519 identity key, and the
-    /// claimed X25519 sealing key. `None` → the pre-F7 bare-pubkey v1
-    /// signature, unchanged.
+    /// claimed X25519 sealing key. A claim with **no sealing key** (the
+    /// retired v1 format: a bare-key signature, no context string, no device
+    /// id) is refused with [`FabricError::PairingFormatRetired`] before
+    /// anything is signed or sent (S1 ruling 10, 2026-11-26; XREVIEW-6 F1/F2
+    /// are where the v1 path's holes came from). A hub that strips the sealing
+    /// key from `DPairClaim` therefore gets a refusal, never a v1 signature.
+    ///
+    /// **Refused before anything is signed** (XREVIEW-6 F1, XREVIEW-7 R1): a
+    /// `new_device_pubkey` that is not 32 bytes, and a `new_device_id` that
+    /// is not a canonical UUIDv4 or that is already in use (see
+    /// [`note_known_devices`](Self::note_known_devices); the roster is asked,
+    /// and an unanswered question is a refusal).
     pub async fn pair_approve(
         &self,
         pair_session_id: &str,
         keypair: &DeviceKeypair,
         notice: &PairClaimNotice,
     ) -> Result<PairApproved, FabricError> {
+        // S1 ruling 10: the v1 format is off. Checked first: it is the
+        // cheapest refusal and the one a caller most needs to read.
+        let Some(sealing) = &notice.sealing else {
+            return Err(FabricError::PairingFormatRetired);
+        };
+
+        // XREVIEW-8 P3. The approver is the role the R1 omission attack targets,
+        // and an in-memory pin book is empty again after a restart. Refuse to
+        // sign on one unless the caller opted in by name
+        // (`PinBook::in_memory_unsafe_for_approvals`).
+        if !self.pins.approvals_allowed() {
+            return Err(FabricError::PinStore(
+                crate::pin_store::PinStoreError::NotDurable,
+            ));
+        }
+
         // QR-231. Before signing anything, establish that the sealing key
         // travelling with this claim is actually vouched for by the
         // claiming device's own identity key. Approving is the moment this
@@ -2137,46 +2522,50 @@ impl FabricClient {
         // here, not passed through for a roster reader to reject later.
         notice.verify_sealing_binding()?;
 
+        // XREVIEW-6 F1. A device identity key is 32 bytes; anything else is
+        // refused before anything is signed or sent.
+        if notice.new_device_pubkey.len() != 32 {
+            return Err(FabricError::Protocol(format!(
+                "refusing to approve: new_device_pubkey is {} bytes, not a 32-byte Ed25519 key",
+                notice.new_device_pubkey.len()
+            )));
+        }
+
+        // XREVIEW-7 R1: a v2 attestation binds `new_device_id`; make sure it is
+        // not an existing device's.
+        self.ensure_new_device_id_is_unused(&notice.new_device_id)
+            .await?;
+
         let signed_at_ms = now_ms();
-        let signature = match &notice.sealing {
-            Some(sealing) => {
-                let ed25519_pubkey: [u8; 32] = notice
-                    .new_device_pubkey
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| {
-                        FabricError::Protocol(
-                            "new_device_pubkey must be 32 bytes for a v2 attestation".into(),
-                        )
-                    })?;
-                let x25519_pubkey: [u8; 32] =
-                    sealing.x25519_pubkey.as_slice().try_into().map_err(|_| {
-                        FabricError::Protocol(
-                            "new_device_sealing_pubkey must be 32 bytes for a v2 attestation"
-                                .into(),
-                        )
-                    })?;
-                crate::attestation::sign_attestation_v2(
-                    keypair,
-                    &notice.new_device_id,
-                    &ed25519_pubkey,
-                    &x25519_pubkey,
-                    signed_at_ms,
-                )
-                .ok_or_else(|| {
+        let ed25519_pubkey: [u8; 32] =
+            notice
+                .new_device_pubkey
+                .as_slice()
+                .try_into()
+                .map_err(|_| {
                     FabricError::Protocol(
-                        "failed to build v2 attestation material (new_device_id too long)".into(),
+                        "new_device_pubkey must be 32 bytes for a v2 attestation".into(),
                     )
-                })?
-                .to_vec()
-            }
-            // Pre-F7 (v1) claim: the bare identity-key signature, unchanged
-            // from before F7 landed. `signed_at_ms` is inside the v2
-            // material only — the hub ignores it on this path — so sending
-            // `now_ms()` here is a harmless placeholder, not a claim that
-            // this branch produces a v2 attestation.
-            None => keypair.sign(&notice.new_device_pubkey).to_vec(),
-        };
+                })?;
+        let x25519_pubkey: [u8; 32] =
+            sealing.x25519_pubkey.as_slice().try_into().map_err(|_| {
+                FabricError::Protocol(
+                    "new_device_sealing_pubkey must be 32 bytes for a v2 attestation".into(),
+                )
+            })?;
+        let signature = crate::attestation::sign_attestation_v2(
+            keypair,
+            &notice.new_device_id,
+            &ed25519_pubkey,
+            &x25519_pubkey,
+            signed_at_ms,
+        )
+        .ok_or_else(|| {
+            FabricError::Protocol(
+                "failed to build v2 attestation material (new_device_id too long)".into(),
+            )
+        })?
+        .to_vec();
         let body = self
             .core
             .request(Body::TPair(v1::TPair {
@@ -2192,10 +2581,13 @@ impl FabricClient {
             Body::RPair(v1::RPair {
                 step_body: Some(v1::r_pair::StepBody::Complete(c)),
                 ..
-            }) => Ok(PairApproved {
-                new_device_id: c.new_device_id,
-                new_device_name: c.new_device_name,
-            }),
+            }) => {
+                self.note_known_devices([c.new_device_id.clone()]);
+                Ok(PairApproved {
+                    new_device_id: c.new_device_id,
+                    new_device_name: c.new_device_name,
+                })
+            }
             other => Err(FabricError::Protocol(format!(
                 "expected RPair(Complete), got {other:?}"
             ))),
@@ -2409,16 +2801,9 @@ async fn dispatch(env: Envelope, shared: &Arc<Shared>) {
                     .cloned()
             };
             if let Some(tx) = tx {
-                let delivery = Delivery {
-                    topic: d.topic,
-                    message_id: d.message_id,
-                    sender_device_id: d.sender_device_id,
-                    sender_account_id: d.sender_account_id,
-                    server_time_ms: d.server_time_ms,
-                    payload: d.payload,
-                    payload_type: d.payload_type,
-                };
-                let _ = tx.send(delivery).await;
+                let retained = d.retained;
+                let delivery = delivery_from_wire(d);
+                let _ = tx.send(Inbound { delivery, retained }).await;
             } else {
                 tracing::debug!("delivery for unknown subscription (ignored)");
             }
@@ -2768,6 +3153,9 @@ mod tests {
                         let _ = hub_out_tx.send(r).await;
                         // Push a delivery in the very next frame — exercises the
                         // race-free registration path.
+                        // A topic containing "retained-replay" gets a retained
+                        // last-value delivery, so the origin bit can be tested.
+                        let retained = ts.topic.contains("retained-replay");
                         let d = env_of(
                             0,
                             Body::DDeliver(v1::DDeliver {
@@ -2776,7 +3164,7 @@ mod tests {
                                 message_id: "m-1".to_string(),
                                 sender_device_id: "dev-peer".to_string(),
                                 sender_account_id: "acct-mock".to_string(),
-                                retained: false,
+                                retained,
                                 server_time_ms: 2,
                                 payload: b"pushed".to_vec(),
                                 payload_type: None,
@@ -2936,6 +3324,41 @@ mod tests {
         let sig = Signature::from_bytes(&sig.try_into().expect("64-byte sig"));
         vk.verify(&expected_msg, &sig)
             .expect("client signed the right bytes with its device key");
+    }
+
+    /// XREVIEW-7 R4. The signed Hello message is `challenge ‖ account ‖ device`
+    /// with no length prefixes and no context, so a client that is about to
+    /// sign refuses a challenge that is not the 32 bytes a hub issues, before
+    /// anything is signed or sent. (The hub needs no matching check: it signs
+    /// nothing and verifies against the challenge it issued itself.) An empty
+    /// challenge (no proof asked for) still falls back to bearer-only, and a
+    /// client that is not signing does not care what the challenge is.
+    #[tokio::test]
+    async fn connect_signed_refuses_a_challenge_that_is_not_32_bytes() {
+        for len in [1usize, 31, 33, 64] {
+            let kp = DeviceKeypair::generate();
+            let (report_tx, mut report_rx) = mpsc::channel(1);
+            let (tx, rx) = spawn_challenge_hub(vec![0x5A; len], report_tx);
+            let signer = DeviceSigner {
+                account_id: "acct-paired",
+                keypair: &kp,
+            };
+            match FabricClient::connect_over_inner(tx, rx, "tok", "dev-42", Some(signer)).await {
+                Err(FabricError::Protocol(_)) => {}
+                Err(other) => panic!("{len} bytes: expected a Protocol refusal, got {other:?}"),
+                Ok(_) => panic!("{len} bytes: a client signed against an odd-length challenge"),
+            }
+            assert!(
+                report_rx.try_recv().is_err(),
+                "{len} bytes: THello must never have been sent"
+            );
+        }
+        // A plain (non-signing) connect ignores the challenge's length.
+        let (report_tx, _report_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_challenge_hub(vec![0x5A; 7], report_tx);
+        FabricClient::connect_over_inner(tx, rx, "tok", "dev-42", None)
+            .await
+            .expect("plain connect");
     }
 
     #[tokio::test]
@@ -3147,6 +3570,89 @@ mod tests {
             .expect("hub channel open");
     }
 
+    /// S1 ruling 10 (v1 off), claimant side. Every claim this SDK sends is a v2
+    /// claim: all three sealing fields set, sized, and the binding signature
+    /// verifies under the claimant's own identity key. There is no code path
+    /// (and no toggle) that sends a sealing-less claim, so a build of this SDK
+    /// cannot be the source of a v1 claim.
+    #[tokio::test]
+    async fn pair_claim_over_sends_only_v2_claims() {
+        let (client_out_tx, mut client_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (hub_out_tx, hub_out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (seen_tx, mut seen_rx) = mpsc::channel::<v1::TPairClaim>(4);
+        tokio::spawn(async move {
+            while let Some(frame) = client_out_rx.recv().await {
+                let env = decode(frame.as_slice(), MAX_ENVELOPE_BYTES).expect("decode");
+                let tag = env.tag;
+                match env.body.expect("body") {
+                    Body::TVersion(_) => {
+                        let _ = hub_out_tx
+                            .send(env_of(
+                                tag,
+                                Body::RVersion(v1::RVersion {
+                                    version: PROTOCOL_VERSION.to_string(),
+                                    max_envelope_size: 1024 * 1024,
+                                    hello_challenge: Vec::new(),
+                                    server_version: "mock-hub-test".to_string(),
+                                }),
+                            ))
+                            .await;
+                    }
+                    Body::TPair(v1::TPair {
+                        step_body: Some(v1::t_pair::StepBody::Claim(c)),
+                        ..
+                    }) => {
+                        let _ = hub_out_tx
+                            .send(env_of(
+                                tag,
+                                Body::RPair(v1::RPair {
+                                    step: v1::PairStep::Claim as i32,
+                                    step_body: Some(v1::r_pair::StepBody::Claimed(
+                                        v1::RPairClaimed {
+                                            pair_session_id: c.pair_session_id.clone(),
+                                            expires_at_ms: 60_000,
+                                        },
+                                    )),
+                                }),
+                            ))
+                            .await;
+                        let _ = seen_tx.send(c).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let kp = DeviceKeypair::generate();
+        let (_ack, _pending) = FabricClient::pair_claim_over(
+            Box::new(MockTx { tx: client_out_tx }),
+            Box::new(MockRx { rx: hub_out_rx }),
+            "pair-sess-v2",
+            &kp,
+            "New Device",
+        )
+        .await
+        .expect("claim");
+        let claim = seen_rx.recv().await.expect("the hub saw a claim");
+
+        assert_eq!(claim.new_device_sealing_pubkey.len(), 32);
+        assert_eq!(claim.new_device_sealing_binding_sig.len(), 64);
+        assert_ne!(claim.sealing_created_at_ms, 0);
+        // And the notice an approver would build from it verifies and carries
+        // `sealing`, so `pair_approve` would not refuse it as v1.
+        let notice = PairClaimNotice {
+            new_device_pubkey: claim.new_device_pubkey,
+            proposed_device_name: claim.proposed_device_name,
+            new_device_id: String::new(),
+            sealing: Some(PairClaimSealing {
+                x25519_pubkey: claim.new_device_sealing_pubkey,
+                binding_sig: claim.new_device_sealing_binding_sig,
+                created_at_ms: claim.sealing_created_at_ms,
+            }),
+        };
+        notice.verify_sealing_binding().expect("binding verifies");
+    }
+
     /// The heartbeat must stop once the pairing outcome resolves and
     /// `PendingPairing` drops — it must not keep pinging (and thus keep the
     /// connection alive) forever after the caller is done with it.
@@ -3317,7 +3823,12 @@ mod tests {
     /// happily, so reaching the wire at all would look like success.
     #[tokio::test]
     async fn pair_approve_refuses_to_sign_an_unverifiable_binding() {
-        let client = mock_client(false).await;
+        let client = mock_client(false)
+            .await
+            .with_pin_book(Arc::new(
+                crate::pin_store::PinBook::in_memory_unsafe_for_approvals("acct-mock"),
+            ))
+            .expect("book");
         let approver = DeviceKeypair::generate();
         let claimant = DeviceKeypair::generate();
         let honest_sealing = crate::sealing::SealingKeypair::generate();
@@ -3908,6 +4419,73 @@ mod tests {
             payload,
             payload_type: Some("qr.seal/box".into()),
         }
+    }
+
+    /// `Delivery` has no `retained` field, so `next_with_origin` is how a
+    /// receiver learns that a delivery was a retained replay (S1c step 3).
+    #[tokio::test]
+    async fn next_with_origin_carries_the_wire_retained_bit() {
+        let c = mock_client(false).await;
+        let mut live = c.subscribe("account/acct-mock/device/x").await.unwrap();
+        let (d, origin) = live.next_with_origin().await.expect("delivery");
+        assert_eq!(d.payload, b"pushed");
+        assert_eq!(origin, DeliveryOrigin::Live);
+
+        let mut kept = c
+            .subscribe("account/acct-mock/device/retained-replay")
+            .await
+            .unwrap();
+        let (_, origin) = kept.next_with_origin().await.expect("delivery");
+        assert_eq!(origin, DeliveryOrigin::RetainedReplay);
+        // `next()` is unchanged and still yields the bare delivery.
+        let mut again = c.subscribe("account/acct-mock/device/y").await.unwrap();
+        assert_eq!(again.next().await.expect("delivery").payload, b"pushed");
+    }
+
+    /// The signing publish puts a bit-1 frame on an EPHEMERAL publish with
+    /// the sentinel type and this session's device id bound in the signature.
+    #[tokio::test]
+    async fn publish_signed_typed_no_retain_sends_an_ephemeral_signed_sealed_frame() {
+        let (c, seen) = recording_client().await;
+        let key = crate::sealing::SymmetricKey::from_bytes([3; 32]);
+        let kp = DeviceKeypair::generate();
+        c.publish_signed_typed_no_retain("account/a/device/z", &key, [4; 16], &kp, "svc/1", b"hi")
+            .await
+            .expect("publish");
+        let pubs: Vec<v1::TPublish> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(
+                |f| match decode(f.as_slice(), MAX_ENVELOPE_BYTES).unwrap().body {
+                    Some(Body::TPublish(t)) => Some(t),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(pubs.len(), 1);
+        let p = &pubs[0];
+        assert_eq!(
+            p.retention_class,
+            v1::RetentionClass::Ephemeral as i32,
+            "never retained"
+        );
+        assert_eq!(p.payload_type.as_deref(), Some("qr.seal/box"));
+        // bits 0 and 1 set, and the older decode path refuses it.
+        assert_eq!(&p.payload[6..8], &3u16.to_be_bytes());
+        assert!(
+            crate::payload::decode_frame(&p.payload, &key, "account/a/device/z", "dev-test")
+                .is_err()
+        );
+        let opened =
+            crate::payload::open_frame(&p.payload, &key, "account/a/device/z", "dev-test", 0x0003)
+                .expect("opens for this session's device id");
+        let now = now_ms();
+        let signed_at = i64::from_be_bytes(opened.plaintext[0..8].try_into().unwrap());
+        assert!(
+            (now - signed_at).abs() < 5_000,
+            "stamped with the current time"
+        );
     }
 
     fn bare_subscription(topic: &str) -> Subscription {

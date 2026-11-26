@@ -10,6 +10,121 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Receiver key pinning (device-lifecycle stage L1; S1 ruling 5, 2026-11-26).**
+  A receiver pins each device id to the first keys (identity, sealing, a
+  sequence number reserved for L2) it verified against the household root, and
+  refuses a roster that serves different keys for a pinned id. Closes the
+  XREVIEW-7 R1-bis residual (a hostile hub that omits an existing device from
+  the roster an approver sees) for every device that has seen the honest entry
+  once; the condition for merging #48. No wire change and no authority: a
+  mismatch is refused, logged once, and surfaced as a typed error naming the
+  device. New module `pin_store` (`PinBook`, the `PinStorage` trait with
+  `FilePinStorage` and `MemoryPinStorage`, `PinMismatch`, `first_use_rule`, the
+  version-1 file format). Pins are recorded on every verified fetch
+  (`FabricClient::fetch_roster`, the frame authenticator), and the same filter
+  applies to frame senders, to wrap targets (`seal_to_devices`), and to the
+  approver (`pair_approve` refuses a pinned id). **Grandfathering:** trust on
+  first use against a roster verified to the root; the whole rule is
+  `pin_store::first_use_rule`. **An in-memory book restores the R1 hole after a
+  restart**: wire a persistent one (`FabricClient::with_pin_book`,
+  `FrameAuthenticator::with_pins`, `FilePinStorage` or your own `PinStorage`).
+  **API (additive):** `AuthError::PinMismatch`, `AuthError::PinStore`,
+  `FabricError::DeviceIdPinned`, `FabricError::PinStore`, `RosterSource::pins`
+  (defaulted). **Behaviour change:** a device whose roster key changes under
+  the same id is now refused, where the authenticator used to pick up the new
+  key (`a_rotated_roster_key_is_picked_up...` is now
+  `a_changed_roster_key_is_refused_by_the_pin_...`); rotation needs the signed
+  record of a later stage. Needs Rust 1.89 for `FilePinStorage` (`File::try_lock`).
+
+### Changed (review of the L1 pinning, XREVIEW-8)
+
+- **`pair_approve` refuses to run on an in-memory pin book** unless the caller
+  opts in by name (`PinBook::in_memory_unsafe_for_approvals`, or
+  `unsafe_allow_approvals_without_persistence`). An approver on an in-memory
+  book has forgotten every device after a restart, which is the state the R1
+  omission attack needs. It returns `FabricError::PinStore(PinStoreError::NotDurable)`
+  before anything is asked or signed. A book is durable when its `PinStorage`
+  says so (`PinStorage::is_durable`, default `true`; `MemoryPinStorage` says
+  `false`). **Every approver must now wire a persistent book
+  (`FabricClient::with_pin_book`) or opt in.**
+- **One book per client and authenticator.** `FrameAuthenticator::with_pins`
+  refuses (`PinStoreError::BookMismatch`) a book that is not the roster
+  source's own (a `ClientRoster` hands the authenticator its client's book), so
+  a persistent book given only to the authenticator can no longer leave the
+  client's approvals and wraps on an in-memory one. Install the book on the
+  client first, then build the authenticator over that client.
+- **`seal_to_devices` refuses a list that names a device id twice** and keeps
+  an entry only if its own keys agree with the pin (P1: `[attacker, genuine]`
+  used to wrap the content key to the attacker too).
+- **A non-zero pin sequence number is refused** when a store is read and never
+  wins a merge (P2): only the signed record of L2 may justify one.
+- **`FilePinStorage` refuses a store file or directory that group or others
+  can write** (Unix), creates its directory `0700`, and removes leftover temp
+  files under the lock (P5). `reset_trust` now documents that every process
+  using the store must be stopped first (P4).
+- **v1-attested devices** are dropped from `fetch_roster` and refused as
+  content-key grantors (`GrantorAuthority::RosterVerified` needs a verified
+  sealing key) (V2).
+
+### Changed
+
+- **The v1 pairing format is switched off (S1 ruling 10, 2026-11-26).**
+  `FabricClient::pair_approve` no longer signs the pre-F7 bare-key approval:
+  a `PairClaimNotice` with `sealing: None` (a claim with no sealing key, or one
+  whose sealing key a hub stripped) returns the new
+  `FabricError::PairingFormatRetired` before anything is signed or sent, with a
+  message that tells the user to update the device being paired and pair again.
+  The v2 path is unchanged. `pair_claim` / `pair_claim_over` were already v2
+  only (a test now pins it). v1 *verification* is untouched: devices paired in
+  the v1 era still appear in a verified roster (identity key, no sealing key,
+  not a frame sender, not a wrap target, as since XREVIEW-6 F2); re-pair them.
+  **API:** one new variant on the (not `#[non_exhaustive]`) `FabricError`,
+  which a caller with an exhaustive `match` must handle; none of the known
+  consumers (Courier, gateway, api, hearth-agent-poc, benix-claim-agent)
+  matches the enum exhaustively. Needs a hub that rejects v1 claims
+  (`quickring/hub` `s1/reject-v1-pairing`) to be complete, but works against
+  any hub.
+
+### Fixed
+
+- **XREVIEW-6 review of the S1c layer (all inside the unreleased S1c work).**
+  F1: `pair_approve` refuses a `new_device_pubkey` that is not 32 bytes on both
+  the v1 and v2 branches (a v1 approval signs the claimed bytes verbatim with
+  no context string, so it was a frame-signing oracle); an honest 32-byte v1
+  claim is still approved. F2: the frame authenticator accepts only senders
+  with a v2 attestation (a verified sealing key), and `verify_roster` denies
+  every copy of a duplicated `device_id`. F7: the replay memory has a
+  per-sender share under the global bound (`AuthConfig::replay_per_sender`,
+  default half; `AuthError::SenderReplayQuota`). F9: no overflow on hub- or
+  signer-controlled timestamps. F11: roster refetches are single-flight, and
+  the timestamp checks run before any roster work. F12: nonces are kept for 2
+  windows plus 1 ms (a frame stamped a full window ahead could be accepted
+  twice at exactly +240 s). F5: the docs say revocation means key *removal*
+  and nothing user-facing removes a key yet. No wire change.
+
+### Added
+
+- **S1c: sender authentication inside the seal (layer B of the Hearth
+  sender-authentication design), all additive.** The sender signs; the
+  receiver verifies against the verified roster.
+  `FabricClient::publish_signed_typed_no_retain` seals a frame with `flags`
+  bit 1 and a `qr-frame-sig-v1` Ed25519 signature (header, topic, sender,
+  timestamp, `sha256` of the content) by the device identity key.
+  `Subscription::open_authenticated` runs the ten receiver checks of
+  `frame_sig` in a fixed order (sealed, own topic, live, seal opens, signed,
+  not me, sender in the verified roster, signature, +/-120 s window,
+  `(sender, nonce)` replay cache), one typed `AuthError` per step, and returns
+  an `AuthenticatedDelivery` carrying the sender whose signature verified. New:
+  module `frame_sig` (`FrameAuthenticator`, `RosterSource`, `ClientRoster`,
+  `AuthConfig`, `encode_signed_frame`), `Subscription::next_with_origin` +
+  `DeliveryOrigin` (the `retained` bit `Delivery` does not carry). Unchanged:
+  `open_strict`, `decrypt_if_sealed`, `decode_frame*` (which still **deny**
+  bit 1, so an un-upgraded reader fails closed on a signed frame: do not send
+  one toward a reader that has not been upgraded). Needs a spec amendment
+  (QRE1 `flags` bit 1, a new section, an Appendix A row) before it is a
+  protocol feature. Live tests: `tests/live_hearth_signed_frames.rs`; the S1a
+  `#[ignore]`d marker is now `sender_check_plugs_in_at_open_authenticated`.
+
 - **S1a: SDK primitives for the Hearth provider (BenixOS network-transparent
   Venue plan), all additive.**
   `FabricClient::publish_encrypted_no_retain` and

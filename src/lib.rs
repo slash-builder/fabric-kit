@@ -16,10 +16,12 @@ pub mod content_key;
 pub mod error;
 pub mod family;
 pub mod fingerprint;
+pub mod frame_sig;
 pub mod household;
 pub mod key_admission;
 pub mod pairing;
 pub mod payload;
+pub mod pin_store;
 pub mod proto;
 pub mod raw;
 pub mod roster;
@@ -75,8 +77,18 @@ pub use household::{
     TransitionAttestation,
 };
 pub use pairing::DeviceKeypair;
+// L1 (device lifecycle): receiver key pinning (`pin_store`'s docs).
+pub use pin_store::{
+    first_use_rule, FilePinStorage, MemoryPinStorage, PinBook, PinCheck, PinFiltered, PinMismatch,
+    PinState, PinStorage, PinStoreError, PinnedKeys,
+};
 // S1a: raw frames, the tag partition, and the strict-open error (`raw`'s docs).
 pub use raw::{RawFrame, StrictOpenError};
+// S1c: sender authentication inside the seal (`frame_sig`'s docs).
+pub use frame_sig::{
+    encode_signed_frame, AuthConfig, AuthError, AuthenticatedDelivery, ClientRoster,
+    DeliveryOrigin, FrameAuthenticator, FrameSigner, RosterSource,
+};
 // D3 (`dlockamy/vault: wiki/decisions/d3-roster-read-wire-path.md`) — the
 // TRoster/RRoster client verifier. Live and callable
 // (`FabricClient::fetch_roster`), but nothing in this crate's own code
@@ -139,3 +151,8 @@ mod tests {
         assert_eq!(fabric_kit_git_sha(), "unknown");
     }
 }
+
+#[cfg(test)]
+mod l1_pinning;
+#[cfg(test)]
+mod xr6_regressions;

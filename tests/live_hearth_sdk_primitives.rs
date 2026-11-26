@@ -12,9 +12,10 @@
 //! 4. `Subscription::open_strict`: refuses what the hub lets through. The
 //!    difference from the unchanged `decrypt_if_sealed` is asserted.
 //!
-//! Sender authentication is NOT built here. `sender_check_plugs_in_at_open_strict`
-//! is the `#[ignore]`d marker: it asserts the behaviour that does not exist yet
-//! and fails today (run it with `--ignored` to see it fail).
+//! Sender authentication is NOT built into `open_strict` (it stays as it is).
+//! S1c added `Subscription::open_authenticated`; the S1a `#[ignore]`d marker is
+//! now `sender_check_plugs_in_at_open_authenticated` and passes. The full
+//! hostile suite is `tests/live_hearth_signed_frames.rs`.
 //!
 //! The household setup below is a copy of `live_hearth_device_topics.rs`'s,
 //! trimmed to what these tests use, so that S0's test file stays untouched.
@@ -43,6 +44,46 @@ fn hub_url() -> String {
     std::env::var("QR_HUB_URL").unwrap_or_else(|_| "ws://127.0.0.1:8080/v1".to_string())
 }
 
+/// `host:port` of `QR_HUB_URL`, for the reachability probe.
+fn hub_hostport() -> String {
+    hub_url()
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Whether the hub under test requires a signed Hello. Set `QR_REQUIRE_DEVICE_POP=1`
+/// in the test environment when the hub is started with it (XREVIEW-6 F6): the
+/// bearer-only impostors below are then refused at Hello, which is layer A of
+/// the Hearth sender-authentication design doing its job, and the receiver-side
+/// assertions that need an admitted impostor are exercised by the run with the
+/// setting off (and by the unit tests).
+fn hub_requires_pop() -> bool {
+    matches!(
+        std::env::var("QR_REQUIRE_DEVICE_POP").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes") | Ok("on")
+    )
+}
+
+/// A bearer-only (unsigned) connect. With the hub in required mode the hub must
+/// refuse it with `AUTH_INVALID`, asserted here, and this returns `None`;
+/// otherwise the hub admits it (S0 finding) and this returns the session.
+async fn bearer_only(token: &str, device_id: &str) -> Option<FabricClient> {
+    let attempt = FabricClient::connect(&hub_url(), token, device_id).await;
+    if hub_requires_pop() {
+        match attempt {
+            Err(fabric_kit::FabricError::Hub { code: 2, .. }) => None,
+            Err(other) => panic!("required mode must answer AUTH_INVALID, got {other:?}"),
+            Ok(_) => panic!("a required-PoP hub admitted a bearer-only session as {device_id}"),
+        }
+    } else {
+        Some(attempt.expect("the hub admits a bearer-only connect (S0 finding)"))
+    }
+}
+
 fn redis_url() -> String {
     std::env::var("QR_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string())
 }
@@ -55,9 +96,12 @@ fn skip_or_fail(note: String) {
 }
 
 async fn stack_available() -> bool {
+    // A TCP connect, not a Hello: the hub may be running with
+    // `QR_REQUIRE_DEVICE_POP=1`, which refuses an unsigned probe session
+    // (XREVIEW-6 F6), and "something is listening" is all this needs to know.
     let hub = tokio::time::timeout(
         Duration::from_secs(2),
-        FabricClient::connect(&hub_url(), "dev-token", "s0-probe"),
+        tokio::net::TcpStream::connect(hub_hostport()),
     )
     .await
     .map(|r| r.is_ok())
@@ -120,6 +164,15 @@ async fn seed_device_zero_root(account: &str) -> DeviceKeypair {
         .query_async(&mut conn)
         .await
         .expect("seed device-0");
+    // The hub's admin and pairing paths bump the key-registration generation
+    // in the same write as the key (`register_device_key_if_absent`). A
+    // required-PoP hub looks both up at Hello, so seed both the same way
+    // (XREVIEW-6 F6).
+    let _: i64 = redis::cmd("INCR")
+        .arg(format!("qr:devicegen:{account}:device-0"))
+        .query_async(&mut conn)
+        .await
+        .expect("seed device-0 generation");
     kp
 }
 
@@ -128,6 +181,8 @@ async fn seed_device_zero_root(account: &str) -> DeviceKeypair {
 /// signed connection, and its unwrapped copy of the household content key.
 struct Member {
     creds: PairCredentials,
+    /// The device's identity key (the sender-signature tests sign with it).
+    identity: DeviceKeypair,
     client: FabricClient,
     key: SymmetricKey,
 }
@@ -140,7 +195,9 @@ impl Member {
 
 struct World {
     account: String,
-    device0: FabricClient,
+    /// Shared so a `ClientRoster` can fetch through it (S1c).
+    device0: std::sync::Arc<FabricClient>,
+    authority_root: [u8; 32],
     device0_key: SymmetricKey,
     a: Member,
     b: Member,
@@ -183,9 +240,17 @@ async fn pair_claimant(
 async fn setup() -> World {
     let device0_kp = seed_device_zero_root("acct-dev").await;
     let root_pubkey = device0_kp.public_key_bytes();
-    let device0 = FabricClient::connect(&hub_url(), "dev-token", "device-0")
-        .await
-        .expect("device-0 connects");
+    let device0 = std::sync::Arc::new(
+        FabricClient::connect_signed(&hub_url(), "dev-token", "device-0", "acct-dev", &device0_kp)
+            .await
+            .expect("device-0 connects")
+            // `pair_approve` refuses the default in-memory pin book unless it is
+            // opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+            .with_pin_book(std::sync::Arc::new(
+                fabric_kit::PinBook::in_memory_unsafe_for_approvals("acct-dev"),
+            ))
+            .expect("pin book"),
+    );
     let account = device0.session().account_id.clone();
 
     let (a_creds, a_kp) = pair_claimant(&device0, &device0_kp, "s0 device A").await;
@@ -240,13 +305,19 @@ async fn setup() -> World {
             )
             .expect("unwrap own grant");
         assert_eq!(key.to_bytes(), key_bytes);
-        members.push(Member { creds, client, key });
+        members.push(Member {
+            creds,
+            identity: kp,
+            client,
+            key,
+        });
     }
     let b = members.pop().unwrap();
     let a = members.pop().unwrap();
     World {
         account,
         device0,
+        authority_root,
         device0_key: SymmetricKey::from_bytes(key_bytes),
         a,
         b,
@@ -476,9 +547,9 @@ async fn strict_open_refuses_what_the_hub_lets_through_and_decrypt_if_sealed_doe
 
     // An unpaired client on the account token (S0: the hub admits it) can
     // publish to B's device topic.
-    let intruder = FabricClient::connect(&hub_url(), "dev-token", "s1a-intruder")
-        .await
-        .expect("account token is enough to connect");
+    let Some(intruder) = bearer_only("dev-token", "s1a-intruder").await else {
+        return; // required mode: refused at Hello (layer A)
+    };
 
     // (a) plaintext that even claims the right service type.
     intruder
@@ -740,24 +811,21 @@ async fn a_message_kit_frame_rides_inside_the_seal_byte_for_byte_with_no_shared_
 }
 
 // ---------------------------------------------------------------------------
-// The sender-authentication marker. NOT built in S1a.
+// Sender authentication (S1c): the S1a marker, flipped.
 // ---------------------------------------------------------------------------
 
-/// TODO(sender-auth): MARKER. Sender authentication is a separate design and
-/// is deliberately not in this change. This asserts the behaviour that does
-/// not exist yet, so it FAILS TODAY; run it with `--ignored` to see it.
+/// This was the `#[ignore]`d S1a marker (`sender_check_plugs_in_at_open_strict`,
+/// which failed by design). It now passes, through the NEW
+/// `Subscription::open_authenticated` (`open_strict` is unchanged, and still
+/// accepts the unsigned forgery below, which is why a receiver that acts on
+/// who sent a frame must not use it).
 ///
-/// S0 characterised that the hub admits a paired device that connects under
-/// a sibling's id without a signature, and stamps that id on its publishes.
-/// So a household member (B) can send a perfectly sealed frame that
-/// `open_strict` accepts as "from A". When the sender check lands (in-seal
-/// signature verified against a roster key, or a hub that mandates
-/// proof-of-possession), it plugs in at `Subscription::open_strict`
-/// (see the TODO there) and this test's assertion becomes true; remove
-/// `#[ignore]` then.
+/// S0 characterised that the hub admits a paired device that connects under a
+/// sibling's id without a signature, and stamps that id on its publishes. B
+/// does that to impersonate A toward device-0; the hub still lets it in, and
+/// the RECEIVER now refuses.
 #[tokio::test]
-#[ignore = "TODO(sender-auth): fails today by design; the sender check is not built"]
-async fn sender_check_plugs_in_at_open_strict() {
+async fn sender_check_plugs_in_at_open_authenticated() {
     let _serial = serial_guard().await;
     if !stack_available().await {
         return;
@@ -769,23 +837,101 @@ async fn sender_check_plugs_in_at_open_strict() {
         .subscribe(&topic_0)
         .await
         .expect("device-0 listens");
+    let auth_0 = fabric_kit::FrameAuthenticator::new(
+        w.account.clone(),
+        "device-0",
+        Box::new(fabric_kit::ClientRoster::new(
+            w.device0.clone(),
+            w.authority_root,
+        )),
+    );
 
     // B connects under A's id, bearer-only (no device signature).
-    let b_as_a = FabricClient::connect(&hub_url(), &w.b.creds.bearer_token, w.a.id())
-        .await
-        .expect("the hub admits a bearer-only connect under a sibling's id");
-    // Sealed with the household key, bound to A's id, which is what the hub
-    // will stamp.
+    let Some(b_as_a) = bearer_only(&w.b.creds.bearer_token, w.a.id()).await else {
+        // Required mode: layer A refuses B-as-A, so only the genuine-A control
+        // (step 3 below) is left to prove.
+        w.a.client
+            .publish_signed_typed_no_retain(
+                &topic_0,
+                &w.a.key,
+                w.key_id,
+                &w.a.identity,
+                STRIP_BOARD,
+                b"real",
+            )
+            .await
+            .expect("publish");
+        let d = recv(&mut sub_0, 3).await.expect("device-0 receives it");
+        let ok = sub_0
+            .open_authenticated(d, fabric_kit::DeliveryOrigin::Live, &w.device0_key, &auth_0)
+            .await
+            .expect("the genuine A passes");
+        assert_eq!(ok.sender_device_id, w.a.id());
+        return;
+    };
+
+    // (1) The unsigned forgery of S1a. The hub stamps A's id, and `open_strict`
+    //     still accepts it as from A: this is what S1a documented.
     b_as_a
         .publish_encrypted_typed_no_retain(&topic_0, &w.b.key, w.key_id, STRIP_BOARD, b"forged")
         .await
         .expect("publish");
     let d = recv(&mut sub_0, 3).await.expect("device-0 receives it");
     assert_eq!(d.sender_device_id, w.a.id(), "the hub stamped A's id");
-    let verdict = sub_0.open_strict(d, &w.device0_key);
     assert!(
-        verdict.is_err(),
-        "a frame forged by B under A's id must be refused once sender \
-         authentication exists, but open_strict accepted it as from A"
+        sub_0
+            .open_strict(d.clone(), &w.device0_key)
+            .is_ok_and(|o| o.sender_device_id == w.a.id()),
+        "open_strict is unchanged: it still takes the stamp at its word"
     );
+    // ...and the authenticated path refuses it: no signature at all.
+    let verdict = sub_0
+        .open_authenticated(d, fabric_kit::DeliveryOrigin::Live, &w.device0_key, &auth_0)
+        .await;
+    assert!(
+        matches!(verdict, Err(fabric_kit::AuthError::Unsigned)),
+        "{verdict:?}"
+    );
+
+    // (2) The signed forgery: B signs with its own key, A's id is stamped.
+    b_as_a
+        .publish_signed_typed_no_retain(
+            &topic_0,
+            &w.b.key,
+            w.key_id,
+            &w.b.identity,
+            STRIP_BOARD,
+            b"forged",
+        )
+        .await
+        .expect("publish");
+    let d = recv(&mut sub_0, 3).await.expect("device-0 receives it");
+    assert_eq!(d.sender_device_id, w.a.id(), "the hub stamped A's id");
+    let verdict = sub_0
+        .open_authenticated(d, fabric_kit::DeliveryOrigin::Live, &w.device0_key, &auth_0)
+        .await;
+    assert!(
+        matches!(verdict, Err(fabric_kit::AuthError::BadSignature { .. })),
+        "a frame forged by B under A's id must be refused, got {verdict:?}"
+    );
+
+    // (3) The genuine A passes, and is attributed to A.
+    w.a.client
+        .publish_signed_typed_no_retain(
+            &topic_0,
+            &w.a.key,
+            w.key_id,
+            &w.a.identity,
+            STRIP_BOARD,
+            b"real",
+        )
+        .await
+        .expect("publish");
+    let d = recv(&mut sub_0, 3).await.expect("device-0 receives it");
+    let ok = sub_0
+        .open_authenticated(d, fabric_kit::DeliveryOrigin::Live, &w.device0_key, &auth_0)
+        .await
+        .expect("A's own frame authenticates");
+    assert_eq!(ok.sender_device_id, w.a.id());
+    assert_eq!(ok.delivery.payload, b"real");
 }
