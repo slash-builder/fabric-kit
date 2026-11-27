@@ -54,7 +54,7 @@
 //! A pin is written on **every** verified fetch for every qualifying id, not
 //! only for the sender of a frame: [`crate::FabricClient::fetch_roster`], the
 //! frame authenticator's refresh and fetch-before-wrap all go through
-//! [`PinBook::filter_roster`]. A receiver that saw `A` once while the hub was
+//! `PinBook::filter_roster`. A receiver that saw `A` once while the hub was
 //! honest is protected even if `A` never sent it a frame.
 //!
 //! ## What a pin does: it only narrows trust
@@ -101,10 +101,29 @@
 //!   `<file>.lock`. This needs a toolchain with `File::try_lock` (Rust 1.89).
 //!   On a filesystem that cannot take the lock the update fails (an `Io`
 //!   error, so the caller refuses); it never proceeds unlocked. The directory
-//!   is created `0700`; **a store file or directory that group or others can
-//!   write is refused** on open (Unix; [`PinStoreError::UnsafePermissions`]),
-//!   because whoever can replace the file can plant a conflict. Temp files a
-//!   crashed writer left behind are removed under the lock.
+//!   is created `0700`. The SDK picks **no default location**: keep the store
+//!   in a private per-user directory such as `~/.local/state/<app>/` (the SDK
+//!   creates it `0700`). The path is resolved **once** (every symlink above it
+//!   is followed at that moment) and every later open, lock, read and rename
+//!   uses only the canonical result, so a symlink somewhere up the given path
+//!   cannot be repointed after the checks (XREVIEW-8 Q3-bis). On open (Unix) the location is checked the way ssh's
+//!   `StrictModes` checks a home directory, because whoever can replace the
+//!   file can plant a conflict ([`PinStoreError::UnsafePermissions`]): the file
+//!   and its directory must **not be symlinks**, must be **owned by the current
+//!   user** and **not writable by group or others**; every **ancestor** must be
+//!   owned by the current user or root and not writable by group or others,
+//!   except a sticky root-owned system directory such as `/tmp`. A store on a
+//!   **volatile filesystem** (tmpfs or ramfs, detected on Linux from
+//!   `/proc/self/mountinfo`: `/tmp`, `/run` and `/dev/shm` on many systems) is
+//!   **refused**, because it loses every pin at reboot
+//!   ([`PinStoreError::VolatileFilesystem`]); tests opt in with
+//!   [`FilePinStorage::unsafe_allow_volatile_filesystem`]. **Where `/proc` is
+//!   unavailable (macOS, some sandboxes) the volatile check detects nothing and
+//!   refuses nothing.** **A containerised provider must keep its store on a
+//!   mounted volume:** the container's writable layer (an `overlay` filesystem)
+//!   looks durable but is lost when the container is recreated, and the cold
+//!   start hole comes back; a warning is logged when the store is on `overlay`.
+//!   Temp files a crashed writer left behind are removed under the lock.
 //! - [`MemoryPinStorage`]: for tests and for a node that explicitly accepts
 //!   losing its pins on restart. **An in-memory store restores the R1 hole
 //!   after every restart**: a fresh process has no pins and trusts on first
@@ -229,10 +248,34 @@ pub enum PinStoreError {
     /// The store belongs to a different account.
     #[error("pin store belongs to account {stored:?}, not {expected:?}")]
     WrongAccount { stored: String, expected: String },
-    /// The store file or its directory is writable by group or others
-    /// (XREVIEW-8 P5): another user could replace it. Not opened.
-    #[error("pin store {0} is writable by group or others; refusing to use it")]
+    /// The store file, its directory, or one of their ancestors could be
+    /// replaced by another user (XREVIEW-8 P5, Q3): writable by group or
+    /// others, owned by someone else, a symlink. The text says which and why.
+    /// Not opened.
+    #[error("pin store location is not trustworthy: {0}; refusing to use it")]
     UnsafePermissions(String),
+    /// The store file, its directory or an ancestor is writable by a group
+    /// (XREVIEW-8, the literal ssh rule: no private-group exception).
+    #[error(
+        "pin store refused: `{dir}` is writable by group {group_label} (gid `{gid}`); anyone in that \
+         group could replace this device's pins. Fix: `chmod g-w '{dir}'`, or keep the store in a \
+         private directory such as `~/.local/state/<app>/` (created 0700).",
+        group_label = group.as_deref().map(|g| format!("`{g}`")).unwrap_or_else(|| "(name unknown)".into())
+    )]
+    GroupWritable {
+        dir: String,
+        /// The group's name when it could be read from `/etc/group` (no NSS).
+        group: Option<String>,
+        gid: u32,
+    },
+    /// The store is on a volatile filesystem (tmpfs, ramfs): every pin would be
+    /// lost at reboot and the R1 hole would be back (XREVIEW-8 Q2). Refused by
+    /// default; [`FilePinStorage::unsafe_allow_volatile_filesystem`] is for tests.
+    #[error(
+        "pin store {path} is on a volatile filesystem ({fstype}) and would be lost at reboot; \
+         refusing to use it"
+    )]
+    VolatileFilesystem { path: String, fstype: String },
     /// A pin book that is not backed by durable storage was asked to approve a
     /// new device (XREVIEW-8 P3). After a restart such a book has forgotten
     /// every device, which is exactly the state the R1 attack needs.
@@ -345,7 +388,21 @@ pub enum PinCheck {
     Mismatch,
 }
 
-/// The result of [`PinBook::filter_roster`].
+/// The result of [`PinBook::check_roster`].
+#[derive(Debug)]
+pub struct PinChecked {
+    /// Entries that agree with an existing pin, plus entries that cannot be
+    /// pinned at all (no verified sealing key).
+    pub entries: HashMap<String, VerifiedRosterEntry>,
+    /// Entries removed because they disagreed with their pin.
+    pub refused: Vec<PinMismatch>,
+    /// Ids of pinnable entries this device has **no pin for**. Not kept: a pin
+    /// is recorded only from a roster this device verified itself
+    /// (`PinBook::filter_roster`), never from entries a caller hands over.
+    pub unpinned: Vec<String>,
+}
+
+/// The result of `PinBook::filter_roster`.
 #[derive(Debug)]
 pub struct PinFiltered {
     /// The entries that agree with their pins (or have none, and were just
@@ -617,12 +674,17 @@ fn decode(bytes: &[u8]) -> Result<(String, BTreeMap<String, PinState>), PinStore
 /// Both methods are synchronous and are called with the book's in-process lock
 /// held, so they should return quickly.
 pub trait PinStorage: Send + Sync {
-    /// Whether what this stores survives the process. `true` unless overridden;
-    /// [`MemoryPinStorage`] says `false`. A book over a non-durable store may
-    /// not approve pairings (see [`PinBook::approvals_allowed`]).
-    fn is_durable(&self) -> bool {
-        true
-    }
+    /// Whether what this stores survives the process **and a reboot**. There is
+    /// deliberately **no default** (XREVIEW-8 Q2): this is the backend's own
+    /// claim, and a default of `true` let a backend that drops writes, or keeps
+    /// them in memory, count as durable without ever saying so. Answer `true`
+    /// only for storage that survives a restart of the device (a file on a
+    /// persistent filesystem, a keychain, a database).
+    /// [`MemoryPinStorage`] says `false`; [`FilePinStorage`] says `true` and
+    /// refuses a volatile filesystem (tmpfs) instead of claiming it. A book over
+    /// a non-durable store may not approve pairings or run a provider (see
+    /// [`PinBook::approvals_allowed`]).
+    fn is_durable(&self) -> bool;
 
     /// The stored bytes, or `Ok(None)` if nothing was ever written (a first
     /// run). An unreadable store is an `Err`, never `Ok(None)`.
@@ -688,13 +750,35 @@ impl PinStorage for MemoryPinStorage {
 #[derive(Debug, Clone)]
 pub struct FilePinStorage {
     path: PathBuf,
+    allow_volatile: bool,
+    /// The canonical path of the store file, resolved **once** on first use
+    /// (XREVIEW-8 Q3-bis). Every later open, lock, read and rename goes through
+    /// this path and never through the one the caller gave, so a symlink higher
+    /// up the given path cannot be repointed after the checks.
+    resolved: std::sync::OnceLock<PathBuf>,
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl FilePinStorage {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            allow_volatile: false,
+            resolved: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Allow the store to live on a volatile filesystem (tmpfs, ramfs: `/tmp`
+    /// and `/run` on many systems). **For tests.** By default such a path is
+    /// refused ([`PinStoreError::VolatileFilesystem`]) because every pin would
+    /// be lost at reboot, which is the R1 hole again. Detected on Linux from
+    /// `/proc/self/mountinfo`; elsewhere (or where `/proc` is unavailable) the
+    /// check cannot see and does not refuse. With this opt-in the storage still
+    /// reports itself durable: the name is the warning.
+    pub fn unsafe_allow_volatile_filesystem(mut self) -> Self {
+        self.allow_volatile = true;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -780,27 +864,216 @@ impl FilePinStorage {
             .unwrap_or_else(|| Path::new("."))
     }
 
-    /// Refuse a store directory or file that group or others can write
-    /// (XREVIEW-8 P5): the contents are public keys, so the risk is integrity,
-    /// and another user who can replace the file can plant a conflict. Unix
-    /// only; elsewhere the platform's own ACLs are the caller's job. A path
-    /// that does not exist yet is fine (it is created `0700` / `0600`).
-    fn check_permissions(&self) -> Result<(), PinStoreError> {
+    /// Refuse a store location another user could tamper with, and a volatile
+    /// one (XREVIEW-8 P5, Q2, Q3). Unix only for the ownership rules; elsewhere
+    /// the platform's own ACLs are the caller's job. Nothing is refused for a
+    /// path that does not exist yet (it is created `0700` / `0600`).
+    ///
+    /// ssh `StrictModes` style:
+    /// - the store file and its directory must not be symlinks, must be owned by
+    ///   the current user, and must not be writable by group or others;
+    /// - every ancestor of the (canonical) directory must be owned by the
+    ///   current user or root and must not be writable by group or others,
+    ///   except a **sticky** root-owned system directory (`/tmp`);
+    /// - the filesystem must not be tmpfs or ramfs (unless opted in).
+    fn check_location(&self) -> Result<(), PinStoreError> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            for path in [self.parent(), self.path.as_path()] {
-                match fs::metadata(path) {
-                    Ok(m) => {
-                        if m.permissions().mode() & 0o022 != 0 {
-                            return Err(PinStoreError::UnsafePermissions(
-                                path.display().to_string(),
-                            ));
-                        }
+            let euid = unix_location::effective_uid()?;
+            self.check_location_as(euid)?;
+        }
+        Ok(())
+    }
+
+    /// [`check_location`](Self::check_location) for a given effective uid
+    /// (so a test can stand in for "owned by another user").
+    #[cfg(unix)]
+    fn check_location_as(&self, euid: u32) -> Result<(), PinStoreError> {
+        use std::os::unix::fs::MetadataExt;
+        let unsafe_loc = |path: &Path, why: &str| {
+            PinStoreError::UnsafePermissions(format!("{} {why}", path.display()))
+        };
+        for path in [self.parent(), self.path.as_path()] {
+            match fs::symlink_metadata(path) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() {
+                        return Err(unsafe_loc(path, "is a symlink"));
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(Self::io(e, "stat pin store")),
+                    if m.uid() != euid {
+                        return Err(unsafe_loc(path, "is not owned by the current user"));
+                    }
+                    Self::refuse_if_writable_by_others(path, &m)?;
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Self::io(e, "stat pin store")),
+            }
+        }
+        // The nearest directory that exists: the parent itself, or, on a first
+        // run, the closest existing ancestor (so a store that would be created
+        // on tmpfs or under a writable directory is refused up front, not at the
+        // first write).
+        let existing = self
+            .parent()
+            .ancestors()
+            .map(|a| {
+                if a.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    a
+                }
+            })
+            .find(|a| fs::symlink_metadata(a).is_ok());
+        if let Some((existing, canon)) =
+            existing.and_then(|e| fs::canonicalize(e).ok().map(|c| (e, c)))
+        {
+            // The parent itself was judged above; an ancestor that stands in for a
+            // missing parent has not been.
+            let skip = usize::from(existing == self.parent());
+            Self::check_ancestors(&canon, skip, euid)?;
+            if !self.allow_volatile {
+                if let Some(fstype) = unix_location::volatile_fstype(&canon) {
+                    return Err(PinStoreError::VolatileFilesystem {
+                        path: self.path.display().to_string(),
+                        fstype,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the store path **once** (XREVIEW-8 Q3-bis) and return a storage
+    /// that uses only the canonical result.
+    ///
+    /// The checks below look at the *canonical* path, so they are only worth
+    /// anything if the store is then opened through that same path. Opening it
+    /// through the path the caller gave would let anyone who can write a
+    /// directory higher up the given path repoint a symlink there after the
+    /// check. So:
+    ///
+    /// 1. the given file and the given directory must not themselves be
+    ///    symlinks;
+    /// 2. the nearest existing ancestor of the directory is canonicalised
+    ///    (every symlink above it is resolved here, once) and the components
+    ///    that do not exist yet are appended (`..` and `.` there are refused);
+    /// 3. the result is remembered, so every later operation of this storage
+    ///    uses the same canonical path whatever happens to the given one;
+    /// 4. a warning is logged if the store is on an `overlay` filesystem.
+    ///
+    /// Whatever the path resolves to must still pass every check in
+    /// [`check_location`](Self::check_location): owned by the current user, not
+    /// writable by anyone else, under safe ancestors. A symlink repointed to a
+    /// directory somebody else controls therefore leads to a refusal, not to
+    /// that directory.
+    fn resolved(&self) -> Result<FilePinStorage, PinStoreError> {
+        let path = match self.resolved.get() {
+            Some(p) => p.clone(),
+            None => {
+                let p = self.resolve_once()?;
+                // A racing first use resolves the same thing; keep the first.
+                self.resolved.get_or_init(|| p).clone()
+            }
+        };
+        Ok(FilePinStorage {
+            path,
+            allow_volatile: self.allow_volatile,
+            resolved: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn resolve_once(&self) -> Result<PathBuf, PinStoreError> {
+        #[cfg(unix)]
+        for given in [self.parent(), self.path.as_path()] {
+            if fs::symlink_metadata(given).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(PinStoreError::UnsafePermissions(format!(
+                    "{} is a symlink",
+                    given.display()
+                )));
+            }
+        }
+        let name = self
+            .path
+            .file_name()
+            .ok_or_else(|| PinStoreError::Io("the pin store path has no file name".into()))?;
+        let parent = self.parent();
+        let (existing, rest): (&Path, &Path) = parent
+            .ancestors()
+            .find_map(|a| {
+                if a.as_os_str().is_empty() {
+                    Some((Path::new("."), parent))
+                } else if fs::symlink_metadata(a).is_ok() {
+                    Some((a, parent.strip_prefix(a).ok()?))
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| Self::io(std::io::ErrorKind::NotFound.into(), "resolve pin store"))?;
+        let mut canon = fs::canonicalize(existing).map_err(|e| Self::io(e, "resolve pin store"))?;
+        for component in rest.components() {
+            match component {
+                std::path::Component::Normal(c) => canon.push(c),
+                _ => {
+                    return Err(PinStoreError::UnsafePermissions(format!(
+                        "{} contains a `.` or `..` component below the existing directory",
+                        self.path.display()
+                    )))
+                }
+            }
+        }
+        if let Some(fstype) = unix_location::fstype_of(&canon) {
+            if fstype == "overlay" {
+                tracing::warn!(
+                    store = %canon.join(name).display(),
+                    "pin store is on an overlay filesystem: inside a container this is the \
+                     writable layer, which is lost when the container is recreated; keep the \
+                     store on a mounted volume"
+                );
+            }
+        }
+        Ok(canon.join(name))
+    }
+
+    /// Refuse a directory or file that group or others can write. The group
+    /// case names the group and says how to fix it (XREVIEW-8, the ssh rule kept
+    /// literally: no private-group exception, which would need NSS).
+    #[cfg(unix)]
+    fn refuse_if_writable_by_others(path: &Path, m: &fs::Metadata) -> Result<(), PinStoreError> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = m.permissions().mode();
+        if mode & 0o002 != 0 {
+            return Err(PinStoreError::UnsafePermissions(format!(
+                "{} is writable by everyone",
+                path.display()
+            )));
+        }
+        if mode & 0o020 != 0 {
+            let gid = m.gid();
+            return Err(PinStoreError::GroupWritable {
+                dir: path.display().to_string(),
+                group: unix_location::group_name(gid),
+                gid,
+            });
+        }
+        Ok(())
+    }
+
+    /// Every ancestor of `canon` after the first `skip` must be owned by `euid`
+    /// or root and not writable by group or others, except a sticky root-owned
+    /// directory.
+    #[cfg(unix)]
+    fn check_ancestors(canon: &Path, skip: usize, euid: u32) -> Result<(), PinStoreError> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for ancestor in canon.ancestors().skip(skip) {
+            let m = fs::metadata(ancestor).map_err(|e| Self::io(e, "stat pin store ancestor"))?;
+            let refuse = |why: &str| {
+                PinStoreError::UnsafePermissions(format!("{} {why}", ancestor.display()))
+            };
+            if m.uid() != euid && m.uid() != 0 {
+                return Err(refuse("is owned by another user"));
+            }
+            let sticky_system_dir = m.permissions().mode() & 0o1000 != 0 && m.uid() == 0;
+            if !sticky_system_dir {
+                Self::refuse_if_writable_by_others(ancestor, &m)?;
             }
         }
         Ok(())
@@ -872,33 +1145,172 @@ impl FilePinStorage {
 }
 
 impl PinStorage for FilePinStorage {
+    /// A file on a persistent filesystem is durable; a volatile one is refused
+    /// at use (see [`FilePinStorage::unsafe_allow_volatile_filesystem`]) rather
+    /// than claimed.
+    fn is_durable(&self) -> bool {
+        true
+    }
+
     /// Checks the permissions and, if no other process holds the lock right
     /// now, removes leftover temp files, then reads the file.
     fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
-        self.check_permissions()?;
-        if self.parent().is_dir() {
-            if let Ok(Some(_guard)) = self.lock(false) {
-                self.clean_temps();
+        let this = self.resolved()?;
+        this.check_location()?;
+        if this.parent().is_dir() {
+            if let Ok(Some(_guard)) = this.lock(false) {
+                this.clean_temps();
             }
         }
-        self.read()
+        this.read()
     }
 
     fn update(
         &self,
         f: &mut dyn FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, PinStoreError>,
     ) -> Result<(), PinStoreError> {
-        self.create_dir()?;
-        self.check_permissions()?;
-        let _guard = self.lock(true)?;
+        // Resolve once; everything below uses only the canonical path.
+        let this = self.resolved()?;
+        this.create_dir()?;
+        this.check_location()?;
+        let _guard = this.lock(true)?;
         // The lock is released when the guard is dropped, including on every
         // early return below.
-        self.clean_temps();
-        let current = self.read()?;
+        this.clean_temps();
+        let current = this.read()?;
         match f(current)? {
-            Some(bytes) => self.write_atomic(&bytes),
+            Some(bytes) => this.write_atomic(&bytes),
             None => Ok(()),
         }
+    }
+}
+
+/// Where the process runs and what it runs on: the effective uid and whether a
+/// path is on a volatile filesystem. Std only (no `unsafe`, no libc).
+mod unix_location {
+    use std::path::Path;
+
+    #[cfg(unix)]
+    use super::{PinStoreError, TMP_COUNTER};
+
+    /// Filesystem types that lose everything at reboot.
+    const VOLATILE: &[&str] = &["tmpfs", "ramfs", "devtmpfs"];
+
+    /// The effective uid of this process. `/proc/self/status` where there is
+    /// one; otherwise the owner of a file this process just created (a new file
+    /// belongs to its creator), so no `unsafe` and no libc is needed.
+    #[cfg(unix)]
+    pub(super) fn effective_uid() -> Result<u32, PinStoreError> {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    // "Uid: real effective saved fs"
+                    if let Some(euid) = rest.split_whitespace().nth(1) {
+                        if let Ok(n) = euid.parse::<u32>() {
+                            return Ok(n);
+                        }
+                    }
+                }
+            }
+        }
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let probe = std::env::temp_dir().join(format!(
+            ".fk-uid-probe-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe)
+            .map_err(|e| PinStoreError::Io(format!("probe the current uid: {e}")))?;
+        let uid = f.metadata().map(|m| m.uid());
+        drop(f);
+        let _ = std::fs::remove_file(&probe);
+        uid.map_err(|e| PinStoreError::Io(format!("probe the current uid: {e}")))
+    }
+
+    /// The filesystem type `canonical_path` is on. Linux only
+    /// (`/proc/self/mountinfo`); `None` where it cannot tell (no `/proc`).
+    pub(super) fn fstype_of(canonical_path: &Path) -> Option<String> {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        fstype_for_path(&mountinfo, canonical_path)
+    }
+
+    /// The volatile filesystem type `canonical_path` is on, if it is on one.
+    #[cfg(unix)]
+    pub(super) fn volatile_fstype(canonical_path: &Path) -> Option<String> {
+        fstype_of(canonical_path).filter(|t| VOLATILE.contains(&t.as_str()))
+    }
+
+    /// The name of group `gid` from `/etc/group`, when it is there. No NSS and
+    /// no libc: on a machine that resolves groups through LDAP or SSSD this
+    /// finds nothing and the message prints the gid alone.
+    #[cfg(unix)]
+    pub(super) fn group_name(gid: u32) -> Option<String> {
+        let groups = std::fs::read_to_string("/etc/group").ok()?;
+        groups.lines().find_map(|l| {
+            let mut f = l.split(':');
+            let name = f.next()?;
+            let _pw = f.next()?;
+            (f.next()?.parse::<u32>().ok()? == gid).then(|| name.to_string())
+        })
+    }
+
+    /// Whether a filesystem type loses its contents at reboot.
+    #[cfg(test)]
+    pub(super) fn is_volatile_type(fstype: &str) -> bool {
+        VOLATILE.contains(&fstype)
+    }
+
+    /// The filesystem type of the longest mount point that contains `path`, from
+    /// `/proc/self/mountinfo` text (a later line wins a tie: an overmount).
+    pub(super) fn fstype_for_path(mountinfo: &str, path: &Path) -> Option<String> {
+        let mut best: Option<(usize, String)> = None;
+        for line in mountinfo.lines() {
+            let Some((left, right)) = line.split_once(" - ") else {
+                continue;
+            };
+            let Some(mount_point) = left.split_whitespace().nth(4) else {
+                continue;
+            };
+            let Some(fstype) = right.split_whitespace().next() else {
+                continue;
+            };
+            let mount_point = unescape(mount_point);
+            if path.starts_with(&mount_point) {
+                let depth = Path::new(&mount_point).components().count();
+                if best.as_ref().is_none_or(|(d, _)| depth >= *d) {
+                    best = Some((depth, fstype.to_string()));
+                }
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
+    /// mountinfo writes space, tab, newline and backslash in a mount point as a
+    /// backslash and three octal digits (`\040`).
+    fn unescape(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let octal = i + 3 < b.len()
+                && b[i] == b'\\'
+                && b[i + 1..=i + 3].iter().all(|c| (b'0'..=b'7').contains(c));
+            if octal {
+                let n = u32::from(b[i + 1] - b'0') * 64
+                    + u32::from(b[i + 2] - b'0') * 8
+                    + u32::from(b[i + 3] - b'0');
+                out.push(n as u8);
+                i += 4;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
     }
 }
 
@@ -1108,7 +1520,7 @@ impl PinBook {
     /// disagreed (to merge another process's pins before deciding). A failure
     /// to read or write the store returns `Err` and nothing is recorded: the
     /// caller must refuse, not fall back to the unfiltered entries.
-    pub fn filter_roster(
+    pub(crate) fn filter_roster(
         &self,
         entries: HashMap<String, VerifiedRosterEntry>,
     ) -> Result<PinFiltered, PinStoreError> {
@@ -1147,6 +1559,64 @@ impl PinBook {
         Ok(PinFiltered {
             entries: kept,
             refused,
+        })
+    }
+
+    /// Check caller-supplied entries against the pins **without ever recording
+    /// one** (XREVIEW-8 Q1). `filter_roster` is the only
+    /// writer of pins, and it is fed only from rosters this device fetched and
+    /// verified; a caller that builds entries by hand (or concatenates fetches)
+    /// must not be able to create a pin, because a pin is permanent and the
+    /// entry was never verified here.
+    ///
+    /// Entries that agree with a pin are kept; those that disagree are refused
+    /// (and reported like any mismatch); a pinnable entry with no pin is **not**
+    /// kept and its id is returned in `unpinned`. Before deciding, pins another
+    /// process has recorded are merged in from the store (read only: nothing is
+    /// written). A store that cannot be read is an error.
+    pub fn check_roster(
+        &self,
+        entries: HashMap<String, VerifiedRosterEntry>,
+    ) -> Result<PinChecked, PinStoreError> {
+        let mut inner = self.lock()?;
+        let now = (self.clock)();
+        if let Some(bytes) = self.storage.load()? {
+            let (stored_account, theirs) = decode(&bytes)?;
+            if stored_account != self.account_id {
+                return Err(PinStoreError::WrongAccount {
+                    stored: stored_account,
+                    expected: self.account_id.clone(),
+                });
+            }
+            merge_into(&mut inner.pins, theirs);
+        }
+        let mut kept = HashMap::with_capacity(entries.len());
+        let mut refused = Vec::new();
+        let mut unpinned = Vec::new();
+        for (id, entry) in entries {
+            match verdict(&inner.pins, &id, &entry) {
+                PinCheck::Match => {
+                    kept.insert(id, entry);
+                }
+                PinCheck::Mismatch => {
+                    let mismatch = mismatch_event(&inner.pins, &id, &entry, now);
+                    record_event(&mut inner, &mismatch);
+                    refused.push(mismatch);
+                }
+                PinCheck::Unpinned => {
+                    if first_use_rule(&entry).is_some() {
+                        unpinned.push(id);
+                    } else {
+                        kept.insert(id, entry);
+                    }
+                }
+            }
+        }
+        unpinned.sort();
+        Ok(PinChecked {
+            entries: kept,
+            refused,
+            unpinned,
         })
     }
 
@@ -1621,10 +2091,371 @@ mod tests {
         assert!(PinBook::in_memory_unsafe_for_approvals("acct").approvals_allowed());
         assert!(!PinBook::in_memory_unsafe_for_approvals("acct").is_durable());
         let dir = tmpdir("durable");
-        let file =
-            PinBook::open("acct", Box::new(FilePinStorage::new(dir.join("pins.bin")))).unwrap();
+        let file = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(dir.join("pins.bin")).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         assert!(file.is_durable() && file.approvals_allowed());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// XREVIEW-8 Q1. `check_roster` only checks: it never records a pin, never
+    /// writes the store, keeps agreeing and unpinnable entries, refuses
+    /// disagreeing ones, and reports pinnable-but-unpinned ids.
+    #[test]
+    fn check_roster_never_records_a_pin() {
+        let storage = MemoryPinStorage::new();
+        let book = PinBook::open("acct", Box::new(storage.clone())).unwrap();
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        let before = storage.load().unwrap();
+        let mut batch = HashMap::new();
+        for e in [
+            entry("a", 1, Some(2)),  // agrees
+            entry("b", 3, Some(4)),  // pinnable, never seen
+            entry("c", 5, None),     // v1: cannot be pinned
+            entry("a2", 6, Some(7)), // another unseen id
+        ] {
+            batch.insert(e.device_id.clone(), e);
+        }
+        let out = book.check_roster(batch).unwrap();
+        assert!(out.entries.contains_key("a") && out.entries.contains_key("c"));
+        assert!(!out.entries.contains_key("b") && !out.entries.contains_key("a2"));
+        assert_eq!(out.unpinned, ["a2", "b"]);
+        assert!(out.refused.is_empty());
+        assert!(
+            !book.is_pinned("b") && !book.is_pinned("a2"),
+            "nothing recorded in memory"
+        );
+        assert_eq!(
+            storage.load().unwrap(),
+            before,
+            "nothing written to the store"
+        );
+        // A disagreeing entry is refused and reported, still without recording.
+        let out = book.check_roster(one(entry("a", 9, Some(2)))).unwrap();
+        assert!(out.entries.is_empty() && out.refused.len() == 1);
+        assert_eq!(book.mismatches().len(), 1);
+        // A pin another process recorded is seen (read only).
+        let other = PinBook::open("acct", Box::new(storage.clone())).unwrap();
+        other.filter_roster(one(entry("b", 3, Some(4)))).unwrap();
+        let out = book.check_roster(one(entry("b", 3, Some(4)))).unwrap();
+        assert!(out.entries.contains_key("b") && out.unpinned.is_empty());
+        let out = book.check_roster(one(entry("b", 8, Some(4)))).unwrap();
+        assert!(out.entries.is_empty(), "and refuses a different key for it");
+    }
+
+    // ---- location checks (XREVIEW-8 Q2, Q3) -------------------------------
+
+    /// Refused because group or others can write it: the group-writable
+    /// variant (with the fix in its text), or the world-writable one.
+    fn is_writable_refusal(e: &PinStoreError) -> bool {
+        matches!(
+            e,
+            PinStoreError::GroupWritable { .. } | PinStoreError::UnsafePermissions(_)
+        )
+    }
+
+    const MOUNTINFO: &str = "\
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+30 22 0:25 / /tmp rw,nosuid,nodev shared:5 - tmpfs tmpfs rw
+31 22 0:26 / /run rw,nosuid,nodev shared:6 - tmpfs tmpfs rw,mode=755
+32 31 0:27 / /run/user/1000 rw,nosuid,nodev shared:7 - tmpfs tmpfs rw
+40 22 259:3 / /home rw,relatime shared:9 - xfs /dev/nvme0n1p1 rw
+41 40 259:4 / /home/with\\040space rw - ext4 /dev/sdb1 rw
+42 22 0:30 / /var/lib/x rw - overlay overlay rw
+43 30 0:31 / /tmp/persistent rw - ext4 /dev/sdc1 rw
+";
+
+    #[test]
+    fn the_filesystem_type_comes_from_the_longest_mount_point() {
+        use super::unix_location::{fstype_for_path, is_volatile_type};
+        let t = |p: &str| fstype_for_path(MOUNTINFO, Path::new(p));
+        assert_eq!(t("/tmp/x/pins.bin").as_deref(), Some("tmpfs"));
+        assert_eq!(t("/run/user/1000/pins").as_deref(), Some("tmpfs"));
+        assert_eq!(t("/home/me/.local/pins").as_deref(), Some("xfs"));
+        assert_eq!(
+            t("/home/with space/p").as_deref(),
+            Some("ext4"),
+            "octal escape"
+        );
+        assert_eq!(t("/var/lib/x/p").as_deref(), Some("overlay"));
+        assert_eq!(
+            t("/tmp/persistent/p").as_deref(),
+            Some("ext4"),
+            "a disk mounted under tmpfs"
+        );
+        assert_eq!(t("/etc/p").as_deref(), Some("ext4"));
+        // `/tmpfoo` is not under `/tmp`.
+        assert_eq!(t("/tmpfoo/p").as_deref(), Some("ext4"));
+        assert!(is_volatile_type("tmpfs") && is_volatile_type("ramfs"));
+        assert!(
+            !is_volatile_type("ext4") && !is_volatile_type("xfs") && !is_volatile_type("overlay")
+        );
+    }
+
+    /// XREVIEW-8 Q2. A path on tmpfs is refused unless opted in by name; the
+    /// real mount table decides, so this skips where `/dev/shm` is not tmpfs.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_on_tmpfs_is_refused_unless_opted_in() {
+        let shm = Path::new("/dev/shm");
+        let Ok(canon) = fs::canonicalize(shm) else {
+            eprintln!("SKIPPED: no /dev/shm");
+            return;
+        };
+        if super::unix_location::volatile_fstype(&canon).is_none() {
+            eprintln!("SKIPPED: /dev/shm is not a volatile filesystem here");
+            return;
+        }
+        let dir = shm.join(format!("fk-pin-volatile-{}", std::process::id()));
+        let path = dir.join("pins.bin");
+        // Default: refused on open, with the filesystem named.
+        match PinBook::open("acct", Box::new(FilePinStorage::new(&path))) {
+            Err(PinStoreError::VolatileFilesystem { fstype, .. }) => assert_eq!(fstype, "tmpfs"),
+            other => panic!(
+                "expected VolatileFilesystem, got {:?}",
+                other.map(|_| "opened")
+            ),
+        }
+        // ...and a write is refused too (nothing created).
+        let storage = FilePinStorage::new(&path);
+        assert!(matches!(
+            storage.update(&mut |_| Ok(None)),
+            Err(PinStoreError::VolatileFilesystem { .. })
+        ));
+        assert!(!path.exists());
+        // The named opt-in (for tests) works.
+        let book = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// XREVIEW-8 Q3: symlinks, owners and ancestors.
+    #[cfg(unix)]
+    #[test]
+    fn the_store_location_must_be_ours_unlinked_and_under_safe_ancestors() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tmpdir("loc");
+        let fresh = |p: &Path| FilePinStorage::new(p).unsafe_allow_volatile_filesystem();
+        let euid = super::unix_location::effective_uid().unwrap();
+
+        // Control: our own 0700 directory under a sticky root-owned /tmp.
+        let path = dir.join("pins.bin");
+        fresh(&path).update(&mut |_| Ok(None)).unwrap();
+        assert!(fresh(&path).check_location_as(euid).is_ok());
+
+        // Owned by someone else: simulated by claiming another effective uid.
+        assert!(matches!(
+            fresh(&path).check_location_as(euid.wrapping_add(1)),
+            Err(PinStoreError::UnsafePermissions(m)) if m.contains("not owned")
+        ));
+
+        // A symlinked store directory (even to a perfectly good directory).
+        let real = dir.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.join("link");
+        symlink(&real, &link).unwrap();
+        assert!(matches!(
+            PinBook::open("acct", Box::new(fresh(&link.join("pins.bin")))),
+            Err(PinStoreError::UnsafePermissions(m)) if m.contains("symlink")
+        ));
+        // A symlinked store file.
+        let target = real.join("elsewhere.bin");
+        fs::write(&target, b"x").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, real.join("pins.bin")).unwrap();
+        assert!(matches!(
+            PinBook::open("acct", Box::new(fresh(&real.join("pins.bin")))),
+            Err(PinStoreError::UnsafePermissions(m)) if m.contains("symlink")
+        ));
+
+        // An ancestor owned by another user (simulated: the directory is ours,
+        // so a different effective uid makes it foreign).
+        assert!(matches!(
+            FilePinStorage::check_ancestors(&dir.join("child"), 1, euid.wrapping_add(1)),
+            Err(PinStoreError::UnsafePermissions(m)) if m.contains("owned by another user")
+        ));
+        assert!(FilePinStorage::check_ancestors(&dir.join("child"), 1, euid).is_ok());
+
+        // An ancestor that group or others can write (ssh StrictModes).
+        let loose = dir.join("loose");
+        fs::create_dir(&loose).unwrap();
+        let inner = loose.join("inner");
+        fs::create_dir(&inner).unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).unwrap();
+        let inner_store = inner.join("pins.bin");
+        for mode in [0o770, 0o707, 0o777, 0o1777] {
+            fs::set_permissions(&loose, fs::Permissions::from_mode(mode)).unwrap();
+            let res = PinBook::open("acct", Box::new(fresh(&inner_store)));
+            assert!(
+                res.as_ref().err().is_some_and(is_writable_refusal),
+                "ancestor {mode:o} (sticky but not root-owned) must be refused: {:?}",
+                res.err()
+            );
+        }
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(PinBook::open("acct", Box::new(fresh(&inner_store))).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// XREVIEW-8 Q3-bis (the reviewer's `xr11_symlink_in_a_world_writable_ancestor_is_not_checked`,
+    /// converted). The store path is `<base>/shared/link/sub/pins.bin`, where
+    /// `shared` is `0777` and `link` points into a `0700` tree. The checks used
+    /// to run on the canonical path while the store was opened through the path
+    /// it was GIVEN, so anyone who could write `shared` could repoint `link`
+    /// and swap the store. Now the path is resolved once and every open, lock,
+    /// read and rename uses only the canonical result.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_higher_up_the_given_path_cannot_be_repointed_after_the_check() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = tmpdir("q3bis");
+        let mode =
+            |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let shared = base.join("shared");
+        fs::create_dir(&shared).unwrap();
+        mode(&shared, 0o777); // anyone may re-point "link"
+        let safe = base.join("safe");
+        fs::create_dir_all(safe.join("sub")).unwrap();
+        mode(&safe, 0o700);
+        mode(&safe.join("sub"), 0o700);
+        let evil = base.join("evil");
+        fs::create_dir_all(evil.join("sub")).unwrap();
+        mode(&evil, 0o700);
+        mode(&evil.join("sub"), 0o700);
+        symlink(&safe, shared.join("link")).unwrap();
+        let given = shared.join("link").join("sub").join("pins.bin");
+
+        let storage = FilePinStorage::new(&given).unsafe_allow_volatile_filesystem();
+        let book = PinBook::open("acct", Box::new(storage)).expect("resolves into the safe tree");
+        book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
+        let real = fs::canonicalize(safe.join("sub")).unwrap().join("pins.bin");
+        assert!(
+            real.exists(),
+            "the store is written at the canonical location"
+        );
+
+        // The attacker repoints `link` at a directory of their choosing. The
+        // storage keeps using the location it resolved, so the next write still
+        // lands in the safe tree and nothing is created in the other one.
+        fs::remove_file(shared.join("link")).unwrap();
+        symlink(&evil, shared.join("link")).unwrap();
+        book.filter_roster(one(entry("b", 3, Some(4)))).unwrap();
+        assert!(
+            !evil.join("sub").join("pins.bin").exists(),
+            "nothing leaks through the repointed link"
+        );
+        let reread = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&real).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
+        assert!(reread.is_pinned("a") && reread.is_pinned("b"));
+
+        // A NEW storage over the repointed path resolves again, and what it
+        // resolves to must pass every check: a directory somebody else could
+        // write is refused, not used.
+        mode(&evil.join("sub"), 0o777);
+        let fresh = FilePinStorage::new(&given).unsafe_allow_volatile_filesystem();
+        let res = PinBook::open("acct", Box::new(fresh));
+        assert!(
+            res.as_ref().err().is_some_and(is_writable_refusal),
+            "a repointed link into a writable directory is refused: {:?}",
+            res.err()
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// `..` below the existing part of a store path is refused (it could point
+    /// anywhere once the missing directories exist).
+    #[cfg(unix)]
+    #[test]
+    fn dot_dot_below_the_existing_directory_is_refused() {
+        let dir = tmpdir("dotdot");
+        let given = dir.join("missing").join("..").join("pins.bin");
+        let res = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&given).unsafe_allow_volatile_filesystem()),
+        );
+        assert!(matches!(res, Err(PinStoreError::UnsafePermissions(m)) if m.contains("..")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The message for a group-writable store location is exactly the agreed
+    /// text: the path, the group, and the fix.
+    #[cfg(unix)]
+    #[test]
+    fn the_group_writable_refusal_says_what_to_do() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tmpdir("groupmsg");
+        let path = dir.join("pins.bin");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        let gid = fs::metadata(&dir).unwrap().gid();
+        let err = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .err()
+        .expect("refused");
+        let name = super::unix_location::group_name(gid);
+        let who = name
+            .as_deref()
+            .map(|n| format!("`{n}`"))
+            .unwrap_or_else(|| "(name unknown)".into());
+        let d = fs::canonicalize(&dir).unwrap().display().to_string();
+        assert!(
+            matches!(&err, PinStoreError::GroupWritable { gid: g, .. } if *g == gid),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "pin store refused: `{d}` is writable by group {who} (gid `{gid}`); anyone in that \
+                 group could replace this device's pins. Fix: `chmod g-w '{d}'`, or keep the store \
+                 in a private directory such as `~/.local/state/<app>/` (created 0700)."
+            )
+        );
+        // World-writable is a different, plainer refusal.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o707)).unwrap();
+        let err = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .err()
+        .expect("refused");
+        assert!(
+            matches!(&err, PinStoreError::UnsafePermissions(m) if m.contains("writable by everyone")),
+            "{err:?}"
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `/usr` is root-owned: a store directory that belongs to another user is
+    /// refused for a real (non-root) process too.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_owned_by_another_user_is_refused_for_real() {
+        use std::os::unix::fs::MetadataExt;
+        if super::unix_location::effective_uid().unwrap() == 0 {
+            eprintln!("SKIPPED: running as root");
+            return;
+        }
+        let root_owned = Path::new("/usr");
+        assert_eq!(fs::metadata(root_owned).unwrap().uid(), 0);
+        let res = PinBook::open(
+            "acct",
+            Box::new(
+                FilePinStorage::new(root_owned.join("pins.bin")).unsafe_allow_volatile_filesystem(),
+            ),
+        );
+        assert!(matches!(res, Err(PinStoreError::UnsafePermissions(m)) if m.contains("not owned")));
     }
 
     // ---- storage: memory --------------------------------------------------
@@ -1677,6 +2508,9 @@ mod tests {
         gated: Arc<std::sync::atomic::AtomicBool>,
     }
     impl PinStorage for Unlocked {
+        fn is_durable(&self) -> bool {
+            true
+        }
         fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
             Ok(self.shared.lock().unwrap().clone())
         }
@@ -1790,10 +2624,18 @@ mod tests {
         let dir = tmpdir("file");
         let path = dir.join("state").join("pins.bin");
         {
-            let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+            let book = PinBook::open(
+                "acct",
+                Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+            )
+            .unwrap();
             book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
         }
-        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        let book = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         assert!(book.is_pinned("a"));
         let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -1815,24 +2657,43 @@ mod tests {
         let dir = tmpdir("corrupt");
         let path = dir.join("pins.bin");
         {
-            let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+            let book = PinBook::open(
+                "acct",
+                Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+            )
+            .unwrap();
             book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
         }
         let good = fs::read(&path).unwrap();
         // Truncated mid-record.
         fs::write(&path, &good[..good.len() - 10]).unwrap();
         assert!(matches!(
-            PinBook::open("acct", Box::new(FilePinStorage::new(&path))),
+            PinBook::open(
+                "acct",
+                Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem())
+            ),
             Err(PinStoreError::Corrupt(_))
         ));
         // Garbage.
         fs::write(&path, b"hello").unwrap();
-        assert!(PinBook::open("acct", Box::new(FilePinStorage::new(&path))).is_err());
+        assert!(PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem())
+        )
+        .is_err());
         // Open did not touch it.
         assert_eq!(fs::read(&path).unwrap(), b"hello");
         // The explicit user action rebuilds it, empty.
-        PinBook::reset_trust("acct", &FilePinStorage::new(&path)).unwrap();
-        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        PinBook::reset_trust(
+            "acct",
+            &FilePinStorage::new(&path).unsafe_allow_volatile_filesystem(),
+        )
+        .unwrap();
+        let book = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         assert!(book.pinned_device_ids().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1841,7 +2702,11 @@ mod tests {
     fn a_store_corrupted_while_running_refuses_the_next_new_device() {
         let dir = tmpdir("midrun");
         let path = dir.join("pins.bin");
-        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        let book = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
         fs::write(&path, b"damaged").unwrap();
         // A device already pinned in memory still works (no storage access)...
@@ -1868,7 +2733,11 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
         let path = sub.join("pins.bin");
-        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        let book = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
         // Running as root ignores directory permissions; skip then.
@@ -1905,10 +2774,19 @@ mod tests {
         let dir = tmpdir("perms");
         let path = dir.join("pins.bin");
         {
-            let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+            let book = PinBook::open(
+                "acct",
+                Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+            )
+            .unwrap();
             book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
         }
-        let open = || PinBook::open("acct", Box::new(FilePinStorage::new(&path)));
+        let open = || {
+            PinBook::open(
+                "acct",
+                Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+            )
+        };
         assert!(
             open().is_ok(),
             "control: the 0700 directory and 0600 file are fine"
@@ -1916,7 +2794,7 @@ mod tests {
         for bad in [0o770, 0o707, 0o777] {
             fs::set_permissions(&dir, fs::Permissions::from_mode(bad)).unwrap();
             assert!(
-                matches!(open(), Err(PinStoreError::UnsafePermissions(_))),
+                open().err().is_some_and(|e| is_writable_refusal(&e)),
                 "directory {bad:o}"
             );
         }
@@ -1924,7 +2802,7 @@ mod tests {
         for bad in [0o660, 0o606, 0o666] {
             fs::set_permissions(&path, fs::Permissions::from_mode(bad)).unwrap();
             assert!(
-                matches!(open(), Err(PinStoreError::UnsafePermissions(_))),
+                open().err().is_some_and(|e| is_writable_refusal(&e)),
                 "file {bad:o}"
             );
         }
@@ -1932,7 +2810,11 @@ mod tests {
         assert!(open().is_ok());
         // A directory the SDK creates itself is private even under a loose umask.
         let fresh = dir.join("a").join("b").join("pins.bin");
-        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&fresh))).unwrap();
+        let book = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&fresh).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
         let mode = fs::metadata(fresh.parent().unwrap())
             .unwrap()
@@ -1950,17 +2832,29 @@ mod tests {
         let dir = tmpdir("temps");
         let path = dir.join("pins.bin");
         {
-            let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+            let book = PinBook::open(
+                "acct",
+                Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+            )
+            .unwrap();
             book.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
         }
         let stale = |n: &str| dir.join(format!(".pins.bin.tmp.{n}"));
         let unrelated = dir.join("keep-me");
         fs::write(&unrelated, b"x").unwrap();
         fs::write(stale("111.0"), b"half a write").unwrap();
-        PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         assert!(!stale("111.0").exists(), "removed on open");
         fs::write(stale("222.7"), b"half a write").unwrap();
-        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        let book = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         fs::write(stale("333.1"), b"half a write").unwrap();
         book.filter_roster(one(entry("b", 3, Some(4)))).unwrap();
         assert!(!stale("333.1").exists(), "removed on the next update");
@@ -1972,8 +2866,16 @@ mod tests {
     fn two_file_books_share_the_store_under_the_os_lock() {
         let dir = tmpdir("two");
         let path = dir.join("pins.bin");
-        let p1 = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
-        let p2 = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        let p1 = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
+        let p2 = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         p1.filter_roster(one(entry("a", 1, Some(2)))).unwrap();
         let out = p2.filter_roster(one(entry("a", 5, Some(6)))).unwrap();
         assert!(out.entries.is_empty());
@@ -1989,7 +2891,11 @@ mod tests {
             let path = path.clone();
             handles.push(std::thread::spawn(move || {
                 // One book per "process".
-                let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+                let book = PinBook::open(
+                    "acct",
+                    Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+                )
+                .unwrap();
                 let out = book.filter_roster(one(entry("a", i, Some(i)))).unwrap();
                 (i, out.entries.contains_key("a"))
             }));
@@ -2001,7 +2907,11 @@ mod tests {
             1,
             "exactly one key wins first use: {results:?}"
         );
-        let book = PinBook::open("acct", Box::new(FilePinStorage::new(&path))).unwrap();
+        let book = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
         match book.get("a") {
             Some(PinState::Pinned { keys, .. }) => assert_eq!(keys.ed25519, [accepted[0].0; 32]),
             other => panic!("expected the winner's pin, got {other:?}"),

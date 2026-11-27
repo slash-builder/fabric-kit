@@ -102,6 +102,9 @@ pub struct ProviderConfig {
     /// `FabricClient` passed to [`HearthProvider::start`] uses
     /// (`client.pins()`), so one book covers frame authentication, roster
     /// fetches and wraps. [`HearthProvider::start`] refuses anything else.
+    /// **In a container the store must be on a mounted volume**: the writable
+    /// layer is lost when the container is recreated, which empties the book
+    /// (the SDK logs a warning when the store is on an `overlay` filesystem).
     /// Operators should read [`HearthProvider::pin_mismatches`].
     pub pins: Arc<PinBook>,
     /// Tuning for the SDK's receiver (roster cache, refetch interval, replay
@@ -1258,7 +1261,13 @@ mod pin_book_tests {
         let dir = std::env::temp_dir().join(format!("hp-pins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let book = Arc::new(
-            PinBook::open(ACCT, Box::new(FilePinStorage::new(dir.join("pins.bin")))).unwrap(),
+            PinBook::open(
+                ACCT,
+                Box::new(
+                    FilePinStorage::new(dir.join("pins.bin")).unsafe_allow_volatile_filesystem(),
+                ),
+            )
+            .unwrap(),
         );
         assert!(book.is_durable());
         let c = Arc::new(client().await.with_pin_book(book.clone()).unwrap());

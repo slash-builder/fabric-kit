@@ -406,14 +406,26 @@ async fn pins_survive_a_restart_with_a_persistent_store() {
     let clk = clock();
     {
         let mock = Mock::new(&[(A, &a)]);
-        let pins = Arc::new(PinBook::open(ACCT, Box::new(FilePinStorage::new(&path))).unwrap());
+        let pins = Arc::new(
+            PinBook::open(
+                ACCT,
+                Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+            )
+            .unwrap(),
+        );
         let au = authn(&mock, pins, &clk);
         send(&au, &key(), &a, A, &clk).await.expect("pins A");
     } // the process "exits"
 
     // A new process, a hostile hub that now serves only the attacker for A.
     let mock = Mock::new(&[(A, &evil)]);
-    let pins = Arc::new(PinBook::open(ACCT, Box::new(FilePinStorage::new(&path))).unwrap());
+    let pins = Arc::new(
+        PinBook::open(
+            ACCT,
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap(),
+    );
     let au = authn(&mock, pins, &clk);
     assert_pin_mismatch!(send(&au, &key(), &evil, A, &clk).await, A);
     std::fs::remove_dir_all(dir).unwrap();
@@ -446,7 +458,13 @@ async fn a_corrupt_or_truncated_store_is_not_opened_so_no_sender_is_accepted() {
     let clk = clock();
     {
         let mock = Mock::new(&[(A, &a)]);
-        let pins = Arc::new(PinBook::open(ACCT, Box::new(FilePinStorage::new(&path))).unwrap());
+        let pins = Arc::new(
+            PinBook::open(
+                ACCT,
+                Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+            )
+            .unwrap(),
+        );
         let au = authn(&mock, pins, &clk);
         send(&au, &key(), &a, A, &clk).await.expect("pins A");
     }
@@ -459,7 +477,10 @@ async fn a_corrupt_or_truncated_store_is_not_opened_so_no_sender_is_accepted() {
         std::fs::write(&path, &damaged).unwrap();
         // The process cannot build a book, so it has nothing to authenticate
         // with: there is no "start empty" path.
-        let opened = PinBook::open(ACCT, Box::new(FilePinStorage::new(&path)));
+        let opened = PinBook::open(
+            ACCT,
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        );
         assert!(
             matches!(opened, Err(PinStoreError::Corrupt(_))),
             "{} bytes: {:?}",
@@ -479,7 +500,13 @@ async fn a_store_that_goes_bad_while_running_refuses_unpinned_senders_and_keeps_
     let (a, b) = (DeviceKeypair::generate(), DeviceKeypair::generate());
     let mock = Mock::new(&[(A, &a)]);
     let clk = clock();
-    let pins = Arc::new(PinBook::open(ACCT, Box::new(FilePinStorage::new(&path))).unwrap());
+    let pins = Arc::new(
+        PinBook::open(
+            ACCT,
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap(),
+    );
     let au = authn(&mock, pins, &clk);
     send(&au, &key(), &a, A, &clk).await.expect("pins A");
 
@@ -500,6 +527,9 @@ struct Unwritable {
     broken: Arc<AtomicBool>,
 }
 impl PinStorage for Unwritable {
+    fn is_durable(&self) -> bool {
+        true
+    }
     fn load(&self) -> Result<Option<Vec<u8>>, PinStoreError> {
         self.inner.load()
     }
@@ -573,8 +603,20 @@ async fn two_processes_disagreeing_on_first_use_do_not_both_win() {
     let (k1, k2) = (DeviceKeypair::generate(), DeviceKeypair::generate());
     let clk = clock();
     let (m1, m2) = (Mock::new(&[(A, &k1)]), Mock::new(&[(A, &k2)]));
-    let p1 = Arc::new(PinBook::open(ACCT, Box::new(FilePinStorage::new(&path))).unwrap());
-    let p2 = Arc::new(PinBook::open(ACCT, Box::new(FilePinStorage::new(&path))).unwrap());
+    let p1 = Arc::new(
+        PinBook::open(
+            ACCT,
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap(),
+    );
+    let p2 = Arc::new(
+        PinBook::open(
+            ACCT,
+            Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap(),
+    );
     let (au1, au2) = (authn(&m1, p1, &clk), authn(&m2, p2.clone(), &clk));
     send(&au1, &key(), &k1, A, &clk).await.expect("first wins");
     assert_pin_mismatch!(send(&au2, &key(), &k2, A, &clk).await, A);
@@ -601,7 +643,13 @@ async fn concurrent_first_use_over_one_store_has_exactly_one_winner() {
         tasks.push(tokio::spawn(async move {
             let kp = DeviceKeypair::generate();
             let mock = Mock::new(&[(A, &kp)]);
-            let pins = Arc::new(PinBook::open(ACCT, Box::new(FilePinStorage::new(&path))).unwrap());
+            let pins = Arc::new(
+                PinBook::open(
+                    ACCT,
+                    Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+                )
+                .unwrap(),
+            );
             let au = authn(&mock, pins, &clk);
             let res = send(&au, &key(), &kp, A, &clk).await;
             (kp.public_key_bytes(), res.is_ok(), res)
@@ -617,7 +665,11 @@ async fn concurrent_first_use_over_one_store_has_exactly_one_winner() {
         }
     }
     assert_eq!(winners.len(), 1, "exactly one key wins first use");
-    let book = PinBook::open(ACCT, Box::new(FilePinStorage::new(&path))).unwrap();
+    let book = PinBook::open(
+        ACCT,
+        Box::new(FilePinStorage::new(&path).unsafe_allow_volatile_filesystem()),
+    )
+    .unwrap();
     match book.get(A) {
         Some(PinState::Pinned { keys, .. }) => assert_eq!(keys.ed25519, winners[0]),
         other => panic!("{other:?}"),
@@ -765,8 +817,18 @@ async fn seal_to_devices_does_not_wrap_to_a_substituted_sealing_key() {
     let a_ed = DeviceKeypair::generate().public_key_bytes();
     let b_ed = DeviceKeypair::generate().public_key_bytes();
 
-    // The first, honest roster: both wrapped, both pinned.
+    // The first, honest roster, as `fetch_roster` would have left it: both are
+    // pinned. (`seal_to_devices` only checks pins; it never records one.)
     let honest = [entry("dev-a", a_ed, a_x), entry("dev-b", b_ed, b_x)];
+    client
+        .pins()
+        .filter_roster(
+            honest
+                .iter()
+                .map(|e| (e.device_id.clone(), e.clone()))
+                .collect(),
+        )
+        .unwrap();
     let sealed = client
         .seal_to_devices(
             &grantor,
@@ -1062,4 +1124,58 @@ async fn a_v1_attested_entry_is_not_returned_by_fetch_roster() {
     );
     // It is still a KNOWN id, so an approver never reuses it, and it is not pinned.
     assert!(!client.pins().is_pinned("dev-old"));
+}
+
+/// Q1 (the reviewer's `XR10 hand-built unpinned entry`, converted).
+/// `seal_to_devices` used to CREATE a pin from an entry a caller built by hand:
+/// it was wrapped to and then permanently pinned, which is first use from data
+/// this client never verified. It now only checks: an id with no pin is refused
+/// ("fetch the roster first"), nothing is wrapped, and nothing is recorded.
+#[tokio::test]
+async fn seal_to_devices_never_creates_a_pin_from_a_hand_built_entry() {
+    let (client, _) = recording_hub().await;
+    let grantor = DeviceKeypair::generate();
+    let fresh = wrap_entry(
+        "dev-new",
+        DeviceKeypair::generate().public_key_bytes(),
+        SealingKeypair::generate().public_key_bytes(),
+    );
+    let res = client.seal_to_devices(
+        &grantor,
+        &SymmetricKey::from_bytes([9; 32]),
+        [1; 16],
+        0,
+        &[7; 32],
+        std::slice::from_ref(&fresh),
+    );
+    match res {
+        Err(FabricError::Protocol(m)) => {
+            assert!(m.contains("dev-new") && m.contains("fetch_roster"), "{m}")
+        }
+        other => panic!(
+            "expected a refusal, got {:?}",
+            other.map(|r| r.sealed.len())
+        ),
+    }
+    assert!(
+        !client.pins().is_pinned("dev-new"),
+        "a hand-built entry must not be pinned"
+    );
+    // Once the roster has been fetched through this client (here: filtered, as
+    // fetch_roster does) the same entry is wrapped to, and then it is pinned.
+    client
+        .pins()
+        .filter_roster(HashMap::from([("dev-new".to_string(), fresh.clone())]))
+        .unwrap();
+    let ok = client
+        .seal_to_devices(
+            &grantor,
+            &SymmetricKey::from_bytes([9; 32]),
+            [1; 16],
+            0,
+            &[7; 32],
+            &[fresh],
+        )
+        .unwrap();
+    assert_eq!(ok.sealed.len(), 1);
 }

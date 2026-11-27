@@ -2129,6 +2129,16 @@ impl FabricClient {
     /// * `roster` — entries from a [`Self::fetch_roster`] call made
     ///   immediately before this one (§5.4.4 fetch-before-wrap).
     ///
+    /// # Pins (XREVIEW-8 Q1)
+    ///
+    /// `roster` must have come from [`fetch_roster`](Self::fetch_roster) **on
+    /// this client** (that is where pins are recorded and what §5.4.4 already
+    /// requires). This method only *checks* the pins and never records one: an
+    /// entry for a device this client has no pin for is refused
+    /// (`FabricError::Protocol`, "fetch the roster first"), an entry whose keys
+    /// disagree with its pin is dropped, and a list that names a device twice is
+    /// refused.
+    ///
     /// # Proof obligations
     ///
     /// - **P12:** Device-0 (household entity) is never in wrap targets —
@@ -2174,7 +2184,19 @@ impl FabricClient {
                 )));
             }
         }
-        let agreeing = self.pins.filter_roster(by_id)?.entries;
+        // Only CHECK the pins here, never record them (XREVIEW-8 Q1): a pin is
+        // permanent and these entries were not verified by this client. Pins
+        // are recorded by `fetch_roster`, so an id with no pin means the
+        // roster was not fetched through this client's book.
+        let checked = self.pins.check_roster(by_id)?;
+        if !checked.unpinned.is_empty() {
+            return Err(FabricError::Protocol(format!(
+                "refusing to seal: no pin for device(s) {}: fetch the roster with \
+                 `fetch_roster` on this client first (pins are recorded there, never here)",
+                checked.unpinned.join(", ")
+            )));
+        }
+        let agreeing = checked.entries;
         let roster: Vec<_> = roster
             .iter()
             .filter(|e| {
