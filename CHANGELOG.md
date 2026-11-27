@@ -19,6 +19,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   group- or world-writable (except sticky root-owned), or owned by another
   non-root user, refuses the path. A symlink in a directory only the user or
   root can write is fine. **Any `..` in the given path is refused.**
+- **The walk follows symlink chains** (S1-bis): the store path is resolved by
+  hand, component by component, and **every symlink the kernel would follow, at
+  any depth** (also those inside another link's target) is checked: its holding
+  directory must be owned by the user or root and not group- or world-writable
+  (sticky root-owned is fine), and the link must be owned by the user or root.
+  More than 40 links is refused (no hang on a loop); any `..` in the given path
+  or in a link target is refused; the result is cross-checked against
+  `canonicalize`.
 - **SOURCE-/BEHAVIOUR-BREAKING: `connect_signed` / `connect_signed_over` fail
   with the new `FabricError::HelloChallengeMissing` when the hub sends an empty
   challenge** (C3). They used to fall back silently to a bearer-only Hello, so a
