@@ -27,6 +27,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   root and not group- or world-writable (a sticky root-owned directory such as
   `/tmp` is fine). A store under a group-writable ancestor (for example a home
   directory on a system with `umask 002`) is now refused.
+- **The store path is resolved once** (Q3-bis): every symlink above the given
+  path is followed at that moment, and every later open, lock, read and rename
+  uses only the canonical result, so a symlink higher up cannot be repointed
+  after the checks. `..` below the existing directory is refused. A group-writable
+  store location is refused with a message that names the group (from
+  `/etc/group`, else the gid alone) and the fix; the literal ssh rule is kept
+  (no private-group exception). The SDK picks no default location: use a private
+  directory such as `~/.local/state/<app>/`.
+- **`PinBook::filter_roster` is crate-private** (Q1); `check_roster` stays public.
+  Pins are recorded only from rosters this client verified itself.
+- **Containers (Q2):** a provider's store must be on a mounted volume; a warning
+  is logged when it is on an `overlay` filesystem. Where `/proc` is unavailable
+  the volatile check detects nothing.
 - **`seal_to_devices` only checks pins, never records one** (Q1): a hand-built
   entry for a device this client has no pin for is refused ("fetch the roster
   first") instead of being wrapped to and permanently pinned. New

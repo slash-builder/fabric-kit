@@ -102,6 +102,9 @@ pub struct ProviderConfig {
     /// `FabricClient` passed to [`HearthProvider::start`] uses
     /// (`client.pins()`), so one book covers frame authentication, roster
     /// fetches and wraps. [`HearthProvider::start`] refuses anything else.
+    /// **In a container the store must be on a mounted volume**: the writable
+    /// layer is lost when the container is recreated, which empties the book
+    /// (the SDK logs a warning when the store is on an `overlay` filesystem).
     /// Operators should read [`HearthProvider::pin_mismatches`].
     pub pins: Arc<PinBook>,
     /// Tuning for the SDK's receiver (roster cache, refetch interval, replay
