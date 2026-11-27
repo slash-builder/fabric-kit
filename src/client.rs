@@ -1175,9 +1175,13 @@ impl FabricClient {
     /// hub can verify. Only a genuinely paired device holds the matching
     /// `DeviceKeypair` and knows its `account_id`, so this is the paired-device
     /// entry point — interim-token / unpaired devices keep using
-    /// [`Self::connect`] unchanged. If the hub issues no `hello_challenge`
-    /// (older hub, or one that does not challenge), the signature is simply
-    /// omitted and the connection proceeds on the token alone.
+    /// [`Self::connect`] unchanged. If the hub issues **no** `hello_challenge`
+    /// the call fails with [`FabricError::HelloChallengeMissing`] (XREVIEW-8
+    /// C3): a caller that asked to sign must not be silently authenticated by
+    /// its bearer token alone, because it could not tell. (This used to fall
+    /// back to bearer-only. Every hub of this protocol issues a 32-byte
+    /// challenge; use [`Self::connect`] for a session that is meant to be
+    /// bearer-only.)
     pub async fn connect_signed(
         url: &str,
         bearer_token: &str,
@@ -1248,13 +1252,17 @@ impl FabricClient {
 
         // Device proof-of-possession: sign (challenge ‖ account_id ‖ device_id)
         // with the device key, when both a signer and a challenge are present.
-        // No challenge → no signature (graceful fallback to bearer-only).
+        // No challenge → refuse (XREVIEW-8 C3): this client was asked to sign,
+        // and a silent bearer-only fallback is a downgrade it cannot observe.
         // XREVIEW-7 R4: a challenge is exactly 32 bytes (what the hub issues).
         // The signed material is `challenge ‖ account ‖ device` with no
         // context string and no length prefix, so a hub that picked a longer
         // or shorter "challenge" would choose how that message divides into
         // fields. Anything but empty (no proof asked for) or 32 bytes is
         // refused when this client is going to sign.
+        if signer.is_some() && hello_challenge.is_empty() {
+            return Err(FabricError::HelloChallengeMissing);
+        }
         if signer.is_some() && !hello_challenge.is_empty() && hello_challenge.len() != 32 {
             return Err(FabricError::Protocol(format!(
                 "refusing to sign a Hello challenge of {} bytes (a challenge is 32 bytes)",
@@ -3384,9 +3392,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_signed_omits_signature_when_no_challenge() {
-        // Hub issues an EMPTY challenge (older hub): the client must fall back
-        // to bearer-only and send no signature — best-effort, no regression.
+    async fn connect_signed_refuses_when_the_hub_sends_no_challenge() {
+        // XREVIEW-8 C3. A hub that issues an EMPTY challenge used to make a
+        // signing client silently fall back to bearer-only: the caller could not
+        // tell it had not been signed. It now fails with a typed error and never
+        // sends THello.
         let kp = DeviceKeypair::generate();
         let (report_tx, mut report_rx) = mpsc::channel(1);
         let (tx, rx) = spawn_challenge_hub(Vec::new(), report_tx);
@@ -3394,11 +3404,23 @@ mod tests {
             account_id: "acct-paired",
             keypair: &kp,
         };
-        let _client = FabricClient::connect_over_inner(tx, rx, "tok", "dev-42", Some(signer))
+        match FabricClient::connect_over_inner(tx, rx, "tok", "dev-42", Some(signer)).await {
+            Err(FabricError::HelloChallengeMissing) => {}
+            Err(other) => panic!("expected HelloChallengeMissing, got {other:?}"),
+            Ok(_) => panic!("a signing client carried on without a challenge"),
+        }
+        assert!(
+            report_rx.try_recv().is_err(),
+            "no THello (and so no bearer token) was sent"
+        );
+        // The same hub is fine for a client that did not ask to sign.
+        let (report_tx, mut report_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_challenge_hub(Vec::new(), report_tx);
+        let _plain = FabricClient::connect_over(tx, rx, "tok", "dev-42")
             .await
-            .expect("connect");
-        let (_challenge, sig) = report_rx.recv().await.expect("hub saw THello");
-        assert!(sig.is_empty(), "no challenge → no signature");
+            .expect("a plain connect never needed a challenge");
+        let (_c, sig) = report_rx.recv().await.expect("hub saw THello");
+        assert!(sig.is_empty());
     }
 
     #[tokio::test]

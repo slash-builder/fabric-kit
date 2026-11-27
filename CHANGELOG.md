@@ -8,6 +8,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed (XREVIEW-8 sixth verification)
+
+- **`FilePinStorage` refuses a given path that passes through a symlink in a
+  directory others can write** (S1). Resolving once per storage object did not
+  stop a *restart* from resolving the same given path again: whoever could write
+  the directory holding a symlink on the path could repoint it at another
+  directory the user owns and so wipe or roll back the pins. The given path is
+  now walked component by component at open; a symlink in a directory that is
+  group- or world-writable (except sticky root-owned), or owned by another
+  non-root user, refuses the path. A symlink in a directory only the user or
+  root can write is fine. **Any `..` in the given path is refused.**
+- **SOURCE-/BEHAVIOUR-BREAKING: `connect_signed` / `connect_signed_over` fail
+  with the new `FabricError::HelloChallengeMissing` when the hub sends an empty
+  challenge** (C3). They used to fall back silently to a bearer-only Hello, so a
+  client that was asked to sign could not tell it had not been. Every hub of
+  this protocol issues a 32-byte challenge; use `FabricClient::connect` for a
+  session that is meant to be bearer-only. One new variant on the (not
+  `#[non_exhaustive]`) `FabricError`.
+
 ### Changed (follow-ups to the L1 key pinning, XREVIEW-8 fourth verification)
 
 - **SOURCE-BREAKING: `PinStorage::is_durable` has no default.** It used to
