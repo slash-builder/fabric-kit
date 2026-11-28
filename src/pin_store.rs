@@ -106,7 +106,17 @@
 //!   creates it `0700`). The path is resolved **once** (every symlink above it
 //!   is followed at that moment) and every later open, lock, read and rename
 //!   uses only the canonical result, so a symlink somewhere up the given path
-//!   cannot be repointed after the checks (XREVIEW-8 Q3-bis). On open (Unix) the location is checked the way ssh's
+//!   cannot be repointed after the checks (XREVIEW-8 Q3-bis). The given path is
+//!   **resolved by hand, one component at a time, at open** (S1, S1-bis): every
+//!   symlink the kernel would follow, **at any depth** (those named in the given
+//!   path and those inside the target of another link: a chain), is checked.
+//!   One that sits in a directory others can write (group- or world-writable,
+//!   or owned by another non-root user), or is itself owned by another user,
+//!   refuses the path, because a restart would resolve it again and whoever can
+//!   write that directory could repoint it at another directory the user owns
+//!   (a wiped or older store). A symlink in a directory only the user (or root)
+//!   can write is fine. More than 40 links (a loop) is refused, as is any `..`
+//!   in the given path or in a link target. On open (Unix) the location is checked the way ssh's
 //!   `StrictModes` checks a home directory, because whoever can replace the
 //!   file can plant a conflict ([`PinStoreError::UnsafePermissions`]): the file
 //!   and its directory must **not be symlinks**, must be **owned by the current
@@ -227,6 +237,9 @@ pub const MAX_PINNED_DEVICES: usize = 10_000;
 
 /// How many distinct mismatch events are remembered for [`PinBook::mismatches`].
 const MAX_EVENTS: usize = 256;
+
+/// The most symbolic links a store path may pass through (the kernel allows 40).
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// How long [`FilePinStorage`] waits for another process's lock.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -951,6 +964,8 @@ impl FilePinStorage {
     /// directory higher up the given path repoint a symlink there after the
     /// check. So:
     ///
+    /// 0. the given path is walked component by component and refused if any
+    ///    symlink on it sits in a directory others can write (S1, below);
     /// 1. the given file and the given directory must not themselves be
     ///    symlinks;
     /// 2. the nearest existing ancestor of the directory is canonicalised
@@ -982,55 +997,165 @@ impl FilePinStorage {
     }
 
     fn resolve_once(&self) -> Result<PathBuf, PinStoreError> {
-        #[cfg(unix)]
-        for given in [self.parent(), self.path.as_path()] {
-            if fs::symlink_metadata(given).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(PinStoreError::UnsafePermissions(format!(
-                    "{} is a symlink",
-                    given.display()
-                )));
-            }
-        }
         let name = self
             .path
             .file_name()
             .ok_or_else(|| PinStoreError::Io("the pin store path has no file name".into()))?;
-        let parent = self.parent();
-        let (existing, rest): (&Path, &Path) = parent
-            .ancestors()
-            .find_map(|a| {
-                if a.as_os_str().is_empty() {
-                    Some((Path::new("."), parent))
-                } else if fs::symlink_metadata(a).is_ok() {
-                    Some((a, parent.strip_prefix(a).ok()?))
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| Self::io(std::io::ErrorKind::NotFound.into(), "resolve pin store"))?;
-        let mut canon = fs::canonicalize(existing).map_err(|e| Self::io(e, "resolve pin store"))?;
-        for component in rest.components() {
-            match component {
-                std::path::Component::Normal(c) => canon.push(c),
-                _ => {
+        #[cfg(unix)]
+        let resolved: PathBuf = {
+            let euid = unix_location::effective_uid()?;
+            for given in [self.parent(), self.path.as_path()] {
+                if fs::symlink_metadata(given).is_ok_and(|m| m.file_type().is_symlink()) {
                     return Err(PinStoreError::UnsafePermissions(format!(
-                        "{} contains a `.` or `..` component below the existing directory",
-                        self.path.display()
-                    )))
+                        "{} is a symlink",
+                        given.display()
+                    )));
                 }
             }
-        }
-        if let Some(fstype) = unix_location::fstype_of(&canon) {
-            if fstype == "overlay" {
+            self.resolve_by_hand(euid)?
+        };
+        #[cfg(not(unix))]
+        let resolved: PathBuf = {
+            let abs =
+                std::path::absolute(&self.path).map_err(|e| Self::io(e, "resolve pin store"))?;
+            match abs.parent().and_then(|p| fs::canonicalize(p).ok()) {
+                Some(p) => p.join(name),
+                None => abs,
+            }
+        };
+        if let Some(existing) = resolved
+            .parent()
+            .and_then(|p| p.ancestors().find(|a| fs::symlink_metadata(a).is_ok()))
+        {
+            if unix_location::fstype_of(existing).as_deref() == Some("overlay") {
                 tracing::warn!(
-                    store = %canon.join(name).display(),
+                    store = %resolved.display(),
                     "pin store is on an overlay filesystem: inside a container this is the \
                      writable layer, which is lost when the container is recreated; keep the \
                      store on a mounted volume"
                 );
             }
         }
-        Ok(canon.join(name))
+        let _ = name;
+        Ok(resolved)
+    }
+
+    /// Resolve the given path **by hand**, component by component, the way the
+    /// kernel would, and check every symlink it would follow, at any depth
+    /// (XREVIEW-8 S1 and S1-bis).
+    ///
+    /// Why not `canonicalize`: it follows every link without looking at who can
+    /// change it. A restart resolves the given path again, and anyone who can
+    /// write a directory holding a symlink the kernel follows (on the given
+    /// path, or inside the *target* of another link: a chain) can repoint it at
+    /// another directory the user owns, which wipes or rolls back the pins. So
+    /// for **every** symlink met, wherever it comes from:
+    /// - the directory that holds it (already resolved, so a real directory)
+    ///   must pass the ancestor rule: owned by the user or root, not group- or
+    ///   world-writable unless sticky and root-owned;
+    /// - the link itself must be owned by the user or root;
+    /// - its target is read and spliced in front of the remaining components
+    ///   (an absolute target restarts at `/`).
+    ///
+    /// More than [`MAX_SYMLINK_HOPS`] links (a loop, or an absurd chain) is
+    /// refused. Any `..` in the given path or in a target that is expanded is
+    /// refused: it cannot be followed lexically once a symlink is involved.
+    /// The result is cross-checked against `canonicalize`; if the kernel
+    /// disagrees about where it points, the path is refused.
+    #[cfg(unix)]
+    fn resolve_by_hand(&self, euid: u32) -> Result<PathBuf, PinStoreError> {
+        use std::collections::VecDeque;
+        use std::ffi::OsString;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Component;
+
+        let given = self.path.display();
+        let refuse = |why: String| PinStoreError::UnsafePermissions(format!("{given} {why}"));
+        let abs = std::path::absolute(&self.path).map_err(|e| Self::io(e, "resolve pin store"))?;
+        if abs.components().any(|c| c == Component::ParentDir) {
+            return Err(refuse("contains a `..` component".into()));
+        }
+        let mut remaining: VecDeque<OsString> = abs
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        let mut cur = PathBuf::from("/");
+        let mut hops = 0usize;
+        while let Some(component) = remaining.pop_front() {
+            let next = cur.join(&component);
+            let m = match fs::symlink_metadata(&next) {
+                Ok(m) => m,
+                // Nothing below here exists yet, so there is nothing to follow.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    cur = next;
+                    cur.extend(remaining.drain(..));
+                    break;
+                }
+                Err(e) => return Err(Self::io(e, "stat pin store path")),
+            };
+            if !m.file_type().is_symlink() {
+                cur = next;
+                continue;
+            }
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(refuse(format!(
+                    "passes through more than {MAX_SYMLINK_HOPS} symlinks (a loop?)"
+                )));
+            }
+            let holder_ok =
+                fs::metadata(&cur).is_ok_and(|h| Self::dir_is_unchangeable_by_others(&h, euid));
+            if !holder_ok {
+                return Err(refuse(format!(
+                    "passes through a symlink ({}) in {}, which others can change",
+                    next.display(),
+                    cur.display()
+                )));
+            }
+            if m.uid() != euid && m.uid() != 0 {
+                return Err(refuse(format!(
+                    "passes through a symlink ({}) owned by another user",
+                    next.display()
+                )));
+            }
+            let target =
+                fs::read_link(&next).map_err(|e| Self::io(e, "read a pin store symlink"))?;
+            if target.components().any(|c| c == Component::ParentDir) {
+                return Err(refuse(format!(
+                    "passes through a symlink ({}) whose target contains `..`",
+                    next.display()
+                )));
+            }
+            if target.is_absolute() {
+                cur = PathBuf::from("/");
+            }
+            let parts: Vec<OsString> = target
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(n) => Some(n.to_os_string()),
+                    _ => None,
+                })
+                .collect();
+            for part in parts.into_iter().rev() {
+                remaining.push_front(part);
+            }
+        }
+        // The kernel must agree about where what exists leads.
+        let parent = cur.parent().unwrap_or(Path::new("/"));
+        if let Some(existing) = parent.ancestors().find(|a| fs::symlink_metadata(a).is_ok()) {
+            let canon = fs::canonicalize(existing).map_err(|e| Self::io(e, "resolve pin store"))?;
+            if canon != existing {
+                return Err(refuse(format!(
+                    "resolves to {} by hand but {} for the system; refusing the ambiguity",
+                    existing.display(),
+                    canon.display()
+                )));
+            }
+        }
+        Ok(cur)
     }
 
     /// Refuse a directory or file that group or others can write. The group
@@ -1055,6 +1180,16 @@ impl FilePinStorage {
             });
         }
         Ok(())
+    }
+
+    /// The ancestor rule as a predicate: owned by `euid` or root, and not
+    /// writable by group or others unless it is a sticky root-owned directory.
+    #[cfg(unix)]
+    fn dir_is_unchangeable_by_others(m: &fs::Metadata, euid: u32) -> bool {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = m.permissions().mode();
+        (m.uid() == euid || m.uid() == 0)
+            && (mode & 0o022 == 0 || (mode & 0o1000 != 0 && m.uid() == 0))
     }
 
     /// Every ancestor of `canon` after the first `skip` must be owned by `euid`
@@ -2318,9 +2453,15 @@ mod tests {
         let base = tmpdir("q3bis");
         let mode =
             |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        // The directory holding the link is ours and private to us: nobody
+        // else can repoint it, so the layout is allowed. (The same layout under
+        // a directory others can write is refused outright: see
+        // `a_symlink_in_a_directory_others_can_write_is_refused_at_open`.)
+        // Here the "attacker" repoints it as us, to show the storage keeps
+        // using what it resolved.
         let shared = base.join("shared");
         fs::create_dir(&shared).unwrap();
-        mode(&shared, 0o777); // anyone may re-point "link"
+        mode(&shared, 0o755);
         let safe = base.join("safe");
         fs::create_dir_all(safe.join("sub")).unwrap();
         mode(&safe, 0o700);
@@ -2370,6 +2511,280 @@ mod tests {
             res.err()
         );
         fs::remove_dir_all(base).unwrap();
+    }
+
+    /// XREVIEW-8 S1 (the reviewer's `xr12_repointed_link_selects_the_store_on_restart`,
+    /// converted). Resolving once per storage object does not stop a RESTART from
+    /// resolving the same given path again: with `shared` writable by others,
+    /// whoever can write it repoints `link` at another `0700` directory the
+    /// victim owns, and the restarted process opens a store in which the pins
+    /// are not (a wipe, or a rollback to an older file). The given path is now
+    /// walked component by component at open: a symlink in a directory that
+    /// fails the ancestor rule refuses the path, so process 1 cannot even start
+    /// on it and there is nothing to repoint.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_a_directory_others_can_write_is_refused_at_open() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = tmpdir("s1");
+        let mode =
+            |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let shared = base.join("shared");
+        fs::create_dir(&shared).unwrap();
+        mode(&shared, 0o777);
+        for d in ["safe", "safe/sub", "other", "other/sub"] {
+            fs::create_dir(base.join(d)).unwrap();
+            mode(&base.join(d), 0o700);
+        }
+        symlink(base.join("safe"), shared.join("link")).unwrap();
+        let given = shared.join("link").join("sub").join("pins.bin");
+        let open = |p: &Path| {
+            PinBook::open(
+                "acct",
+                Box::new(FilePinStorage::new(p).unsafe_allow_volatile_filesystem()),
+            )
+        };
+
+        // Process 1 cannot start on it, and says why.
+        let res = open(&given);
+        match &res {
+            Err(PinStoreError::UnsafePermissions(m)) => {
+                assert!(
+                    m.contains("passes through a symlink") && m.contains("which others can change"),
+                    "{m}"
+                )
+            }
+            other => panic!(
+                "expected a refusal, got {:?}",
+                other.as_ref().map(|_| "opened")
+            ),
+        }
+        // Both group-writable and world-writable holders count, and so does a
+        // sticky directory that is not root-owned.
+        for m in [0o770, 0o707, 0o1777] {
+            mode(&shared, m);
+            assert!(open(&given).is_err(), "holder {m:o}");
+        }
+        // The reviewer's restart: even if process 1 had pinned (through the
+        // canonical path), a restart over the same GIVEN path after a repoint
+        // is refused rather than opening the other store.
+        let real = safe_store_with_pin(&base.join("safe").join("sub").join("pins.bin"));
+        assert!(real.is_pinned("dev-a"));
+        fs::remove_file(shared.join("link")).unwrap();
+        symlink(base.join("other"), shared.join("link")).unwrap();
+        mode(&shared, 0o777);
+        assert!(
+            open(&given).is_err(),
+            "the restart over the same given path is refused"
+        );
+
+        // Control: the same layout under a directory only we can write is fine
+        // (our own links; nobody else can repoint them).
+        mode(&shared, 0o755);
+        assert!(open(&given).is_ok());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A directory tree for the symlink-chain tests under one private base:
+    /// `mine` (0700, ours), `shared` (0777, anyone may repoint links in it),
+    /// `safe/sub` and `other/sub` (0700).
+    #[cfg(unix)]
+    fn chain_tree(tag: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmpdir(tag);
+        for (d, m) in [
+            ("mine", 0o700),
+            ("shared", 0o777),
+            ("safe", 0o700),
+            ("safe/sub", 0o700),
+            ("other", 0o700),
+            ("other/sub", 0o700),
+        ] {
+            fs::create_dir(base.join(d)).unwrap();
+            fs::set_permissions(base.join(d), fs::Permissions::from_mode(m)).unwrap();
+        }
+        base
+    }
+
+    #[cfg(unix)]
+    fn open_at(p: &Path) -> Result<PinBook, PinStoreError> {
+        PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(p).unsafe_allow_volatile_filesystem()),
+        )
+    }
+
+    #[cfg(unix)]
+    fn refused_for_a_link(res: &Result<PinBook, PinStoreError>) -> bool {
+        matches!(res, Err(PinStoreError::UnsafePermissions(m))
+            if m.contains("passes through a symlink") && m.contains("which others can change"))
+    }
+
+    /// XREVIEW-8 S1-bis (the reviewer's `xr13_symlink_chain_through_a_writable_dir`,
+    /// converted). `mine/outer` is OUR link in a private directory, and points
+    /// into `shared/inner`, a link in a 0777 directory, which points at `safe`.
+    /// The walk used to look only at the symlinks named in the GIVEN path, saw
+    /// `mine/outer` (fine), and never the second link inside its target:
+    /// repointing `shared/inner` and restarting opened a store with the pins
+    /// wiped. Every symlink the kernel would follow is now checked, at any depth.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_chain_through_a_directory_others_can_write_is_refused() {
+        use std::os::unix::fs::symlink;
+        let base = chain_tree("s1bis");
+        symlink(base.join("safe"), base.join("shared/inner")).unwrap(); // others can repoint this
+        symlink(base.join("shared/inner"), base.join("mine/outer")).unwrap(); // ours
+        let given = base.join("mine/outer/sub/pins.bin");
+        let res = open_at(&given);
+        assert!(refused_for_a_link(&res), "{:?}", res.err());
+        // The reviewer's sequence: even after a "first run" through the safe
+        // tree, repointing the inner link and restarting does not open `other`.
+        let real = safe_store_with_pin(&base.join("safe/sub/pins.bin"));
+        assert!(real.is_pinned("dev-a"));
+        fs::remove_file(base.join("shared/inner")).unwrap();
+        symlink(base.join("other"), base.join("shared/inner")).unwrap();
+        assert!(
+            open_at(&given).is_err(),
+            "the restart is refused, not opened on another store"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A chain of three links, every one in a directory only we can write
+    /// (relative and absolute targets mixed): allowed, resolved to the real
+    /// directory, and the store lands there. One link in the middle of the
+    /// chain held in a world-writable directory refuses the lot.
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_three_links_is_checked_link_by_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = chain_tree("chain3");
+        let mine = base.join("mine");
+        symlink("l2", mine.join("l1")).unwrap(); //                   relative target
+        symlink(base.join("mine/l3"), mine.join("l2")).unwrap(); //   absolute target
+        symlink(base.join("safe"), mine.join("l3")).unwrap();
+        let given = mine.join("l1/sub/pins.bin");
+        let book =
+            open_at(&given).expect("three links, all ours, in a directory only we can write");
+        book.filter_roster(one(entry("dev-a", 1, Some(2)))).unwrap();
+        assert!(
+            base.join("safe/sub/pins.bin").exists(),
+            "the store is in the real directory"
+        );
+        drop(book);
+        // Move the middle link into the world-writable directory.
+        fs::remove_file(mine.join("l2")).unwrap();
+        symlink(base.join("mine/l3"), base.join("shared/l2")).unwrap();
+        fs::remove_file(mine.join("l1")).unwrap();
+        symlink(base.join("shared/l2"), mine.join("l1")).unwrap();
+        let res = open_at(&given);
+        assert!(refused_for_a_link(&res), "{:?}", res.err());
+        // ...but the same chain with the holder made private again is fine.
+        fs::set_permissions(base.join("shared"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(open_at(&given).is_ok());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A link loop is refused (after the hop cap), and does not hang.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_loop_is_refused_without_hanging() {
+        use std::os::unix::fs::symlink;
+        let base = chain_tree("loop");
+        let mine = base.join("mine");
+        symlink("b", mine.join("a")).unwrap();
+        symlink("a", mine.join("b")).unwrap();
+        let started = std::time::Instant::now();
+        let res = open_at(&mine.join("a/sub/pins.bin"));
+        assert!(
+            matches!(&res, Err(PinStoreError::UnsafePermissions(m)) if m.contains("more than")),
+            "{:?}",
+            res.err()
+        );
+        // A link to itself.
+        symlink("self", mine.join("self")).unwrap();
+        assert!(open_at(&mine.join("self/pins.bin")).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // 41 links in a row is more than the cap; 3 is not.
+        for i in 0..41 {
+            symlink(format!("n{}", i + 1), mine.join(format!("n{i}"))).unwrap();
+        }
+        symlink(base.join("safe"), mine.join("n41")).unwrap();
+        let res = open_at(&mine.join("n0/sub/pins.bin"));
+        assert!(
+            matches!(&res, Err(PinStoreError::UnsafePermissions(m)) if m.contains("more than")),
+            "{:?}",
+            res.err()
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// `..` in the TARGET of a link we would expand is refused (a relative
+    /// target that climbs out cannot be followed lexically), as is `..` in the
+    /// given path; an absolute target is fine.
+    #[cfg(unix)]
+    #[test]
+    fn dot_dot_in_a_link_target_is_refused() {
+        use std::os::unix::fs::symlink;
+        let base = chain_tree("linkdots");
+        let mine = base.join("mine");
+        symlink("../safe", mine.join("up")).unwrap();
+        let res = open_at(&mine.join("up/sub/pins.bin"));
+        assert!(
+            matches!(&res, Err(PinStoreError::UnsafePermissions(m)) if m.contains("`..`")),
+            "{:?}",
+            res.err()
+        );
+        // A target that merely contains a `.` is normalised away.
+        symlink("./../safe", mine.join("up2")).unwrap();
+        assert!(open_at(&mine.join("up2/sub/pins.bin")).is_err());
+        // The absolute spelling of the same place is fine.
+        symlink(base.join("safe"), mine.join("abs")).unwrap();
+        assert!(open_at(&mine.join("abs/sub/pins.bin")).is_ok());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A link owned by someone else is refused even when it sits in a trusted
+    /// directory (here the sticky root-owned `/tmp`, where anyone may create
+    /// links). The other user is simulated by claiming a different effective uid.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_owned_by_another_user_is_refused_even_in_a_sticky_system_directory() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let tmp = Path::new("/tmp");
+        let Ok(m) = fs::metadata(tmp) else {
+            eprintln!("SKIPPED: no /tmp");
+            return;
+        };
+        if m.uid() != 0 || m.mode() & 0o1000 == 0 {
+            eprintln!("SKIPPED: /tmp is not a sticky root-owned directory here");
+            return;
+        }
+        let base = chain_tree("linkowner");
+        let link = tmp.join(format!("fk-linkowner-{}", std::process::id()));
+        let _ = fs::remove_file(&link);
+        symlink(base.join("safe"), &link).unwrap();
+        let storage = FilePinStorage::new(link.join("sub").join("pins.bin"));
+        let euid = super::unix_location::effective_uid().unwrap();
+        let ok = storage.resolve_by_hand(euid);
+        let foreign = storage.resolve_by_hand(euid.wrapping_add(1));
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir_all(base).unwrap();
+        assert!(ok.is_ok(), "control: our own link in /tmp: {ok:?}");
+        assert!(
+            matches!(&foreign, Err(PinStoreError::UnsafePermissions(m)) if m.contains("owned by another user")),
+            "{foreign:?}"
+        );
+    }
+
+    fn safe_store_with_pin(path: &Path) -> PinBook {
+        let book = PinBook::open(
+            "acct",
+            Box::new(FilePinStorage::new(path).unsafe_allow_volatile_filesystem()),
+        )
+        .unwrap();
+        book.filter_roster(one(entry("dev-a", 1, Some(2)))).unwrap();
+        book
     }
 
     /// `..` below the existing part of a store path is refused (it could point

@@ -47,6 +47,19 @@ pub enum FabricError {
     #[error("device pin store unavailable: {0}")]
     PinStore(#[from] crate::pin_store::PinStoreError),
 
+    /// A client that was asked to sign its Hello ([`FabricClient::connect_signed`](crate::FabricClient::connect_signed),
+    /// `connect_signed_over`) got **no challenge** from the hub, so it cannot
+    /// prove possession of its device key. It refuses rather than carry on
+    /// with the bearer token alone, which would be a downgrade the caller
+    /// cannot see (XREVIEW-8 C3). Nothing was sent after the version
+    /// handshake. Use [`FabricClient::connect`](crate::FabricClient::connect)
+    /// for a deliberately bearer-only session.
+    #[error(
+        "refusing an unsigned session: the hub issued no Hello challenge, so this device cannot \
+         prove possession of its key and would be authenticated by its bearer token alone"
+    )]
+    HelloChallengeMissing,
+
     #[error("transport: {0}")]
     Transport(String),
 
