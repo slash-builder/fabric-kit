@@ -328,7 +328,7 @@ pipeline {
           }
         }
 
-        stage('macos-arm64 (saturn)') {
+        stage('macos-arm64') {
           // saturn has a documented history of flakiness/going offline —
           // this repo's own history includes a build that once landed on
           // this Docker-less darwin agent and failed before Publish ever
@@ -347,7 +347,7 @@ pipeline {
           environment { CARGO_HOME = '.cargo' }
           steps {
             script {
-              nonBlockingLeg('macos-arm64 (saturn)', 'saturn', NONBLOCKING_LEG_MINUTES) {
+              nonBlockingLeg('macos-arm64', 'darwin && arm64', NONBLOCKING_LEG_MINUTES) {
                 sh 'cargo build --release'
                 sh 'cargo test'
               }
