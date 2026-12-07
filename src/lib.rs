@@ -18,6 +18,7 @@ pub mod family;
 pub mod fingerprint;
 pub mod frame_sig;
 pub mod household;
+pub mod hub_tls;
 pub mod key_admission;
 pub mod pairing;
 pub mod payload;
@@ -76,7 +77,8 @@ pub use household::{
     sign_transition_attestation, verify_transition_attestation, HouseholdAuthorityRoot,
     TransitionAttestation,
 };
-pub use pairing::DeviceKeypair;
+pub use hub_tls::HubTrust;
+pub use pairing::{DeviceKeypair, PairPayload};
 // L1 (device lifecycle): receiver key pinning (`pin_store`'s docs).
 pub use pin_store::{
     first_use_rule, FilePinStorage, MemoryPinStorage, PinBook, PinCheck, PinChecked, PinFiltered,

@@ -107,3 +107,207 @@ mod tests {
         assert_ne!(a.public_key_bytes(), b.public_key_bytes());
     }
 }
+
+/// The pairing payload a new device scans or is given (QR code or text):
+/// `quickring://pair?session=<id>&endpoint=<percent-encoded hub URL>[&ca=<pin>,<pin>]`.
+///
+/// `session` and `endpoint` are what the hub itself writes (`hub/src/pairing.rs`,
+/// `TPair(INITIATE)`'s `qr_payload`). **`ca`** is added by the approving device
+/// for a household whose hub is pinned (see [`crate::hub_tls`]): a
+/// comma-separated list of 1 to [`crate::hub_tls::MAX_PINS`] SPKI pins (64 hex
+/// characters each), primary first. A payload with `ca` must name a `wss://`
+/// endpoint, and the claiming device must use those pins for the claim and for
+/// every later connection ([`Self::hub_trust`]): the pins arrive in person, with
+/// the pairing, and are never learnt from the network. Other parameters are
+/// ignored, so the format can grow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairPayload {
+    /// The pairing session id.
+    pub session: String,
+    /// The hub's WebSocket URL.
+    pub endpoint: String,
+    /// The household CA pins, empty for an unpinned (web-roots or `ws://`) hub.
+    pub hub_ca_spki_sha256: Vec<[u8; 32]>,
+}
+
+fn pct_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn pct_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(s.get(i + 1..i + 3)?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+impl PairPayload {
+    /// Parse a payload. Refuses: another scheme, a missing or odd session, an
+    /// endpoint that is not `ws://`/`wss://`, a malformed or empty pin list, and
+    /// pins with a `ws://` endpoint.
+    pub fn parse(s: &str) -> Result<Self, crate::error::FabricError> {
+        let bad = |m: &str| crate::error::FabricError::Protocol(format!("pairing payload: {m}"));
+        let q = s
+            .trim()
+            .strip_prefix("quickring://pair?")
+            .ok_or_else(|| bad("not a quickring://pair? payload"))?;
+        let (mut session, mut endpoint, mut pins) = (None, None, None);
+        for kv in q.split('&') {
+            match kv.split_once('=') {
+                Some(("session", v)) => session = Some(v.to_string()),
+                Some(("endpoint", v)) => {
+                    endpoint = Some(
+                        pct_decode(v)
+                            .ok_or_else(|| bad("the endpoint is not valid percent-encoding"))?,
+                    )
+                }
+                Some(("ca", v)) => {
+                    let list: Result<Vec<[u8; 32]>, _> =
+                        v.split(',').map(crate::hub_tls::parse_pin).collect();
+                    let list =
+                        list.map_err(|_| bad("ca must be comma-separated 64-hex SPKI pins"))?;
+                    if list.is_empty() || list.len() > crate::hub_tls::MAX_PINS {
+                        return Err(bad("ca must hold 1 to 8 pins"));
+                    }
+                    pins = Some(list);
+                }
+                _ => {}
+            }
+        }
+        let session = session
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+            .ok_or_else(|| bad("no usable session"))?;
+        let endpoint = endpoint
+            .filter(|e| e.starts_with("ws://") || e.starts_with("wss://"))
+            .ok_or_else(|| bad("no ws:// or wss:// endpoint"))?;
+        let hub_ca_spki_sha256 = pins.unwrap_or_default();
+        if !hub_ca_spki_sha256.is_empty() && !endpoint.starts_with("wss://") {
+            return Err(bad("CA pins need a wss:// endpoint"));
+        }
+        Ok(PairPayload {
+            session,
+            endpoint,
+            hub_ca_spki_sha256,
+        })
+    }
+
+    /// The same payload carrying `pins` (replacing any it had).
+    pub fn with_hub_ca_pins(mut self, pins: &[[u8; 32]]) -> Self {
+        self.hub_ca_spki_sha256 = pins.to_vec();
+        self
+    }
+
+    /// The payload as a URI (what to render as a QR code).
+    pub fn to_uri(&self) -> String {
+        let mut s = format!(
+            "quickring://pair?session={}&endpoint={}",
+            self.session,
+            pct_encode(&self.endpoint)
+        );
+        if !self.hub_ca_spki_sha256.is_empty() {
+            s.push_str("&ca=");
+            s.push_str(
+                &self
+                    .hub_ca_spki_sha256
+                    .iter()
+                    .map(hex::encode)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        s
+    }
+
+    /// The trust to claim with and to keep for the household: `Some` when the payload carries pins.
+    pub fn hub_trust(&self) -> Result<Option<crate::hub_tls::HubTrust>, crate::error::FabricError> {
+        if self.hub_ca_spki_sha256.is_empty() {
+            return Ok(None);
+        }
+        crate::hub_tls::HubTrust::from_spki_sha256(&self.hub_ca_spki_sha256).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod pair_payload_tests {
+    use super::*;
+
+    #[test]
+    fn the_hubs_own_payload_parses_and_pins_round_trip() {
+        let hub = "quickring://pair?session=3f2a-11&endpoint=wss%3A%2F%2Fhearth.softsurve.com%2Fv1";
+        let p = PairPayload::parse(hub).unwrap();
+        assert_eq!(
+            (p.session.as_str(), p.endpoint.as_str()),
+            ("3f2a-11", "wss://hearth.softsurve.com/v1")
+        );
+        assert!(p.hub_trust().unwrap().is_none());
+        assert_eq!(
+            p.to_uri(),
+            hub,
+            "unpinned: byte-identical to what the hub writes"
+        );
+        let pinned = p.with_hub_ca_pins(&[[1u8; 32], [2u8; 32]]);
+        let uri = pinned.to_uri();
+        assert!(uri.ends_with(&format!("&ca={},{}", "01".repeat(32), "02".repeat(32))));
+        let back = PairPayload::parse(&uri).unwrap();
+        assert_eq!(back, pinned);
+        assert_eq!(back.hub_trust().unwrap().unwrap().pins().len(), 2);
+        // unknown parameters are ignored; order does not matter
+        let reordered = format!(
+            "quickring://pair?x=1&ca={}&endpoint=wss%3A%2F%2Fh%2Fv1&session=s",
+            "aa".repeat(32)
+        );
+        assert_eq!(
+            PairPayload::parse(&reordered).unwrap().hub_ca_spki_sha256,
+            vec![[0xaa; 32]]
+        );
+    }
+
+    #[test]
+    fn bad_payloads_are_refused() {
+        for bad in [
+            "http://x",
+            "quickring://pair?endpoint=wss%3A%2F%2Fh%2Fv1",
+            "quickring://pair?session=a b&endpoint=wss%3A%2F%2Fh%2Fv1",
+            "quickring://pair?session=s&endpoint=http%3A%2F%2Fh",
+            "quickring://pair?session=s&endpoint=wss%3A%2",
+            "quickring://pair?session=s&endpoint=wss%3A%2F%2Fh&ca=",
+            "quickring://pair?session=s&endpoint=wss%3A%2F%2Fh&ca=abcd",
+        ] {
+            assert!(PairPayload::parse(bad).is_err(), "{bad}");
+        }
+        // pins with a plain ws:// endpoint
+        let p = format!(
+            "quickring://pair?session=s&endpoint=ws%3A%2F%2Fh%2Fv1&ca={}",
+            "aa".repeat(32)
+        );
+        assert!(PairPayload::parse(&p).is_err());
+        let nine = vec!["aa".repeat(32); 9].join(",");
+        assert!(PairPayload::parse(&format!(
+            "quickring://pair?session=s&endpoint=wss%3A%2F%2Fh&ca={nine}"
+        ))
+        .is_err());
+    }
+}

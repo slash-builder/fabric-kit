@@ -12,7 +12,10 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, connect_async_with_config, Connector, MaybeTlsStream,
+    WebSocketStream,
+};
 
 use crate::error::FabricError;
 
@@ -39,6 +42,34 @@ pub async fn ws_connect(
     let (ws, _response) = connect_async_with_config(url, None, true)
         .await
         .map_err(|e| FabricError::Transport(e.to_string()))?;
+    let (sink, stream) = ws.split();
+    Ok((Box::new(WsTx { sink }), Box::new(WsRx { stream })))
+}
+
+/// Connect the WebSocket transport, trusting **only** `trust`'s pinned household
+/// CAs for a `wss://` hub (see [`crate::hub_tls`]). `None` is [`ws_connect`]
+/// (public web roots for `wss://`). With `Some`, a `ws://` URL is refused: pins
+/// mean TLS, and there is no fallback to the web roots.
+pub async fn ws_connect_with_trust(
+    url: &str,
+    trust: Option<&crate::hub_tls::HubTrust>,
+) -> Result<(Box<dyn TransportTx>, Box<dyn TransportRx>), FabricError> {
+    let Some(trust) = trust else {
+        return ws_connect(url).await;
+    };
+    if !url.starts_with("wss://") {
+        return Err(FabricError::Transport(
+            "a hub with pinned CAs must be reached over wss://".into(),
+        ));
+    }
+    let (ws, _response) = connect_async_tls_with_config(
+        url,
+        None,
+        true,
+        Some(Connector::Rustls(trust.client_config())),
+    )
+    .await
+    .map_err(|e| FabricError::Transport(e.to_string()))?;
     let (sink, stream) = ws.split();
     Ok((Box::new(WsTx { sink }), Box::new(WsRx { stream })))
 }

@@ -1224,6 +1224,25 @@ impl FabricClient {
         Self::connect_over_inner(tx, rx, bearer_token, device_id, Some(signer)).await
     }
 
+    /// [`connect_signed`](Self::connect_signed) to a hub whose `wss://`
+    /// certificate is checked against pinned household CAs only (`trust`, see
+    /// [`crate::hub_tls`]); `None` behaves exactly like `connect_signed`.
+    pub async fn connect_signed_with_trust(
+        url: &str,
+        bearer_token: &str,
+        device_id: &str,
+        account_id: &str,
+        keypair: &DeviceKeypair,
+        trust: Option<&crate::hub_tls::HubTrust>,
+    ) -> Result<Self, FabricError> {
+        let (tx, rx) = transport::ws_connect_with_trust(url, trust).await?;
+        let signer = DeviceSigner {
+            account_id,
+            keypair,
+        };
+        Self::connect_over_inner(tx, rx, bearer_token, device_id, Some(signer)).await
+    }
+
     /// [`connect_signed`](Self::connect_signed) over any transport pair: the
     /// signed counterpart of [`connect_over`](Self::connect_over), for in-memory
     /// mocks and for tests that put a hostile relay between a device and the
@@ -2729,6 +2748,22 @@ impl FabricClient {
         proposed_device_name: &str,
     ) -> Result<(ClaimAcknowledged, PendingPairing), FabricError> {
         let (tx, rx) = transport::ws_connect(url).await?;
+        Self::pair_claim_over(tx, rx, pair_session_id, keypair, proposed_device_name).await
+    }
+
+    /// [`pair_claim`](Self::pair_claim) to a hub whose `wss://` certificate is
+    /// checked against pinned household CAs only. Pass the pins that came in
+    /// the pairing payload ([`crate::pairing::PairPayload::hub_trust`]), so a
+    /// new device trusts the household hub from its first byte (never on first
+    /// use). `None` behaves exactly like `pair_claim`.
+    pub async fn pair_claim_with_trust(
+        url: &str,
+        pair_session_id: &str,
+        keypair: &DeviceKeypair,
+        proposed_device_name: &str,
+        trust: Option<&crate::hub_tls::HubTrust>,
+    ) -> Result<(ClaimAcknowledged, PendingPairing), FabricError> {
+        let (tx, rx) = transport::ws_connect_with_trust(url, trust).await?;
         Self::pair_claim_over(tx, rx, pair_session_id, keypair, proposed_device_name).await
     }
 
