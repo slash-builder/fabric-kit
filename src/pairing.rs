@@ -405,6 +405,38 @@ mod pair_payload_tests {
     }
 
     #[test]
+    fn an_ip_endpoint_with_pins_and_no_fallback_is_a_complete_payload() {
+        // The venus no-domain path: wss://<ip>/v1, the certificate's SAN is the IP, no alt=.
+        let hub = "quickring://pair?session=s-1&endpoint=wss%3A%2F%2F192.168.50.212%2Fv1";
+        let p = PairPayload::parse(hub)
+            .unwrap()
+            .with_hub_ca_pins(&[[3u8; 32], [4u8; 32]])
+            .with_household_root([5u8; 32]);
+        let back = PairPayload::parse(&p.to_uri()).unwrap();
+        assert_eq!(back, p);
+        assert!(!back.to_uri().contains("alt="));
+        assert_eq!(back.endpoint, "wss://192.168.50.212/v1");
+        assert_eq!(back.endpoint_host(), Some("192.168.50.212"));
+        assert!(
+            back.fallback_endpoint().unwrap().is_none(),
+            "no fallback without alt"
+        );
+        let t = back.hub_trust().unwrap().unwrap();
+        assert_eq!(t.pins().len(), 2);
+        assert_eq!(
+            t.server_name(),
+            None,
+            "the dialled IP itself is what the certificate is checked against"
+        );
+        // with a port, too
+        let q = PairPayload::parse(
+            "quickring://pair?session=s&endpoint=wss%3A%2F%2F127.0.0.1%3A18443%2Fv1",
+        )
+        .unwrap();
+        assert_eq!(q.endpoint_host(), Some("127.0.0.1"));
+    }
+
+    #[test]
     fn bad_payloads_are_refused() {
         for bad in [
             "http://x",
