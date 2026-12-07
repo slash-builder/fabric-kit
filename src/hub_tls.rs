@@ -41,6 +41,7 @@ pub const MAX_PINS: usize = 8;
 pub struct HubTrust {
     pins: Vec<[u8; 32]>,
     ca_certs: Vec<CertificateDer<'static>>,
+    server_name: Option<String>,
 }
 
 impl std::fmt::Debug for HubTrust {
@@ -104,6 +105,7 @@ impl HubTrust {
         Ok(HubTrust {
             pins: p,
             ca_certs: Vec::new(),
+            server_name: None,
         })
     }
 
@@ -124,6 +126,21 @@ impl HubTrust {
         }
         self.ca_certs.push(CertificateDer::from(cert_der.to_vec()));
         Ok(self)
+    }
+
+    /// Check the certificate against `name` (a DNS name or an IP address)
+    /// instead of the host in the URL dialled: dial a fallback address (an IP,
+    /// when the name does not resolve) and still verify the hub's name.
+    pub fn with_server_name(mut self, name: &str) -> Result<Self, FabricError> {
+        ServerName::try_from(name.to_string())
+            .map_err(|_| FabricError::Protocol(format!("{name:?} is not a server name")))?;
+        self.server_name = Some(name.to_string());
+        Ok(self)
+    }
+
+    /// The name certificates are checked against, if set (else the URL's host).
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
     }
 
     /// The pins.
@@ -194,7 +211,21 @@ impl ServerCertVerifier for PinnedVerifier {
         let v = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.provider.clone())
             .build()
             .map_err(|e| rustls::Error::General(format!("verifier: {e}")))?;
-        v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        // A configured name overrides the dialled host (fallback address, same certificate check).
+        let configured = match &self.trust.server_name {
+            Some(n) => Some(
+                ServerName::try_from(n.clone())
+                    .map_err(|_| rustls::Error::General("bad configured server name".into()))?,
+            ),
+            None => None,
+        };
+        v.verify_server_cert(
+            end_entity,
+            intermediates,
+            configured.as_ref().unwrap_or(server_name),
+            ocsp_response,
+            now,
+        )
     }
 
     fn verify_tls12_signature(

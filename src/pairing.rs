@@ -124,10 +124,20 @@ mod tests {
 pub struct PairPayload {
     /// The pairing session id.
     pub session: String,
-    /// The hub's WebSocket URL.
+    /// The hub's WebSocket URL. For a pinned hub, the **name** form
+    /// (`wss://hearth.example/v1`): the certificate is checked against its host.
     pub endpoint: String,
-    /// The household CA pins, empty for an unpinned (web-roots or `ws://`) hub.
+    /// The household CA pins (`ca=`), empty for an unpinned (web-roots or `ws://`) hub.
     pub hub_ca_spki_sha256: Vec<[u8; 32]>,
+    /// The household authority root (`root=`, 64 hex), so the new device verifies
+    /// roster and content-key grants against a root it got in person.
+    pub household_root: Option<[u8; 32]>,
+    /// A fallback dial address (`alt=`, percent-encoded `host:port`, e.g.
+    /// `192.168.50.212:443`) for when the endpoint's name does not resolve. Dial
+    /// [`Self::fallback_endpoint`] with [`crate::hub_tls::HubTrust::with_server_name`]
+    /// set to the endpoint's host, so the certificate is still checked against
+    /// the name. Only with pins.
+    pub alt: Option<String>,
 }
 
 fn pct_encode(input: &str) -> String {
@@ -159,17 +169,46 @@ fn pct_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// `scheme://host[:port]/rest` -> (`scheme://`, `host[:port]`, `/rest`).
+fn split_url(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let cut = rest.find('/').unwrap_or(rest.len());
+    let scheme_end = scheme.len() + 3;
+    Some((&url[..scheme_end], &rest[..cut], &rest[cut..]))
+}
+
+/// The host of an authority (`host`, `host:port`, `[v6]:port`).
+fn host_of(authority: &str) -> &str {
+    if let Some(r) = authority.strip_prefix('[') {
+        return r.split(']').next().unwrap_or("");
+    }
+    authority
+        .rsplit_once(':')
+        .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(h, _)| h)
+        .unwrap_or(authority)
+}
+
+fn valid_authority(a: &str) -> bool {
+    !a.is_empty()
+        && a.len() <= 255
+        && a.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b))
+}
+
 impl PairPayload {
     /// Parse a payload. Refuses: another scheme, a missing or odd session, an
-    /// endpoint that is not `ws://`/`wss://`, a malformed or empty pin list, and
-    /// pins with a `ws://` endpoint.
+    /// endpoint that is not `ws://`/`wss://`, a malformed or empty pin list, pins
+    /// with a `ws://` endpoint, a malformed root, and `alt` without pins.
+    /// Unknown parameters are ignored.
     pub fn parse(s: &str) -> Result<Self, crate::error::FabricError> {
         let bad = |m: &str| crate::error::FabricError::Protocol(format!("pairing payload: {m}"));
         let q = s
             .trim()
             .strip_prefix("quickring://pair?")
             .ok_or_else(|| bad("not a quickring://pair? payload"))?;
-        let (mut session, mut endpoint, mut pins) = (None, None, None);
+        let (mut session, mut endpoint, mut pins, mut root, mut alt) =
+            (None, None, None, None, None);
         for kv in q.split('&') {
             match kv.split_once('=') {
                 Some(("session", v)) => session = Some(v.to_string()),
@@ -189,6 +228,19 @@ impl PairPayload {
                     }
                     pins = Some(list);
                 }
+                Some(("root", v)) => {
+                    let r: [u8; 32] = hex::decode(v)
+                        .ok()
+                        .and_then(|b| b.try_into().ok())
+                        .ok_or_else(|| bad("root must be 64 hex characters"))?;
+                    root = Some(r);
+                }
+                Some(("alt", v)) => {
+                    let a = pct_decode(v)
+                        .filter(|a| valid_authority(a))
+                        .ok_or_else(|| bad("alt must be a host:port"))?;
+                    alt = Some(a);
+                }
                 _ => {}
             }
         }
@@ -207,10 +259,17 @@ impl PairPayload {
         if !hub_ca_spki_sha256.is_empty() && !endpoint.starts_with("wss://") {
             return Err(bad("CA pins need a wss:// endpoint"));
         }
+        if alt.is_some() && hub_ca_spki_sha256.is_empty() {
+            return Err(bad(
+                "alt needs CA pins (the name is checked by the pinned trust)",
+            ));
+        }
         Ok(PairPayload {
             session,
             endpoint,
             hub_ca_spki_sha256,
+            household_root: root,
+            alt,
         })
     }
 
@@ -220,13 +279,31 @@ impl PairPayload {
         self
     }
 
-    /// The payload as a URI (what to render as a QR code).
+    /// The same payload carrying the household authority root.
+    pub fn with_household_root(mut self, root: [u8; 32]) -> Self {
+        self.household_root = Some(root);
+        self
+    }
+
+    /// The same payload carrying a fallback dial address (`host:port`).
+    pub fn with_alt(mut self, alt: Option<String>) -> Self {
+        self.alt = alt;
+        self
+    }
+
+    /// The payload as a URI (what to render as a QR code). Order: session,
+    /// endpoint, root, ca, alt. Without the added fields it is byte-identical to
+    /// the hub's own payload.
     pub fn to_uri(&self) -> String {
         let mut s = format!(
             "quickring://pair?session={}&endpoint={}",
             self.session,
             pct_encode(&self.endpoint)
         );
+        if let Some(r) = &self.household_root {
+            s.push_str("&root=");
+            s.push_str(&hex::encode(r));
+        }
         if !self.hub_ca_spki_sha256.is_empty() {
             s.push_str("&ca=");
             s.push_str(
@@ -238,6 +315,10 @@ impl PairPayload {
                     .join(","),
             );
         }
+        if let Some(a) = &self.alt {
+            s.push_str("&alt=");
+            s.push_str(&pct_encode(a));
+        }
         s
     }
 
@@ -247,6 +328,28 @@ impl PairPayload {
             return Ok(None);
         }
         crate::hub_tls::HubTrust::from_spki_sha256(&self.hub_ca_spki_sha256).map(Some)
+    }
+
+    /// The endpoint's host (the name the certificate must carry).
+    pub fn endpoint_host(&self) -> Option<&str> {
+        split_url(&self.endpoint).map(|(_, a, _)| host_of(a))
+    }
+
+    /// The endpoint with its authority replaced by [`Self::alt`], with the
+    /// trust to dial it: the pinned trust checking the **endpoint's** host name.
+    pub fn fallback_endpoint(
+        &self,
+    ) -> Result<Option<(String, crate::hub_tls::HubTrust)>, crate::error::FabricError> {
+        let Some(alt) = &self.alt else {
+            return Ok(None);
+        };
+        let bad = || crate::error::FabricError::Protocol("pairing payload: bad endpoint".into());
+        let (scheme, authority, rest) = split_url(&self.endpoint).ok_or_else(bad)?;
+        let trust = self
+            .hub_trust()?
+            .ok_or_else(bad)?
+            .with_server_name(host_of(authority))?;
+        Ok(Some((format!("{scheme}{alt}{rest}"), trust)))
     }
 }
 
@@ -274,6 +377,22 @@ mod pair_payload_tests {
         let back = PairPayload::parse(&uri).unwrap();
         assert_eq!(back, pinned);
         assert_eq!(back.hub_trust().unwrap().unwrap().pins().len(), 2);
+        // the root and a fallback address round-trip too, and the fallback keeps the name for the check
+        let full = PairPayload::parse(&uri)
+            .unwrap()
+            .with_household_root([9u8; 32])
+            .with_alt(Some("192.168.50.212:443".into()));
+        let furi = full.to_uri();
+        assert!(
+            furi.contains(&format!("&root={}", "09".repeat(32)))
+                && furi.ends_with("&alt=192.168.50.212%3A443")
+        );
+        let fb = PairPayload::parse(&furi).unwrap();
+        assert_eq!(fb, full);
+        assert_eq!(fb.endpoint_host(), Some("hearth.softsurve.com"));
+        let (url, trust) = fb.fallback_endpoint().unwrap().unwrap();
+        assert_eq!(url, "wss://192.168.50.212:443/v1");
+        assert_eq!(trust.server_name(), Some("hearth.softsurve.com"));
         // unknown parameters are ignored; order does not matter
         let reordered = format!(
             "quickring://pair?x=1&ca={}&endpoint=wss%3A%2F%2Fh%2Fv1&session=s",
@@ -298,6 +417,20 @@ mod pair_payload_tests {
         ] {
             assert!(PairPayload::parse(bad).is_err(), "{bad}");
         }
+        // a bad root, a bad alt, alt without pins
+        assert!(
+            PairPayload::parse("quickring://pair?session=s&endpoint=wss%3A%2F%2Fh&root=abcd")
+                .is_err()
+        );
+        let pin = "aa".repeat(32);
+        assert!(PairPayload::parse(&format!(
+            "quickring://pair?session=s&endpoint=wss%3A%2F%2Fh&ca={pin}&alt=a%20b"
+        ))
+        .is_err());
+        assert!(PairPayload::parse(
+            "quickring://pair?session=s&endpoint=wss%3A%2F%2Fh&alt=1.2.3.4%3A443"
+        )
+        .is_err());
         // pins with a plain ws:// endpoint
         let p = format!(
             "quickring://pair?session=s&endpoint=ws%3A%2F%2Fh%2Fv1&ca={}",

@@ -1224,6 +1224,19 @@ impl FabricClient {
         Self::connect_over_inner(tx, rx, bearer_token, device_id, Some(signer)).await
     }
 
+    /// [`connect`](Self::connect) (bearer only) to a hub whose `wss://`
+    /// certificate is checked against pinned household CAs only. `None` is
+    /// `connect`.
+    pub async fn connect_with_trust(
+        url: &str,
+        bearer_token: &str,
+        device_id: &str,
+        trust: Option<&crate::hub_tls::HubTrust>,
+    ) -> Result<Self, FabricError> {
+        let (tx, rx) = transport::ws_connect_with_trust(url, trust).await?;
+        Self::connect_over(tx, rx, bearer_token, device_id).await
+    }
+
     /// [`connect_signed`](Self::connect_signed) to a hub whose `wss://`
     /// certificate is checked against pinned household CAs only (`trust`, see
     /// [`crate::hub_tls`]); `None` behaves exactly like `connect_signed`.
@@ -1846,10 +1859,23 @@ impl FabricClient {
         since_ms: i64,
         limit: u32,
     ) -> Result<CatchUp, FabricError> {
+        self.catch_up_by_id(&subscription.subscription_id, since_ms, limit)
+            .await
+    }
+
+    /// [`catch_up`](Self::catch_up) naming the subscription by its id, for a
+    /// caller whose [`Subscription`] is owned by another task (a shared pump).
+    /// The hub authorises the topic through the subscription, as before.
+    pub async fn catch_up_by_id(
+        &self,
+        subscription_id: &str,
+        since_ms: i64,
+        limit: u32,
+    ) -> Result<CatchUp, FabricError> {
         let body = self
             .core
             .request(Body::TCatchup(v1::TCatchUp {
-                subscription_id: subscription.subscription_id.clone(),
+                subscription_id: subscription_id.to_string(),
                 since_ms,
                 limit,
             }))

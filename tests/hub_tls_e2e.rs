@@ -92,6 +92,19 @@ async fn a_pinned_wss_connection_reaches_the_household_hub_and_nothing_else() {
             .await
             .is_err()
     );
+    // dial the IP but check the certificate against a configured name (the fallback-address case)
+    let named = trust.clone().with_server_name("localhost").unwrap();
+    assert!(
+        ws_connect_with_trust(&format!("wss://127.0.0.1:{port}/v1"), Some(&named))
+            .await
+            .is_ok()
+    );
+    let wrong = trust.clone().with_server_name("other.test").unwrap();
+    assert!(
+        ws_connect_with_trust(&format!("wss://127.0.0.1:{port}/v1"), Some(&wrong))
+            .await
+            .is_err()
+    );
     // and without pins the household CA is unknown to the web roots
     assert!(
         ws_connect_with_trust(&format!("wss://localhost:{port}/v1"), None)
