@@ -33,10 +33,10 @@ pub mod transport;
 pub mod webrtc;
 
 pub use client::{
-    CatchUp, ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient, PairApproved,
-    PairClaimNotice, PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome, PendingPairing,
-    PublishReceipt, RawFrameChannel, SessionInfo, SessionRevocation, SessionRevokeReason,
-    Subscription, WireDirection, WireEvent, WireTap, PROTOCOL_VERSION,
+    claim_fingerprint, CatchUp, ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient,
+    PairApproved, PairClaimNotice, PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome,
+    PendingPairing, PublishReceipt, RawFrameChannel, SessionInfo, SessionRevocation,
+    SessionRevokeReason, Subscription, WireDirection, WireEvent, WireTap, PROTOCOL_VERSION,
 };
 // E0/E1 content-key delegation — `ContentKeyGrant` (§5.7, §5.8) and the
 // byte-exact wrapping around `sealing::wrap_key`/`unwrap_key`. As of
@@ -63,8 +63,8 @@ pub use error::FabricError;
 // MUST NOT be automatic."
 pub use fingerprint::{device_fingerprint, identity_only_fingerprint};
 pub use key_admission::{
-    parse_key_grant_reply, parse_key_request, GrantAuthorization, KeyRequestArgs, KeyRequestSent,
-    ParsedKeyGrantReply,
+    parse_key_grant_reply, parse_key_request, parse_rotation_grant, GrantAuthorization,
+    KeyRequestArgs, KeyRequestSent, ParsedKeyGrantReply,
 };
 // `household` is the R8/R9 authority-root-rotation primitive
 // (`dlockamy/vault: wiki/decisions/household-roles-and-creation.md`).

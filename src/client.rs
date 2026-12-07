@@ -574,6 +574,19 @@ impl PairClaimNotice {
     }
 }
 
+/// The two-key fingerprint of a claim, computed on the **claiming** side from
+/// its own identity public key and the sealing keypair it claims with. Equal to
+/// [`PairClaimNotice::fingerprint`] on the approving side for the same claim
+/// (a v2 claim always carries a sealing key). Used by
+/// [`PendingPairing::fingerprint`]; public so a UI that already holds both keys
+/// can render it without a session.
+pub fn claim_fingerprint(
+    identity_pubkey: &[u8; 32],
+    sealing: &crate::sealing::SealingKeypair,
+) -> String {
+    crate::fingerprint::device_fingerprint(identity_pubkey, &sealing.public_key_bytes())
+}
+
 /// Confirms the hub accepted a `TPair(APPROVE)` and has dispatched
 /// credentials to the new device via `DPairResult`.
 pub struct PairApproved {
@@ -730,6 +743,10 @@ pub struct PendingPairing {
     /// most one extra `HEARTBEAT_INTERVAL` of overhang, same as
     /// `connect_over`'s heartbeat stops itself when the connection dies.
     _heartbeat_alive: Arc<()>,
+    /// The claiming device's Ed25519 identity public key (the key it claimed
+    /// with), kept so [`PendingPairing::fingerprint`] can show the same two-key
+    /// fingerprint the approver sees.
+    identity_pubkey: [u8; 32],
     /// F7. The sealing keypair minted and cross-signed in `pair_claim_over`
     /// before the `TPair(CLAIM)` that carries its public half — carried
     /// here across the approval wait and moved into [`PairCredentials`] on
@@ -739,6 +756,16 @@ pub struct PendingPairing {
 }
 
 impl PendingPairing {
+    /// The two-key (v2) fingerprint of this claim: identity key **and** the
+    /// sealing key minted for it, exactly what the approving device shows from
+    /// [`PairClaimNotice::fingerprint`] (`encryption.md` §5.5). Show it on this
+    /// device while waiting, so the person approving compares one string that
+    /// covers both keys. Available as soon as the claim is acknowledged, before
+    /// approval; it reveals only public keys.
+    pub fn fingerprint(&self) -> String {
+        claim_fingerprint(&self.identity_pubkey, &self.sealing_keypair)
+    }
+
     /// Wait for the `DPairResult` push. Same timeout guidance as
     /// [`PairClaimWaiter::wait`].
     pub async fn wait_for_result(self, timeout: Duration) -> Result<PairOutcome, FabricError> {
@@ -2430,6 +2457,69 @@ impl FabricClient {
         .await
     }
 
+    /// **Content-key rotation, grantor side** (key_admission module docs,
+    /// "Rotation"). Seal `content_key` (a NEW key: fresh `key_id`, `epoch`
+    /// greater than the one it replaces) to every eligible entry of `roster`
+    /// via [`Self::seal_to_devices`] (same pin, P12 and fetch-before-wrap
+    /// rules: `roster` must come from [`Self::fetch_roster`] on this client,
+    /// just before this call, and must already exclude every device that is
+    /// being removed), then publish each grant to its device's own topic as a
+    /// **retained** `qr.view/reply` whose `in_reply_to` is
+    /// [`crate::key_admission::ROTATION_IN_REPLY_TO`], so a device that is
+    /// offline now finds it with `catch_up` when it next connects.
+    ///
+    /// Returns the device ids a grant was published for. A device that is not
+    /// in the result (no verified sealing key, pin disagreement, publish
+    /// failure) did not get the new key and must re-request it (§5.6).
+    ///
+    /// The person running the rotation is the authorization (§5.6's "not
+    /// automatic" rule): call this only from an explicit operator action.
+    pub async fn push_rotated_content_key(
+        &self,
+        grantor_identity: &DeviceKeypair,
+        content_key: &crate::sealing::SymmetricKey,
+        key_id: [u8; 16],
+        epoch: u32,
+        authority_root_pubkey: &[u8; 32],
+        roster: &[crate::roster::VerifiedRosterEntry],
+    ) -> Result<Vec<String>, FabricError> {
+        let sealed = self.seal_to_devices(
+            grantor_identity,
+            content_key,
+            key_id,
+            epoch,
+            authority_root_pubkey,
+            roster,
+        )?;
+        let mut done = Vec::with_capacity(sealed.sealed.len());
+        for s in sealed.sealed {
+            let payload = crate::key_admission::encode_key_reply(
+                crate::key_admission::ROTATION_IN_REPLY_TO,
+                &s.grant_bytes,
+            )?;
+            let topic = format!(
+                "account/{}/device/{}",
+                self.session.account_id, s.target_device_id
+            );
+            match self
+                .publish(
+                    &topic,
+                    payload,
+                    Some(crate::key_admission::KEY_REPLY_PAYLOAD_TYPE.to_string()),
+                )
+                .await
+            {
+                Ok(_) => done.push(s.target_device_id),
+                Err(e) => tracing::warn!(
+                    device_id = %s.target_device_id,
+                    error = %e,
+                    "rotation grant not published; the device must re-request the key"
+                ),
+            }
+        }
+        Ok(done)
+    }
+
     /// Existing-device side: start a pairing session. Returns immediately;
     /// the caller renders `qr_payload` (in the returned [`PairInitiated`])
     /// as a QR code and awaits the returned [`PairClaimWaiter`] for someone
@@ -2771,6 +2861,7 @@ impl FabricClient {
                         _core: core,
                         rx: event_rx,
                         _heartbeat_alive: heartbeat_alive,
+                        identity_pubkey: keypair.public_key_bytes(),
                         sealing_keypair,
                     },
                 ))
@@ -4676,5 +4767,45 @@ mod tests {
         .unwrap();
         assert_eq!(u.plaintext, b"untyped");
         assert_eq!(u.payload_type, None);
+    }
+}
+
+#[cfg(test)]
+mod claim_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn the_claimer_and_the_approver_show_the_same_two_key_fingerprint() {
+        let identity = DeviceKeypair::generate();
+        let sealing = crate::sealing::SealingKeypair::generate();
+        let created_at_ms = 1_765_000_000_000;
+        let binding = crate::sealing::cross_sign_sealing_key(
+            &identity,
+            &sealing.public_key_bytes(),
+            created_at_ms,
+        );
+        let notice = PairClaimNotice {
+            new_device_pubkey: identity.public_key_bytes().to_vec(),
+            proposed_device_name: "phone".into(),
+            new_device_id: uuid::Uuid::new_v4().to_string(),
+            sealing: Some(PairClaimSealing {
+                x25519_pubkey: sealing.public_key_bytes().to_vec(),
+                binding_sig: binding.to_vec(),
+                created_at_ms,
+            }),
+        };
+        notice.verify_sealing_binding().unwrap();
+        let claimer = claim_fingerprint(&identity.public_key_bytes(), &sealing);
+        assert_eq!(claimer, notice.fingerprint().unwrap());
+        // and it is not the identity-only rendering, which a substituted sealing key would not change
+        assert_ne!(
+            claimer,
+            crate::fingerprint::identity_only_fingerprint(&identity.public_key_bytes())
+        );
+        let other = crate::sealing::SealingKeypair::generate();
+        assert_ne!(
+            claimer,
+            claim_fingerprint(&identity.public_key_bytes(), &other)
+        );
     }
 }
