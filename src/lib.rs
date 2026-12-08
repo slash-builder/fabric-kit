@@ -34,10 +34,11 @@ pub mod transport;
 pub mod webrtc;
 
 pub use client::{
-    claim_fingerprint, CatchUp, ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient,
-    PairApproved, PairClaimNotice, PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome,
-    PendingPairing, PublishReceipt, RawFrameChannel, SessionInfo, SessionRevocation,
-    SessionRevokeReason, Subscription, WireDirection, WireEvent, WireTap, PROTOCOL_VERSION,
+    claim_fingerprint, hello_id_ok, CatchUp, ClaimAcknowledged, Delivery, DevicePresenceInfo,
+    FabricClient, PairApproved, PairClaimNotice, PairClaimWaiter, PairCredentials, PairInitiated,
+    PairOutcome, PendingPairing, PublishReceipt, RawFrameChannel, SessionInfo, SessionRevocation,
+    SessionRevokeReason, Subscription, WireDirection, WireEvent, WireTap, HELLO_ID_MAX_LEN,
+    PROTOCOL_VERSION,
 };
 // E0/E1 content-key delegation — `ContentKeyGrant` (§5.7, §5.8) and the
 // byte-exact wrapping around `sealing::wrap_key`/`unwrap_key`. As of
@@ -101,7 +102,7 @@ pub use frame_sig::{
 // doesn't exist in `client.rs` yet). Re-exported at the crate root now so
 // it's ready the moment that wiring lands, matching `sealing`'s own
 // treatment below.
-pub use roster::{RosterFetch, VerifiedRosterEntry, VerifiedSealingKey};
+pub use roster::{EnrolmentPolicy, RosterFetch, VerifiedRosterEntry, VerifiedSealingKey};
 // `sealing` is primitives-only and not yet consumed by anything in this
 // crate (see the module's docs) — re-exported at the crate root so it's
 // available the moment a caller needs it, matching `DeviceKeypair`'s
