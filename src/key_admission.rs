@@ -82,6 +82,43 @@
 //! through re-deriving this signature. Flagged as a real judgment call, not
 //! silently decided.
 
+//! ## Rotation (epoch bump): what a grantor does and what every client must do
+//!
+//! A household rotates its content key when a device is removed, so the removed
+//! device cannot read what is sent after the removal. A rotation is a **new
+//! key**: fresh `key_id` (16 CSPRNG bytes), `epoch` one greater than the key it
+//! replaces. There is no new payload type: the grants travel as `qr.view/reply`
+//! bodies whose `in_reply_to` is [`ROTATION_IN_REPLY_TO`] instead of a request's
+//! message id.
+//!
+//! **Grantor** (an operator action, never automatic):
+//! [`crate::client::FabricClient::push_rotated_content_key`] after the removed
+//! device is gone from the hub and from the freshly fetched roster it passes.
+//! Each grant is published **retained** to its device's own topic.
+//!
+//! **Every client** holding a content key:
+//! 1. On connect, after subscribing to its own device topic, read that topic's
+//!    retained deliveries ([`crate::client::FabricClient::catch_up`]) and, live,
+//!    every delivery: [`parse_rotation_grant`] picks out rotation grants.
+//! 2. Open a grant with [`crate::client::FabricClient::unwrap_content_key`], the
+//!    grantor resolved exactly as for a requested grant (for a household whose
+//!    rotations are signed by its authority root:
+//!    [`crate::content_key::GrantorAuthority::AuthorityRoot`] with the root this
+//!    device already trusts). A grant that does not verify is ignored.
+//! 3. Accept it only if its `epoch` is **greater** than the epoch of the key held
+//!    (an equal epoch with a different key is the §5.8 split-brain case and is
+//!    denied; a lower epoch is a rollback and is ignored). Store it, then **send
+//!    only with the new key** from then on. The old key may be kept to read
+//!    frames already sealed with it; it is never used to send again.
+//! 4. A frame sealed under a `key_id` this device does not hold means it missed
+//!    a rotation: repeat step 1, and if nothing newer is retained, ask again with
+//!    [`crate::client::FabricClient::request_content_key_admission`] naming that
+//!    `key_id`, and wait for a person on a key-holding device to answer.
+//!
+//! There is no overlap window in which both keys are accepted for *sending*: a
+//! device that has not picked up the new key yet is, to its peers, a device whose
+//! frames do not open, until it does steps 1-4.
+
 use serde::{Deserialize, Serialize};
 
 use crate::client::Delivery;
@@ -227,6 +264,19 @@ pub fn parse_key_request(delivery: &Delivery) -> Option<KeyRequestArgs> {
 /// Returns `None` for anything that is not one, same reasoning as
 /// [`parse_key_request`] — a subscription on this device's own device
 /// topic sees other traffic too.
+/// `in_reply_to` of a rotation grant (see the module docs, "Rotation"). A grant
+/// that answers a request carries the request's hub `message_id` instead, which
+/// is never this value.
+pub const ROTATION_IN_REPLY_TO: &str = "qr-key-rotation";
+
+/// A rotation grant: a `qr.view/reply` whose `in_reply_to` is
+/// [`ROTATION_IN_REPLY_TO`]. Parsing is not verifying: open the grant with
+/// [`crate::client::FabricClient::unwrap_content_key`] and apply the epoch rule
+/// in the module docs before using it.
+pub fn parse_rotation_grant(delivery: &Delivery) -> Option<ParsedKeyGrantReply> {
+    parse_key_grant_reply(delivery).filter(|r| r.in_reply_to == ROTATION_IN_REPLY_TO)
+}
+
 pub fn parse_key_grant_reply(delivery: &Delivery) -> Option<ParsedKeyGrantReply> {
     if delivery.payload_type.as_deref() != Some(KEY_REPLY_PAYLOAD_TYPE) {
         return None;
@@ -310,6 +360,34 @@ impl GrantAuthorization {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rotation_grant_is_told_apart_from_a_requested_one() {
+        let rot = encode_key_reply(ROTATION_IN_REPLY_TO, &[1, 2, 3]).unwrap();
+        let req = encode_key_reply("01JREQUESTMESSAGEID", &[1, 2, 3]).unwrap();
+        let d = |payload: Vec<u8>| Delivery {
+            topic: "account/a/device/d".into(),
+            message_id: "m".into(),
+            sender_device_id: "device-0".into(),
+            sender_account_id: "a".into(),
+            server_time_ms: 0,
+            payload,
+            payload_type: Some(KEY_REPLY_PAYLOAD_TYPE.into()),
+        };
+        let r = parse_rotation_grant(&d(rot.clone())).expect("a rotation grant");
+        assert_eq!(r.grant_bytes, vec![1, 2, 3]);
+        assert!(parse_rotation_grant(&d(req.clone())).is_none());
+        // it is still a well-formed reply for a reader that only knows requests,
+        // which then ignores it because no request has that id
+        assert_eq!(
+            parse_key_grant_reply(&d(rot)).unwrap().in_reply_to,
+            ROTATION_IN_REPLY_TO
+        );
+        // wrong payload type: not a grant at all
+        let mut other = d(req);
+        other.payload_type = Some(KEY_REQUEST_PAYLOAD_TYPE.into());
+        assert!(parse_rotation_grant(&other).is_none());
+    }
 
     fn sample_args() -> KeyRequestArgs {
         KeyRequestArgs {

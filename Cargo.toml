@@ -78,6 +78,11 @@ rand = "0.8"
 # own tree already resolves to, so no second `sha2`/`digest` major enters
 # the tree.
 sha2 = "0.10"
+# Pinned household-CA trust for wss:// (src/hub_tls.rs, WP4's venus design): the same rustls,
+# rustls-webpki and pki-types versions tokio-tungstenite's rustls-tls-webpki-roots already resolves,
+# so no new crate enters the tree. No webpki-roots fallback for a pinned connection.
+rustls = "0.22"
+webpki = { package = "rustls-webpki", version = "0.102" }
 # Sealing primitives — crate selection and algorithm choices are normative,
 # from `quickring/quickring.me/docs/encryption.md` §5.9/§6.2/§3.2 (the
 # encryption design doc this work was pending on; landed 2026-08-16).
@@ -167,6 +172,9 @@ webrtc = ["dep:webrtc"]
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 pretty_assertions = "1.4"
+# tests/hub_tls_e2e.rs and hub_tls unit tests: throwaway CAs and a loopback TLS server (both already in the tree).
+rcgen = "0.10"
+tokio-rustls = "0.25"
 # tests/live_pairing.rs only — seeds an "existing" device's key directly in
 # the hub's own Redis store (device-0 simulation until that service
 # exists). Not used by any published/production code path.

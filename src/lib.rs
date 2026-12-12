@@ -18,6 +18,7 @@ pub mod family;
 pub mod fingerprint;
 pub mod frame_sig;
 pub mod household;
+pub mod hub_tls;
 pub mod key_admission;
 pub mod pairing;
 pub mod payload;
@@ -33,10 +34,10 @@ pub mod transport;
 pub mod webrtc;
 
 pub use client::{
-    CatchUp, ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient, PairApproved,
-    PairClaimNotice, PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome, PendingPairing,
-    PublishReceipt, RawFrameChannel, SessionInfo, SessionRevocation, SessionRevokeReason,
-    Subscription, WireDirection, WireEvent, WireTap, PROTOCOL_VERSION,
+    claim_fingerprint, CatchUp, ClaimAcknowledged, Delivery, DevicePresenceInfo, FabricClient,
+    PairApproved, PairClaimNotice, PairClaimWaiter, PairCredentials, PairInitiated, PairOutcome,
+    PendingPairing, PublishReceipt, RawFrameChannel, SessionInfo, SessionRevocation,
+    SessionRevokeReason, Subscription, WireDirection, WireEvent, WireTap, PROTOCOL_VERSION,
 };
 // E0/E1 content-key delegation — `ContentKeyGrant` (§5.7, §5.8) and the
 // byte-exact wrapping around `sealing::wrap_key`/`unwrap_key`. As of
@@ -63,8 +64,8 @@ pub use error::FabricError;
 // MUST NOT be automatic."
 pub use fingerprint::{device_fingerprint, identity_only_fingerprint};
 pub use key_admission::{
-    parse_key_grant_reply, parse_key_request, GrantAuthorization, KeyRequestArgs, KeyRequestSent,
-    ParsedKeyGrantReply,
+    parse_key_grant_reply, parse_key_request, parse_rotation_grant, GrantAuthorization,
+    KeyRequestArgs, KeyRequestSent, ParsedKeyGrantReply,
 };
 // `household` is the R8/R9 authority-root-rotation primitive
 // (`dlockamy/vault: wiki/decisions/household-roles-and-creation.md`).
@@ -76,7 +77,8 @@ pub use household::{
     sign_transition_attestation, verify_transition_attestation, HouseholdAuthorityRoot,
     TransitionAttestation,
 };
-pub use pairing::DeviceKeypair;
+pub use hub_tls::HubTrust;
+pub use pairing::{DeviceKeypair, PairPayload};
 // L1 (device lifecycle): receiver key pinning (`pin_store`'s docs).
 pub use pin_store::{
     first_use_rule, FilePinStorage, MemoryPinStorage, PinBook, PinCheck, PinChecked, PinFiltered,
