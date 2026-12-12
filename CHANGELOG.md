@@ -8,6 +8,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added (P0 security review 2026-12-07: SR-2 root-direct enrolment, SR-5 (b) Hello ids)
+
+- **Root-direct roster reads** (SR-2). `EnrolmentPolicy { ChainToRoot, RootDirect }`
+  (`#[non_exhaustive]`), `FabricClient::fetch_roster_root_direct` and
+  `ClientRoster::root_direct`. Under `RootDirect` an entry is present only if it
+  passed every §5.4.5 check **and** its own attestation is v2 and signed
+  directly by the effective household authority root; a device approved by
+  another member is absent, like an unverifiable one. Existing reads
+  (`fetch_roster`, `ClientRoster::new`) are unchanged. Known-device tracking for
+  `pair_approve` still learns every chain-verified id.
+- **The Hello signer refuses ids outside `[A-Za-z0-9-]`** (SR-5 (b)).
+  `connect_signed` and its variants return `FabricError::Protocol` (no new
+  variant) before anything is signed or `THello` is sent when the account id or
+  the device id is empty, longer than `HELLO_ID_MAX_LEN` (128), or has any other
+  byte. `hello_id_ok` is public so callers can validate configuration early.
+  Behaviour change only for ids that could never be safe to sign without a
+  context string (a space above all); hub-minted UUIDs and account ids such as
+  `benix-lab` and `dj-home` pass.
+
 ### Changed (XREVIEW-8 sixth verification)
 
 - **`FilePinStorage` refuses a given path that passes through a symlink in a

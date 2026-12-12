@@ -151,6 +151,42 @@ pub struct VerifiedRosterEntry {
     pub sealing: Option<VerifiedSealingKey>,
 }
 
+/// Which approver chains a roster read accepts (SR-2 of the P0 security
+/// review, 2026-12-07; the device-lifecycle design's `require_root_enrol`).
+///
+/// [`ChainToRoot`](Self::ChainToRoot) is §5.4.5 step 4 as written: an entry is
+/// trusted when its approver chain, walked through the same reply, ends at the
+/// household authority root. Any household member that can approve (Courier
+/// can) therefore extends trust, and so does a hostile hub working on a fooled
+/// approver.
+///
+/// [`RootDirect`](Self::RootDirect) additionally requires the entry's **own**
+/// attestation to be **v2** and signed **directly** by the effective household
+/// authority root (`approver_pubkey == root`). A peer-approved entry is absent
+/// from the result exactly as an unverifiable one is (it is logged, never
+/// returned degraded). This is the predicate a household LAN link uses before
+/// it lets a device complete a TLS handshake: only devices the owner approved
+/// with the root itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum EnrolmentPolicy {
+    /// §5.4.5 step 4: any verified chain that ends at the root.
+    #[default]
+    ChainToRoot,
+    /// Only entries whose own v2 attestation the root signed directly.
+    RootDirect,
+}
+
+/// Is `entry` attested **v2, directly by `root`**? Says nothing about whether
+/// the attestation's signature verifies: [`verify_roster_with_policy`] only asks
+/// this of an entry that already passed every §5.4.5 check.
+fn is_root_direct_v2(entry: &v1::RosterEntry, root: &[u8; 32]) -> bool {
+    entry
+        .attestation
+        .as_ref()
+        .is_some_and(|a| a.version == 2 && a.approver_pubkey.as_slice() == root.as_slice())
+}
+
 /// The result of a verified `TRoster`/`RRoster` round trip
 /// ([`crate::client::FabricClient::fetch_roster`]).
 #[derive(Debug, Clone)]
@@ -189,6 +225,27 @@ pub(crate) fn verify_roster(
     reply: &v1::RRoster,
     known_authority_root_pubkey: &[u8; 32],
     account_id: &str,
+) -> Result<RosterFetch, FabricError> {
+    verify_roster_with_policy(
+        reply,
+        known_authority_root_pubkey,
+        account_id,
+        EnrolmentPolicy::ChainToRoot,
+    )
+}
+
+/// [`verify_roster`] under an [`EnrolmentPolicy`]. With
+/// [`EnrolmentPolicy::RootDirect`] an entry that passed every §5.4.5 check is
+/// still dropped unless its own attestation is v2 and the effective root signed
+/// it (the root after a verified transition, if the reply carried one). An
+/// approver that is itself only peer-approved still resolves the chain for
+/// *other* purposes under `ChainToRoot`; under `RootDirect` it simply is not
+/// enough.
+pub(crate) fn verify_roster_with_policy(
+    reply: &v1::RRoster,
+    known_authority_root_pubkey: &[u8; 32],
+    account_id: &str,
+    policy: EnrolmentPolicy,
 ) -> Result<RosterFetch, FabricError> {
     // Step 1: the root, possibly through a verified transition.
     let served_root: [u8; 32] = reply
@@ -259,6 +316,17 @@ pub(crate) fn verify_roster(
             continue;
         }
         match verify_entry(entry, &effective_root, &by_pubkey) {
+            Some(_)
+                if policy == EnrolmentPolicy::RootDirect
+                    && !is_root_direct_v2(entry, &effective_root) =>
+            {
+                // SR-2: verified, but not approved by the root itself. Absent,
+                // like any other entry that does not meet the read's bar.
+                tracing::warn!(
+                    device_id = %entry.device_id,
+                    "roster entry is not root-direct (peer-approved or v1); absent under RootDirect (SR-2)"
+                );
+            }
             Some(verified) => {
                 entries.insert(verified.device_id.clone(), verified);
             }
@@ -907,6 +975,154 @@ mod tests {
         let reply = rroster(&root, vec![child_entry]);
         let result = verify_roster(&reply, &root.public_key_bytes(), ACCOUNT_ID).expect("verifies");
         assert!(!result.entries.contains_key("dev-b"));
+    }
+
+    // ---- SR-2: root-direct enrolment --------------------------------------
+
+    /// dev-b approved by dev-approver (itself root-approved), v2.
+    fn peer_approved_child(approver_identity: &DeviceKeypair, device_id: &str) -> v1::RosterEntry {
+        let child_identity = DeviceKeypair::generate();
+        let child_sealing = crate::sealing::SealingKeypair::generate();
+        let ed = child_identity.public_key_bytes();
+        let x = child_sealing.public_key_bytes();
+        let material =
+            crate::attestation::attestation_material_v2(device_id, &ed, &x, SIGNED_AT_MS).unwrap();
+        v1::RosterEntry {
+            device_id: device_id.to_string(),
+            ed25519_pubkey: ed.to_vec(),
+            x25519_pubkey: x.to_vec(),
+            sealing_binding_sig: cross_sign_sealing_key(&child_identity, &x, SIGNED_AT_MS).to_vec(),
+            sealing_created_at_ms: SIGNED_AT_MS,
+            attestation: Some(v1::PairingAttestation {
+                version: 2,
+                approver_device_id: "dev-approver".to_string(),
+                approver_pubkey: approver_identity.public_key_bytes().to_vec(),
+                signature: approver_identity.sign(&material).to_vec(),
+                signed_at_ms: SIGNED_AT_MS,
+            }),
+        }
+    }
+
+    /// P1 acceptance test 1 (fabric-kit half): a peer-approved entry is in the
+    /// result under `ChainToRoot` and absent under `RootDirect`; the root-approved
+    /// approver is present under both.
+    #[test]
+    fn root_direct_drops_a_peer_approved_entry_and_keeps_a_root_approved_one() {
+        let root = HouseholdAuthorityRoot::generate();
+        let (approver_entry, approver_identity, _) = root_approved_v2_entry(&root, "dev-approver");
+        let child = peer_approved_child(&approver_identity, "dev-b");
+        let reply = rroster(&root, vec![approver_entry, child]);
+
+        let any = verify_roster_with_policy(
+            &reply,
+            &root.public_key_bytes(),
+            ACCOUNT_ID,
+            EnrolmentPolicy::ChainToRoot,
+        )
+        .expect("verifies");
+        assert!(
+            any.entries.contains_key("dev-b"),
+            "the chain policy keeps it"
+        );
+
+        let direct = verify_roster_with_policy(
+            &reply,
+            &root.public_key_bytes(),
+            ACCOUNT_ID,
+            EnrolmentPolicy::RootDirect,
+        )
+        .expect("verifies");
+        assert!(direct.entries.contains_key("dev-approver"));
+        assert!(
+            !direct.entries.contains_key("dev-b"),
+            "a peer-approved device is not root-direct"
+        );
+    }
+
+    /// A v1 attestation by the root is not root-direct (it binds no device id).
+    #[test]
+    fn root_direct_requires_a_v2_attestation() {
+        let root = HouseholdAuthorityRoot::generate();
+        let identity = DeviceKeypair::generate();
+        let ed = identity.public_key_bytes();
+        let entry = v1::RosterEntry {
+            device_id: "dev-v1".to_string(),
+            ed25519_pubkey: ed.to_vec(),
+            x25519_pubkey: vec![],
+            sealing_binding_sig: vec![],
+            sealing_created_at_ms: 0,
+            attestation: Some(v1::PairingAttestation {
+                version: 1,
+                approver_device_id: "root".to_string(),
+                approver_pubkey: root.public_key_bytes().to_vec(),
+                signature: root.sign(&attestation_material_v1(&ed)).to_vec(),
+                signed_at_ms: SIGNED_AT_MS,
+            }),
+        };
+        let reply = rroster(&root, vec![entry]);
+        let any = verify_roster(&reply, &root.public_key_bytes(), ACCOUNT_ID).expect("verifies");
+        assert!(any.entries.contains_key("dev-v1"));
+        let direct = verify_roster_with_policy(
+            &reply,
+            &root.public_key_bytes(),
+            ACCOUNT_ID,
+            EnrolmentPolicy::RootDirect,
+        )
+        .expect("verifies");
+        assert!(!direct.entries.contains_key("dev-v1"));
+    }
+
+    /// An entry whose approver field names the root but whose signature does
+    /// not verify is absent under both policies (root-direct is checked only
+    /// after every §5.4.5 step passed, never instead of one).
+    #[test]
+    fn root_direct_never_admits_an_entry_that_fails_verification() {
+        let root = HouseholdAuthorityRoot::generate();
+        let (mut entry, _, _) = root_approved_v2_entry(&root, "dev-a");
+        entry.attestation.as_mut().unwrap().signature[3] ^= 0x40;
+        let reply = rroster(&root, vec![entry]);
+        let direct = verify_roster_with_policy(
+            &reply,
+            &root.public_key_bytes(),
+            ACCOUNT_ID,
+            EnrolmentPolicy::RootDirect,
+        )
+        .expect("verifies");
+        assert!(direct.entries.is_empty());
+    }
+
+    /// After a verified authority transition, root-direct means "signed by the
+    /// NEW (effective) root": an entry the old root signed is not root-direct.
+    #[test]
+    fn root_direct_is_judged_against_the_effective_root_after_a_transition() {
+        let old_root = HouseholdAuthorityRoot::generate();
+        let new_root = HouseholdAuthorityRoot::generate();
+        let (by_new, _, _) = root_approved_v2_entry(&new_root, "dev-new");
+        let (by_old, _, _) = root_approved_v2_entry(&old_root, "dev-old");
+        let material = crate::household::transition_material(
+            ACCOUNT_ID,
+            &old_root.public_key_bytes(),
+            &new_root.public_key_bytes(),
+            SIGNED_AT_MS,
+        )
+        .unwrap();
+        let mut reply = rroster(&new_root, vec![by_new, by_old]);
+        reply.authority_transition = Some(v1::TransitionAttestation {
+            approver_device_id: "device-0".to_string(),
+            approver_pubkey: old_root.public_key_bytes().to_vec(),
+            household_authority_root_pubkey: new_root.public_key_bytes().to_vec(),
+            signature: old_root.sign(&material).to_vec(),
+            signed_at_ms: SIGNED_AT_MS,
+        });
+        let direct = verify_roster_with_policy(
+            &reply,
+            &old_root.public_key_bytes(),
+            ACCOUNT_ID,
+            EnrolmentPolicy::RootDirect,
+        )
+        .expect("the transition verifies");
+        assert!(direct.entries.contains_key("dev-new"));
+        assert!(!direct.entries.contains_key("dev-old"));
     }
 
     // ---- truncation ---------------------------------------------------------

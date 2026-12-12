@@ -675,6 +675,25 @@ struct DeviceSigner<'a> {
     keypair: &'a DeviceKeypair,
 }
 
+/// Longest id the Hello signer accepts (a UUID is 36; account ids are short).
+pub const HELLO_ID_MAX_LEN: usize = 128;
+
+/// May `id` (an account id or a device id) go into a signed Hello?
+/// Non-empty, at most [`HELLO_ID_MAX_LEN`] bytes, and only `A-Z a-z 0-9 -`.
+///
+/// The Hello proof of possession signs `challenge ‖ account_id ‖ device_id`
+/// with the device identity key and no context string; the same key signs TLS
+/// 1.3 `CertificateVerify` on a household LAN link, whose input always starts
+/// with 64 spaces. With no space (or any other byte outside this set) in either
+/// id, the two inputs can never coincide (SR-5 (b) of the P0 security review).
+/// [`FabricClient::connect_signed`] and its variants refuse an id that fails
+/// this before signing; callers can use it to validate configuration early.
+pub fn hello_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= HELLO_ID_MAX_LEN
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Returned by [`FabricClient::pair_initiate`] alongside [`PairInitiated`]:
 /// a one-shot wait for the `DPairClaim` push (someone scanning the QR).
 /// Holds no connection reference of its own — the originating
@@ -1319,6 +1338,21 @@ impl FabricClient {
         // or shorter "challenge" would choose how that message divides into
         // fields. Anything but empty (no proof asked for) or 32 bytes is
         // refused when this client is going to sign.
+        // SR-5 (b), P0 security review 2026-12-07: the Hello material has no
+        // context string, so its separation from a TLS 1.3 CertificateVerify
+        // input (which begins with 64 x 0x20) must be structural. An id with
+        // any byte outside [A-Za-z0-9-] (a space above all) is refused before
+        // anything is signed. Checked before the challenge so a refusal never
+        // depends on what the hub sent.
+        if let Some(s) = &signer {
+            if !hello_id_ok(s.account_id) || !hello_id_ok(device_id) {
+                return Err(FabricError::Protocol(
+                    "refusing to sign a Hello: the account id and device id must be non-empty \
+                     and use only A-Z, a-z, 0-9 and '-' (SR-5)"
+                        .into(),
+                ));
+            }
+        }
         if signer.is_some() && hello_challenge.is_empty() {
             return Err(FabricError::HelloChallengeMissing);
         }
@@ -2048,6 +2082,37 @@ impl FabricClient {
         Ok(verified)
     }
 
+    /// [`fetch_roster`](Self::fetch_roster) under
+    /// [`EnrolmentPolicy::RootDirect`](crate::roster::EnrolmentPolicy::RootDirect)
+    /// (SR-2, P0 security review 2026-12-07): every check `fetch_roster` makes
+    /// (§5.4.5, the pin filter, v1 entries dropped), and in addition an entry is
+    /// present only if its own v2 attestation was signed **directly** by the
+    /// effective household authority root. A device that another household
+    /// member approved is absent, exactly as an unverifiable one is.
+    ///
+    /// This is the read a household LAN link (`hearth-peer/1`) and a session
+    /// broker use to decide who may complete a handshake: reachability on the
+    /// link is reserved for devices the owner approved with the root.
+    pub async fn fetch_roster_root_direct(
+        &self,
+        device_ids: &[String],
+        known_authority_root_pubkey: &[u8; 32],
+    ) -> Result<crate::roster::RosterFetch, FabricError> {
+        let mut verified = self
+            .fetch_roster_unpinned_with(
+                device_ids,
+                known_authority_root_pubkey,
+                crate::roster::EnrolmentPolicy::RootDirect,
+            )
+            .await?;
+        let filtered = self
+            .pins
+            .filter_roster(std::mem::take(&mut verified.entries))?;
+        verified.entries = filtered.entries;
+        verified.entries.retain(|_, e| e.sealing.is_some());
+        Ok(verified)
+    }
+
     /// [`fetch_roster`](Self::fetch_roster) without the pin filter: the
     /// verified roster exactly as the hub served it. Crate-private on purpose.
     /// The frame authenticator applies the pins itself, so that it can tell
@@ -2056,6 +2121,21 @@ impl FabricClient {
         &self,
         device_ids: &[String],
         known_authority_root_pubkey: &[u8; 32],
+    ) -> Result<crate::roster::RosterFetch, FabricError> {
+        self.fetch_roster_unpinned_with(
+            device_ids,
+            known_authority_root_pubkey,
+            crate::roster::EnrolmentPolicy::ChainToRoot,
+        )
+        .await
+    }
+
+    /// [`fetch_roster_unpinned`](Self::fetch_roster_unpinned) under `policy`.
+    pub(crate) async fn fetch_roster_unpinned_with(
+        &self,
+        device_ids: &[String],
+        known_authority_root_pubkey: &[u8; 32],
+        policy: crate::roster::EnrolmentPolicy,
     ) -> Result<crate::roster::RosterFetch, FabricError> {
         let body = self
             .core
@@ -2071,13 +2151,24 @@ impl FabricClient {
                 )))
             }
         };
-        let verified = crate::roster::verify_roster(
+        // Known devices are learned from the chain-policy result even when the
+        // caller asked for root-direct: a peer-approved device still exists, and
+        // `pair_approve` must never hand its id to a new device (XREVIEW-7 R1).
+        let all = crate::roster::verify_roster(
             &reply,
             known_authority_root_pubkey,
             &self.session.account_id,
         )?;
-        self.note_known_devices(verified.entries.keys().cloned());
-        Ok(verified)
+        self.note_known_devices(all.entries.keys().cloned());
+        if policy == crate::roster::EnrolmentPolicy::ChainToRoot {
+            return Ok(all);
+        }
+        crate::roster::verify_roster_with_policy(
+            &reply,
+            known_authority_root_pubkey,
+            &self.session.account_id,
+            policy,
+        )
     }
 
     /// Record device ids this application knows to exist (for example from its
@@ -3573,6 +3664,58 @@ mod tests {
             .expect("a plain connect never needed a challenge");
         let (_c, sig) = report_rx.recv().await.expect("hub saw THello");
         assert!(sig.is_empty());
+    }
+
+    /// SR-5 (b), P1 acceptance test 7: the Hello signer refuses an account id or
+    /// a device id with a space or any byte outside `[A-Za-z0-9-]`, before
+    /// anything is signed or THello is sent, whatever challenge the hub sent.
+    #[tokio::test]
+    async fn connect_signed_refuses_ids_outside_the_hello_charset() {
+        let bad: [(&str, &str); 9] = [
+            ("acct paired", "dev-42"),
+            ("acct-paired", "dev 42"),
+            ("                                ", "dev-42"),
+            ("acct_paired", "dev-42"),
+            ("acct.paired", "dev-42"),
+            ("acct-paired", "dev/42"),
+            ("", "dev-42"),
+            ("acct-paired", ""),
+            ("acct-pairé", "dev-42"),
+        ];
+        for (account, device) in bad {
+            let kp = DeviceKeypair::generate();
+            let (report_tx, mut report_rx) = mpsc::channel(1);
+            let (tx, rx) = spawn_challenge_hub(vec![0x20; 32], report_tx);
+            let signer = DeviceSigner {
+                account_id: account,
+                keypair: &kp,
+            };
+            match FabricClient::connect_over_inner(tx, rx, "tok", device, Some(signer)).await {
+                Err(FabricError::Protocol(m)) => assert!(m.contains("SR-5"), "{m}"),
+                Err(other) => panic!("{account:?}/{device:?}: expected a refusal, got {other:?}"),
+                Ok(_) => panic!("{account:?}/{device:?}: a Hello was signed"),
+            }
+            assert!(
+                report_rx.try_recv().is_err(),
+                "{account:?}/{device:?}: THello must never have been sent"
+            );
+        }
+        // The ids real households use pass: a hub-minted UUID and short account ids.
+        for id in [
+            "benix-lab",
+            "dj-home",
+            "c348cd37-9fc7-4185-8b2f-07617a818531",
+            "A1-b2",
+        ] {
+            assert!(hello_id_ok(id), "{id}");
+        }
+        assert!(!hello_id_ok(&"a".repeat(HELLO_ID_MAX_LEN + 1)));
+        // A client that does not sign is not affected (it signs nothing).
+        let (report_tx, _r) = mpsc::channel(1);
+        let (tx, rx) = spawn_challenge_hub(vec![0x5A; 32], report_tx);
+        FabricClient::connect_over_inner(tx, rx, "tok", "dev 42", None)
+            .await
+            .expect("plain connect is unchanged");
     }
 
     #[tokio::test]

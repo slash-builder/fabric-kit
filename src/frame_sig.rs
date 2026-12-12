@@ -539,6 +539,7 @@ pub trait RosterSource: Send + Sync {
 pub struct ClientRoster {
     client: Arc<FabricClient>,
     authority_root: [u8; 32],
+    policy: crate::roster::EnrolmentPolicy,
 }
 
 impl ClientRoster {
@@ -546,6 +547,21 @@ impl ClientRoster {
         Self {
             client,
             authority_root,
+            policy: crate::roster::EnrolmentPolicy::ChainToRoot,
+        }
+    }
+
+    /// A source that serves only **root-direct** entries
+    /// ([`EnrolmentPolicy::RootDirect`](crate::roster::EnrolmentPolicy::RootDirect),
+    /// SR-2): an authenticator over it refuses a frame from a device that
+    /// another member approved, as [`AuthError::UnknownSender`]. For a
+    /// household session broker, whose callers must be able to complete a
+    /// `hearth-peer/1` handshake anyway.
+    pub fn root_direct(client: Arc<FabricClient>, authority_root: [u8; 32]) -> Self {
+        Self {
+            client,
+            authority_root,
+            policy: crate::roster::EnrolmentPolicy::RootDirect,
         }
     }
 }
@@ -559,7 +575,7 @@ impl RosterSource for ClientRoster {
         // Not `fetch_roster`: the authenticator applies the pins itself so it
         // can tell "refused by a pin" from "absent from the roster".
         self.client
-            .fetch_roster_unpinned(device_ids, &self.authority_root)
+            .fetch_roster_unpinned_with(device_ids, &self.authority_root, self.policy)
             .await
     }
 
