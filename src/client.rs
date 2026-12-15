@@ -1,4 +1,4 @@
-//! FabricClient — the SDK protocol core (QR-7).
+//! FabricClient — the SDK protocol core.
 //!
 //! Hides the wire protocol behind a clean client API: `connect()` performs the
 //! Version/Hello handshake; `publish()`/`subscribe()` are tag-correlated
@@ -6,7 +6,7 @@
 //! deliveries arrive on per-subscription streams. Consumers never see tags or
 //! envelopes. A heartbeat `TPing` fires every 30s.
 //!
-//! Reconnect-with-backoff is deliberately not in this slice (tracked on QR-7);
+//! Reconnect-with-backoff is deliberately not in this slice (not yet implemented);
 //! when the connection drops, pending requests fail with `NotConnected` and
 //! subscription streams end.
 
@@ -22,12 +22,12 @@ use crate::frame_sig::{AuthError, AuthenticatedDelivery, DeliveryOrigin, FrameAu
 use crate::pairing::DeviceKeypair;
 use crate::raw::{RawFrame, StrictOpenError, SESSION_TAG_MIN};
 use crate::transport::{self, TransportRx, TransportTx};
-// QR-220: the wire types come from message-kit now — this crate no longer
+// the wire types come from message-kit now — this crate no longer
 // generates its own copy of `quickring.v1`. `messages` is message-kit's
 // hand-curated façade over the generated payload types; it is aliased to
 // `v1` here so the ~95 `v1::TPublish`-style references below stay
 // untouched, keeping this a mechanical repoint with no semantic diff in
-// the protocol core. That façade path is also the one that survives QR-33.
+// the protocol core. That façade path is also the one that survives the planned package rename.
 use message_kit::messages as v1;
 use message_kit::{decode, encode, Body, Envelope, MAX_ENVELOPE_BYTES};
 
@@ -56,7 +56,7 @@ pub struct SessionInfo {
     /// max_envelope_size`) — `min(client offer, server limit)`.
     pub max_envelope_size: u32,
     /// The hub's own build/version string (`RVersion.server_version`,
-    /// additive field 4 — not yet ratified by messaging-architect, see
+    /// additive field 4 — not yet ratified by the maintainer, see
     /// `proto/VENDORED.md`'s 2026-08-20 deviation note). Empty on a hub
     /// that predates this field; treat empty as "unknown", not malformed.
     pub server_version: String,
@@ -352,7 +352,7 @@ impl Subscription {
 /// values, indistinguishable by type from live ones: to authenticate one, pass
 /// [`DeliveryOrigin::CatchUp`] to [`Subscription::open_authenticated`] (which
 /// refuses it as `NotLive`). Passing `Live` for a member of a page is a
-/// caller error that nothing in the types prevents (XREVIEW-6 N1; a distinct
+/// caller error that nothing in the types prevents (review round 6 N1; a distinct
 /// type is a breaking change to this struct and to `next_with_origin`, left
 /// for a decision).
 #[derive(Debug, Clone)]
@@ -429,7 +429,7 @@ impl RawFrameChannel {
 }
 
 // ---------------------------------------------------------------------------
-// Device pairing (QR-48-50) — TPair/RPair/DPairClaim/DPairResult.
+// Device pairing — TPair/RPair/DPairClaim/DPairResult.
 // ---------------------------------------------------------------------------
 
 /// Response to `TPair(INITIATE)`. Render `qr_payload` as a QR code (this
@@ -479,7 +479,7 @@ pub struct PairClaimSealing {
     /// (`crate::sealing::cross_sign_sealing_key`), 64 bytes.
     ///
     /// **Verified by [`FabricClient::pair_approve`] before it signs
-    /// anything** (QR-231). It used not to be — nothing in the pairing flow
+    /// anything**. It used not to be — nothing in the pairing flow
     /// verified the claim-time binding, and only a roster reader caught it
     /// later (`crate::roster`/`encryption.md` §5.4.5) — which meant the
     /// approver put its own signature on an attestation covering a sealing
@@ -623,7 +623,7 @@ pub enum PairOutcome {
 /// left this process — so it has to travel back to the caller some way, and
 /// this is that way: the device needs it persisted (same "caller's job"
 /// rule as everything else here) to unwrap content later sealed to it
-/// (§5.7-§5.8, QR-140/QR-141).
+/// (§5.7-§5.8).
 ///
 /// Does not derive `Debug`/`Clone`: [`crate::sealing::SealingKeypair`]
 /// deliberately implements neither (same as [`DeviceKeypair`]), so this
@@ -708,7 +708,7 @@ impl PairClaimWaiter {
     /// the session's own `expires_at_ms` from [`PairInitiated`] —
     /// protocol.md is explicit that a client may simply give up locally
     /// rather than wait for an active expiry signal (see
-    /// `hub/src/pairing.rs`'s docs for why no such signal exists on the
+    /// the hub's `pairing` module's docs for why no such signal exists on the
     /// wire).
     pub async fn wait(self, timeout: Duration) -> Result<PairClaimNotice, FabricError> {
         match tokio::time::timeout(timeout, self.rx).await {
@@ -755,7 +755,7 @@ pub struct PendingPairing {
     _core: Core,
     rx: oneshot::Receiver<Result<Body, FabricError>>,
     /// Liveness marker for the heartbeat task spawned in
-    /// `pair_claim_over` (QR-53). The heartbeat holds only a `Weak`
+    /// `pair_claim_over`. The heartbeat holds only a `Weak`
     /// clone of this and checks it each tick; once `PendingPairing`
     /// drops (outcome resolved, or the caller abandons the wait), the
     /// next tick's upgrade fails and the heartbeat stops — bounded to at
@@ -833,7 +833,7 @@ pub enum WireDirection {
     Inbound,
 }
 
-/// Metadata about one envelope crossing the wire (the QR-9 debug tap).
+/// Metadata about one envelope crossing the wire (the debug tap).
 /// Diagnostics only — type name, tag, timestamp; never payload bytes.
 #[derive(Debug, Clone)]
 pub struct WireEvent {
@@ -903,11 +903,11 @@ struct Shared {
     /// short-lived and a given connection only accumulates one entry per
     /// pairing attempt it makes — but not actively swept.
     pending_pair_events: Mutex<HashMap<String, ReplyTx>>,
-    /// Wire-tap (QR-9): sequence counter, handshake backlog, live broadcast.
+    /// Wire-tap: sequence counter, handshake backlog, live broadcast.
     wire_seq: AtomicU64,
     wire_backlog: Mutex<Vec<WireEvent>>,
     wire_tx: broadcast::Sender<WireEvent>,
-    /// QR-230: set exactly once, when `DSessionRevoked` arrives. Latching —
+    /// set exactly once, when `DSessionRevoked` arrives. Latching —
     /// never cleared — so a revocation cannot be raced away by a later
     /// frame, and every subsequent request on this connection fails closed.
     /// A `watch` rather than a bare flag so callers can *await* revocation
@@ -1007,7 +1007,7 @@ impl Core {
     }
 
     async fn request_tagged(&self, tag: u32, body: Body) -> Result<Body, FabricError> {
-        // QR-230: a revoked session is closed to *everything*, enforced here
+        // a revoked session is closed to *everything*, enforced here
         // — the single choke point every request on this connection passes
         // through — rather than at each caller, so no future method can
         // forget to check.
@@ -1109,7 +1109,7 @@ fn spawn_transport_tasks(tx_half: Box<dyn TransportTx>, rx_half: Box<dyn Transpo
                 }
             };
             // Enforces MAX_ENVELOPE_BYTES before parsing. This crate did
-            // not check the frame ceiling before QR-220 — message-kit's
+            // not check the frame ceiling before the move to message-kit — message-kit's
             // `decode` does, so an oversize inbound frame is now rejected
             // rather than parsed. No conforming peer can hit this: 1 MiB is
             // the protocol's hard limit, not a local policy.
@@ -1181,7 +1181,7 @@ pub struct FabricClient {
     /// every id in a verified roster it fetched, every device it approved, and
     /// whatever the application seeded ([`FabricClient::note_known_devices`]).
     /// `pair_approve` refuses to sign an attestation for any of them
-    /// (XREVIEW-7 R1): it is the approver's own view, which a hub that can
+    /// (review round 7 R1): it is the approver's own view, which a hub that can
     /// omit a device from one roster reply cannot rewrite.
     known_devices: Mutex<std::collections::HashSet<String>>,
     /// L1 receiver key pinning (`crate::pin_store`): every verified roster this
@@ -1222,7 +1222,7 @@ impl FabricClient {
     /// `DeviceKeypair` and knows its `account_id`, so this is the paired-device
     /// entry point — interim-token / unpaired devices keep using
     /// [`Self::connect`] unchanged. If the hub issues **no** `hello_challenge`
-    /// the call fails with [`FabricError::HelloChallengeMissing`] (XREVIEW-8
+    /// the call fails with [`FabricError::HelloChallengeMissing`] (review round 8
     /// C3): a caller that asked to sign must not be silently authenticated by
     /// its bearer token alone, because it could not tell. (This used to fall
     /// back to bearer-only. Every hub of this protocol issues a 32-byte
@@ -1330,9 +1330,9 @@ impl FabricClient {
 
         // Device proof-of-possession: sign (challenge ‖ account_id ‖ device_id)
         // with the device key, when both a signer and a challenge are present.
-        // No challenge → refuse (XREVIEW-8 C3): this client was asked to sign,
+        // No challenge → refuse (review round 8 C3): this client was asked to sign,
         // and a silent bearer-only fallback is a downgrade it cannot observe.
-        // XREVIEW-7 R4: a challenge is exactly 32 bytes (what the hub issues).
+        // review round 7 R4: a challenge is exactly 32 bytes (what the hub issues).
         // The signed material is `challenge ‖ account ‖ device` with no
         // context string and no length prefix, so a hub that picked a longer
         // or shorter "challenge" would choose how that message divides into
@@ -1451,7 +1451,7 @@ impl FabricClient {
     /// A client always pins what it verifies ([`fetch_roster`](Self::fetch_roster),
     /// [`seal_to_devices`](Self::seal_to_devices), [`pair_approve`](Self::pair_approve));
     /// the default book just forgets everything when the process exits, which
-    /// restores the XREVIEW-7 R1 hole after every restart. Share the same
+    /// restores the review round 7 R1 hole after every restart. Share the same
     /// `Arc` with the [`FrameAuthenticator`] (a
     /// [`ClientRoster`](crate::ClientRoster) already does). Refuses a book for
     /// another account.
@@ -1483,7 +1483,7 @@ impl FabricClient {
     }
 
     /// The revocation this connection has received, if the hub has pushed
-    /// `DSessionRevoked` (QR-230). `None` means no revocation has been
+    /// `DSessionRevoked`. `None` means no revocation has been
     /// *observed* — which is not the same as "this session is definitely
     /// still valid", since a revocation the hub has not (or cannot) deliver
     /// is unobservable by construction. Treat `Some` as authoritative and
@@ -1509,7 +1509,7 @@ impl FabricClient {
 
     /// A diagnostics stream of every envelope in and out (type, tag, time —
     /// never payloads). Replays the connection's earliest events first, so a
-    /// tap attached after `connect()` still sees the handshake (QR-9).
+    /// tap attached after `connect()` still sees the handshake.
     pub fn wire_events(&self) -> WireTap {
         // Subscribe BEFORE snapshotting the backlog so nothing is missed;
         // seq-based dedupe drops the overlap.
@@ -1532,7 +1532,7 @@ impl FabricClient {
     }
 
     /// Publish opaque payload bytes to a topic. Retained on the hub's 7-day
-    /// catch-up store like any other publish — see [`publish_no_retain`]
+    /// catch-up store like any other publish — see `publish_no_retain`
     /// (Self::publish_no_retain) for traffic that must NOT be.
     ///
     /// Sends `RETENTION_CLASS_UNKNOWN` (0), which the schema defines as
@@ -1549,16 +1549,15 @@ impl FabricClient {
     }
 
     /// `publish`, but with
-    /// `TPublish.retention_class = RETENTION_CLASS_EPHEMERAL` (QR-210,
-    /// field 5):
+    /// `TPublish.retention_class = RETENTION_CLASS_EPHEMERAL` (field 5):
     /// the hub still delivers this LIVE to current subscribers exactly as
     /// normal, but MUST NOT write it to the 7-day catch-up store — see
     /// `message-kit`'s `quickring.proto` doc on that field for the full
     /// contract.
     ///
     /// **This is a hard security gate, not a convenience**
-    /// (security-engineer's QR-206 ruling): any "signal"-typed publish
-    /// (WebRTC SDP offers/answers/ICE candidates — `slash-builder/gateway`'s
+    /// (a security-review ruling): any "signal"-typed publish
+    /// (WebRTC SDP offers/answers/ICE candidates — the gateway's
     /// stream-relay is the motivating caller) MUST use this method, never
     /// [`publish`](Self::publish). SDP embeds LAN topology (host ICE
     /// candidates, Docker bridge subnets) and the public IP of both peers;
@@ -1566,9 +1565,7 @@ impl FabricClient {
     /// household network shape that a signaling frame has zero catch-up
     /// value for the instant its negotiation window closes.
     ///
-    /// Needs `message-kit`'s `no_retain` field (QR-210, currently
-    /// git-pinned — see this crate's `Cargo.toml`, not yet on the
-    /// `lockamy` registry). An old hub that predates this field ignores it
+    /// Needs the retention-class field of `message-kit`'s `TPublish`. An old hub that predates this field ignores it
     /// and retains regardless — a caller that needs the guarantee enforced
     /// must confirm the hub's negotiated protocol version, exactly as with
     /// any additive field; this SDK cannot itself detect a silently
@@ -1630,14 +1627,13 @@ impl FabricClient {
     ///
     /// * `topic` - Any topic valid under the hub's own grammar
     ///   (`account/<id>/{broadcast,feed,device/<dev>}`, `dm/<a>/<b>` —
-    ///   `hub/src/topic.rs`, `protocol.md`). E1 sealing is a payload-layer
+    ///   the hub's `topic` module, `protocol.md`). E1 sealing is a payload-layer
     ///   property, orthogonal to topic (`encryption.md` §6.4 "Zero envelope
     ///   change", §6.5): there is no separate "sealed topic" namespace, and
     ///   this SDK does not invent one. The hub is the sole topic validator —
     ///   an invalid or unauthorized topic surfaces as its own
     ///   `TOPIC_INVALID`/`TOPIC_UNAUTHORIZED` error, same as [`publish`](Self::publish).
-    ///   (messaging-architect ruling 2026-08-19,
-    ///   `dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`: a
+    ///   (the maintainer ruling 2026-08-19: a
     ///   prior `qr.view/*` client-side allow-list here was a namespace
     ///   conflation — `qr.view/*` is a gateway op-set `payload_type` family
     ///   (§5.6/§8), never a hub topic — and mislabelled as "P22", which is
@@ -1714,14 +1710,13 @@ impl FabricClient {
     ///
     /// * `topic` - Any topic valid under the hub's own grammar
     ///   (`account/<id>/{broadcast,feed,device/<dev>}`, `dm/<a>/<b>` —
-    ///   `hub/src/topic.rs`, `protocol.md`). E1 sealing is a payload-layer
+    ///   the hub's `topic` module, `protocol.md`). E1 sealing is a payload-layer
     ///   property, orthogonal to topic (`encryption.md` §6.4 "Zero envelope
     ///   change", §6.5): there is no separate "sealed topic" namespace, and
     ///   this SDK does not invent one. The hub is the sole topic validator —
     ///   an invalid or unauthorized topic surfaces as its own
     ///   `TOPIC_INVALID`/`TOPIC_UNAUTHORIZED` error, same as [`publish`](Self::publish).
-    ///   (messaging-architect ruling 2026-08-19,
-    ///   `dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`: a
+    ///   (the maintainer ruling 2026-08-19: a
     ///   prior `qr.view/*` client-side allow-list here was a namespace
     ///   conflation — `qr.view/*` is a gateway op-set `payload_type` family
     ///   (§5.6/§8), never a hub topic — and mislabelled as "P22", which is
@@ -1969,7 +1964,7 @@ impl FabricClient {
             .core
             .request_tagged(
                 tag,
-                // QR-134: a subscription is ALWAYS forward-only. `since_ms`
+                // a subscription is ALWAYS forward-only. `since_ms`
                 // (field 2) is `reserved` in the canonical schema — catch-up
                 // across a gap is `TCatchUp`'s job and `TCatchUp`'s alone,
                 // one catch-up path rather than two. This crate's stale
@@ -2012,7 +2007,7 @@ impl FabricClient {
         }
     }
 
-    /// Fetch and verify roster entries — D3, `quickring.me:
+    /// Fetch and verify roster entries — D3, `hearth:
     /// docs/protocol.md` "Roster read" / `docs/encryption.md` §5.4. This
     /// is the **only** way this SDK exposes a peer's public keys, and
     /// deliberately so: there is no "get the roster I already fetched"
@@ -2048,7 +2043,7 @@ impl FabricClient {
     /// agrees with the pins. If the pin store cannot be read or written the
     /// call fails with [`FabricError::PinStore`].
     ///
-    /// **v1-attested entries are dropped from the result** (XREVIEW-8 V2): a v1
+    /// **v1-attested entries are dropped from the result** (review round 8 V2): a v1
     /// attestation does not bind the device id, v1 pairing is off, and such a
     /// device is neither a sender, a wrap target nor a content-key grantor.
     ///
@@ -2057,7 +2052,7 @@ impl FabricClient {
     /// them is absent from the result, not present-with-a-warning. A
     /// mismatched, unverifiable authority root is a harder failure and
     /// surfaces as `Err` rather than an empty result — see
-    /// [`crate::roster::verify_roster`]'s docs.
+    /// `crate::roster::verify_roster`'s docs.
     pub async fn fetch_roster(
         &self,
         device_ids: &[String],
@@ -2074,7 +2069,7 @@ impl FabricClient {
             .filter_roster(std::mem::take(&mut verified.entries))?;
         verified.entries = filtered.entries;
         // v1-attested entries are neither wrap targets nor frame senders, and
-        // (XREVIEW-8 V2) not grantors either; v1 pairing is off. Drop them here
+        // (review round 8 V2) not grantors either; v1 pairing is off. Drop them here
         // so nothing downstream can mistake one for a verified device. They are
         // still *known* (`note_known_devices` ran on the unfiltered roster), so
         // the approver will not reuse their ids.
@@ -2153,7 +2148,7 @@ impl FabricClient {
         };
         // Known devices are learned from the chain-policy result even when the
         // caller asked for root-direct: a peer-approved device still exists, and
-        // `pair_approve` must never hand its id to a new device (XREVIEW-7 R1).
+        // `pair_approve` must never hand its id to a new device (review round 7 R1).
         let all = crate::roster::verify_roster(
             &reply,
             known_authority_root_pubkey,
@@ -2185,7 +2180,7 @@ impl FabricClient {
         }
     }
 
-    /// XREVIEW-7 R1. The hub mints the new device's id at CLAIM and relays it,
+    /// review round 7 R1. The hub mints the new device's id at CLAIM and relays it,
     /// and a v2 attestation binds that id to the claimant's keys. An id the
     /// hub reuses from an existing device would let it later serve only the
     /// new, attacker-held entry for that device, with one copy so no
@@ -2277,7 +2272,7 @@ impl FabricClient {
     /// sealing public key, is bound to this session's `account_id` through
     /// the HPKE `aad`, and is bound to `(key_id, epoch)` through the HPKE
     /// `info`. A recipient checks all of that via
-    /// [`Self::unwrap_content_key`]. (Before QR-228 this method emitted a
+    /// [`Self::unwrap_content_key`]. (Before the sealing-binding change this method emitted a
     /// bare `enc ‖ ct` blob with none of those properties, which meant
     /// anyone who could read the roster — public information — could seal a
     /// content key of their choosing onto any device. There is no
@@ -2300,7 +2295,7 @@ impl FabricClient {
     /// * `roster` — entries from a [`Self::fetch_roster`] call made
     ///   immediately before this one (§5.4.4 fetch-before-wrap).
     ///
-    /// # Pins (XREVIEW-8 Q1)
+    /// # Pins (review round 8 Q1)
     ///
     /// `roster` must have come from [`fetch_roster`](Self::fetch_roster) **on
     /// this client** (that is where pins are recorded and what §5.4.4 already
@@ -2342,7 +2337,7 @@ impl FabricClient {
         // sealing key would be a confidentiality break, worse than a forged
         // frame, so a disagreeing target is dropped, not wrapped.
         //
-        // The list is refused if it repeats a device id (XREVIEW-8 P1): with two
+        // The list is refused if it repeats a device id (review round 8 P1): with two
         // entries for one id the filter would have to choose, and `[attacker,
         // genuine]` once kept both. And an entry is kept only if **its own**
         // keys are the ones that agreed, not merely because its id did.
@@ -2355,7 +2350,7 @@ impl FabricClient {
                 )));
             }
         }
-        // Only CHECK the pins here, never record them (XREVIEW-8 Q1): a pin is
+        // Only CHECK the pins here, never record them (review round 8 Q1): a pin is
         // permanent and these entries were not verified by this client. Pins
         // are recorded by `fetch_roster`, so an id with no pin means the
         // roster was not fetched through this client's book.
@@ -2734,11 +2729,11 @@ impl FabricClient {
     /// claimed X25519 sealing key. A claim with **no sealing key** (the
     /// retired v1 format: a bare-key signature, no context string, no device
     /// id) is refused with [`FabricError::PairingFormatRetired`] before
-    /// anything is signed or sent (S1 ruling 10, 2026-11-26; XREVIEW-6 F1/F2
+    /// anything is signed or sent (S1 ruling 10, 2026-11-26; review round 6 F1/F2
     /// are where the v1 path's holes came from). A hub that strips the sealing
     /// key from `DPairClaim` therefore gets a refusal, never a v1 signature.
     ///
-    /// **Refused before anything is signed** (XREVIEW-6 F1, XREVIEW-7 R1): a
+    /// **Refused before anything is signed** (review round 6 F1, review round 7 R1): a
     /// `new_device_pubkey` that is not 32 bytes, and a `new_device_id` that
     /// is not a canonical UUIDv4 or that is already in use (see
     /// [`note_known_devices`](Self::note_known_devices); the roster is asked,
@@ -2755,7 +2750,7 @@ impl FabricClient {
             return Err(FabricError::PairingFormatRetired);
         };
 
-        // XREVIEW-8 P3. The approver is the role the R1 omission attack targets,
+        // review round 8 P3. The approver is the role the R1 omission attack targets,
         // and an in-memory pin book is empty again after a restart. Refuse to
         // sign on one unless the caller opted in by name
         // (`PinBook::in_memory_unsafe_for_approvals`).
@@ -2765,7 +2760,7 @@ impl FabricClient {
             ));
         }
 
-        // QR-231. Before signing anything, establish that the sealing key
+        // Before signing anything, establish that the sealing key
         // travelling with this claim is actually vouched for by the
         // claiming device's own identity key. Approving is the moment this
         // device puts its signature on an attestation that becomes a
@@ -2778,7 +2773,7 @@ impl FabricClient {
         // here, not passed through for a roster reader to reject later.
         notice.verify_sealing_binding()?;
 
-        // XREVIEW-6 F1. A device identity key is 32 bytes; anything else is
+        // review round 6 F1. A device identity key is 32 bytes; anything else is
         // refused before anything is signed or sent.
         if notice.new_device_pubkey.len() != 32 {
             return Err(FabricError::Protocol(format!(
@@ -2787,7 +2782,7 @@ impl FabricClient {
             )));
         }
 
-        // XREVIEW-7 R1: a v2 attestation binds `new_device_id`; make sure it is
+        // review round 7 R1: a v2 attestation binds `new_device_id`; make sure it is
         // not an existing device's.
         self.ensure_new_device_id_is_unused(&notice.new_device_id)
             .await?;
@@ -2980,8 +2975,7 @@ impl FabricClient {
                 // reaches connect_over_inner (it's pre-Hello). Without this,
                 // a claimed pairing session sits idle waiting on a human's
                 // approval — often well past the hub's idle-close — and gets
-                // killed before wait_for_result ever sees an outcome
-                // (QR-53). Stops when the connection dies (request fails,
+                // killed before wait_for_result ever sees an outcome. Stops when the connection dies (request fails,
                 // matching connect_over) or when PendingPairing drops
                 // (heartbeat_alive upgrade fails).
                 let heartbeat = core.clone();
@@ -3083,7 +3077,7 @@ async fn dispatch(env: Envelope, shared: &Arc<Shared>) {
         }
         // v0 does not surface presence pushes.
         Some(Body::DPresence(_)) => {}
-        // QR-230: the hub is telling us this device's credentials are dead.
+        // the hub is telling us this device's credentials are dead.
         // Previously this fell through to the generic tagged-reply arm
         // below, matched no pending tag (it is an untagged push), and was
         // dropped with a `debug!` — so a revoked client carried on
@@ -3148,7 +3142,7 @@ async fn dispatch(env: Envelope, shared: &Arc<Shared>) {
             shared.subs.lock().expect("subs lock").clear();
             shared.close_raw();
         }
-        // QR-48-50: route by pair_session_id to whichever
+        // route by pair_session_id to whichever
         // PairClaimWaiter/PendingPairing registered for it (see
         // `pending_pair_events`'s docs) — the counterpart to DDeliver's
         // routing by subscription_id above.
@@ -3287,7 +3281,7 @@ async fn dispatch(env: Envelope, shared: &Arc<Shared>) {
     }
 }
 
-/// The wire type name of an envelope body (for the QR-9 tap).
+/// The wire type name of an envelope body (for the tap).
 fn body_kind(body: &Option<Body>) -> &'static str {
     use Body;
     match body {
@@ -3599,7 +3593,7 @@ mod tests {
             .expect("client signed the right bytes with its device key");
     }
 
-    /// XREVIEW-7 R4. The signed Hello message is `challenge ‖ account ‖ device`
+    /// review round 7 R4. The signed Hello message is `challenge ‖ account ‖ device`
     /// with no length prefixes and no context, so a client that is about to
     /// sign refuses a challenge that is not the 32 bytes a hub issues, before
     /// anything is signed or sent. (The hub needs no matching check: it signs
@@ -3636,7 +3630,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_signed_refuses_when_the_hub_sends_no_challenge() {
-        // XREVIEW-8 C3. A hub that issues an EMPTY challenge used to make a
+        // review round 8 C3. A hub that issues an EMPTY challenge used to make a
         // signing client silently fall back to bearer-only: the caller could not
         // tell it had not been signed. It now fails with a typed error and never
         // sends THello.
@@ -3702,8 +3696,8 @@ mod tests {
         }
         // The ids real households use pass: a hub-minted UUID and short account ids.
         for id in [
-            "benix-lab",
-            "dj-home",
+            "lab-1",
+            "home-1",
             "c348cd37-9fc7-4185-8b2f-07617a818531",
             "A1-b2",
         ] {
@@ -3797,7 +3791,7 @@ mod tests {
         assert!(seen.contains(&(WireDirection::Outbound, "TPublish"))); // live
     }
 
-    // ---- pair_claim_over heartbeat (QR-53 regression) ----------------------
+    // ---- pair_claim_over heartbeat (regression) ----------------------
 
     /// Scripted hub for the pairing-claim path: answers `TVersion` and
     /// `TPair(CLAIM)`, reports every `TPing` it receives on `ping_tx` (and
@@ -4039,7 +4033,7 @@ mod tests {
         );
     }
 
-    // ---- QR-231: the claim-time sealing binding ------------------------
+    // ---- the claim-time sealing binding ------------------------
 
     /// A claim exactly as an honest device produces it: the claimant mints
     /// its own sealing key and cross-signs it with its own identity key.
@@ -4072,7 +4066,7 @@ mod tests {
             .expect("an honestly cross-signed claim must verify");
     }
 
-    /// The attack QR-231 is about: a relaying hub swaps in **its own**
+    /// The attack this guards against: a relaying hub swaps in **its own**
     /// X25519 sealing key so that content later sealed to this device is
     /// readable by the hub. It cannot forge `binding_sig` (that needs the
     /// claimant's identity private key), so the substitution is detectable
@@ -4239,7 +4233,7 @@ mod tests {
         assert_eq!(delivery.sender_device_id, "dev-peer");
     }
 
-    // ---- QR-230: DSessionRevoked ---------------------------------------
+    // ---- DSessionRevoked ---------------------------------------
 
     /// A hub that handshakes and subscribes normally, but answers a publish
     /// to `"revoke-me"` by pushing an **untagged** `DSessionRevoked` and
@@ -4336,7 +4330,7 @@ mod tests {
             .expect("connect")
     }
 
-    /// The core QR-230 regression. Before the fix, `DSessionRevoked` matched
+    /// The core regression. Before the fix, `DSessionRevoked` matched
     /// no pending tag, was logged at `debug!` and dropped, and the client
     /// carried on as if nothing had happened — the in-flight publish sat
     /// until the 10s timeout and reported a misleading `Timeout`, and every
@@ -4851,14 +4845,14 @@ mod tests {
             sender_account_id: "acct".into(),
             server_time_ms: 1,
             payload: b"gimme".to_vec(),
-            payload_type: Some("benixos.strip-board/1".into()),
+            payload_type: Some("example.strip-board/1".into()),
         };
         let passed = sub.decrypt_if_sealed(plain.clone(), &key).unwrap();
         assert_eq!(passed.payload, b"gimme", "decrypt_if_sealed is unchanged");
         assert!(matches!(
             sub.open_strict(plain.clone(), &key),
             Err(StrictOpenError::NotSealed { outer_payload_type: Some(t) })
-                if t == "benixos.strip-board/1"
+                if t == "example.strip-board/1"
         ));
         let mut no_type = plain;
         no_type.payload_type = None;
@@ -4870,12 +4864,12 @@ mod tests {
         ));
 
         // 2. A sealed, typed frame opens, with the INNER type.
-        let good = sealed_delivery(&key, topic, "dev-a", Some("benixos.strip-board/1"), b"hi");
+        let good = sealed_delivery(&key, topic, "dev-a", Some("example.strip-board/1"), b"hi");
         let opened = sub.open_strict(good.clone(), &key).unwrap();
         assert_eq!(opened.payload, b"hi");
         assert_eq!(
             opened.payload_type.as_deref(),
-            Some("benixos.strip-board/1")
+            Some("example.strip-board/1")
         );
         assert_eq!(opened.sender_device_id, "dev-a");
 
@@ -4920,7 +4914,7 @@ mod tests {
             topic,
             &key,
             [9; 16],
-            "benixos.strip-board/1",
+            "example.strip-board/1",
             b"typed",
         )
         .await
@@ -4929,7 +4923,7 @@ mod tests {
             .await
             .unwrap();
         // The retained variant stays retained (unchanged behaviour).
-        c.publish_encrypted_typed(topic, &key, [9; 16], "benixos.strip-board/1", b"kept")
+        c.publish_encrypted_typed(topic, &key, [9; 16], "example.strip-board/1", b"kept")
             .await
             .unwrap();
 
@@ -4961,7 +4955,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.plaintext, b"typed");
-        assert_eq!(d.payload_type.as_deref(), Some("benixos.strip-board/1"));
+        assert_eq!(d.payload_type.as_deref(), Some("example.strip-board/1"));
         let u = crate::payload::decode_frame_with_payload_type(
             &pubs[1].payload,
             &key,

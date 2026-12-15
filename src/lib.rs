@@ -3,11 +3,10 @@
 //! Brand-neutral Quickring SDK — the client-side library every
 //! Quickring-aware application uses to participate in the fabric.
 //!
-//! Brand-neutrality is load-bearing: anything Lockamy/Thunderhead-specific
-//! (Sonic Signature, Conductor patterns, capability-gate runtime) lives
-//! in Score Kit, not here.
+//! Brand-neutrality is load-bearing: anything product-specific
+//! lives in a separate, product-specific kit, not here.
 //!
-//! See `AGENT.md` and `softsurve/sol/weekly/2026-05-kit-model-lock.md`.
+//! See `docs/adr/` for the design decisions.
 
 pub mod attestation;
 pub mod capability;
@@ -30,8 +29,6 @@ pub mod scene;
 pub mod sealing;
 pub mod topic;
 pub mod transport;
-#[cfg(feature = "webrtc")]
-pub mod webrtc;
 
 pub use client::{
     claim_fingerprint, hello_id_ok, CatchUp, ClaimAcknowledged, Delivery, DevicePresenceInfo,
@@ -41,8 +38,7 @@ pub use client::{
     PROTOCOL_VERSION,
 };
 // E0/E1 content-key delegation — `ContentKeyGrant` (§5.7, §5.8) and the
-// byte-exact wrapping around `sealing::wrap_key`/`unwrap_key`. As of
-// QR-228 this is E0's **live** path: `FabricClient::seal_to_devices` and
+// byte-exact wrapping around `sealing::wrap_key`/`unwrap_key`. Now this is E0's **live** path: `FabricClient::seal_to_devices` and
 // `FabricClient::unwrap_content_key` are thin wrappers over
 // `seal_content_key_to_roster` and `verify_content_key_grant`. The former
 // `seal` module — which emitted an unsigned, unbound `enc ‖ ct` blob — has
@@ -69,7 +65,7 @@ pub use key_admission::{
     KeyRequestArgs, KeyRequestSent, ParsedKeyGrantReply,
 };
 // `household` is the R8/R9 authority-root-rotation primitive
-// (`dlockamy/vault: wiki/decisions/household-roles-and-creation.md`).
+// (see the module's docs).
 // Not yet called from `client.rs`'s wire path — there is no wire change;
 // the handoff rides the existing targeted-device-topic publish/subscribe
 // (see the module's docs) — re-exported at the crate root the moment a
@@ -92,8 +88,7 @@ pub use frame_sig::{
     encode_signed_frame, AuthConfig, AuthError, AuthenticatedDelivery, ClientRoster,
     DeliveryOrigin, FrameAuthenticator, FrameSigner, RosterSource,
 };
-// D3 (`dlockamy/vault: wiki/decisions/d3-roster-read-wire-path.md`) — the
-// TRoster/RRoster client verifier. Live and callable
+// The TRoster/RRoster client verifier. Live and callable
 // (`FabricClient::fetch_roster`), but nothing in this crate's own code
 // calls it yet: content-key delegation (`content_key.rs`, §5.6-§5.8) and
 // payload encryption (`payload.rs`, §6) — the actual consumers of a
@@ -112,7 +107,7 @@ pub use sealing::{encrypt_with_nonce, SealedContent, SealingKeypair, SymmetricKe
 // `sealing`'s primitives, wired into `client.rs`'s `publish_encrypted`/
 // `decrypt_if_sealed`. `encode_frame_with_payload_type`/
 // `decode_frame_with_payload_type`/`DecodedPayload` are the §6.5 inner
-// `payload_type` marker (messaging-architect ruling, Q3/D4).
+// `payload_type` marker (the maintainer ruling, Q3/D4).
 pub use payload::{
     decode_frame, decode_frame_with_payload_type, encode_frame, encode_frame_with_payload_type,
     DecodedPayload,

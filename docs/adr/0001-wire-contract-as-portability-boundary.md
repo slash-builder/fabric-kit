@@ -1,8 +1,8 @@
 # ADR-0001: The wire contract — not the SDK — is Quickring's portability boundary
 
-**Status:** Accepted. **§1 amended 2026-08-29 by ADR-0007 (QR-220).**
+**Status:** Accepted. **§1 amended 2026-08-29 by ADR-0007.**
 **Date:** 2026-06-05
-**Deciders:** Douglas Lockamy (Lockamy Studios); Messaging Architect; DeviceNix / message-kit owners (compat sign-off)
+**Deciders:** SlashBuilder maintainers
 
 > **Amendment (ADR-0007, 2026-08-29).** This ADR's thesis — *the wire contract,
 > not the SDK, is the portability boundary* — stands unchanged, and so do §2,
@@ -18,15 +18,14 @@
 > `message-kit` ships the wire layer and the `AF_UNIX` local-bus runtime in one
 > crate, so `tokio-seqpacket` is now in this crate's tree, unused. ADR-0007
 > records the mitigation that owes — a default-off feature split in message-kit
-> — and the messaging architect owns it.
+> — and the message-kit maintainers own it.
 
 ## Context
 
 Fabric Kit is the brand-neutral Quickring SDK — a Rust core with bindings
 (`flutter_rust_bridge` for Dart, `uniffi` for Swift/Kotlin, `cbindgen` for a C
 ABI). The original plan had Fabric Kit **depend on the `message-kit` crate** for
-the envelope and remote-transport plumbing (see `AGENT.md` "Dependencies", and
-QR-29). `message-kit` is a DeviceNix base component: it owns the message
+the envelope and remote-transport plumbing (see the README's "Dependencies"). `message-kit` is a DeviceNix base component: it owns the message
 protocol, the local bus, and the `AF_UNIX` router on a DeviceNix box.
 
 Quickring's product goal is to be reachable from **as many platforms as
@@ -94,7 +93,7 @@ of the `message-kit` crate.
 | Coupling | None on message-kit |
 
 **Pros:** maximum self-governance and independence.
-**Cons:** loses the zero-reframe end-to-end story (QR-13 / QR-28 explicitly
+**Cons:** loses the zero-reframe end-to-end story (explicitly
 prize "same wire contract, different transport"); adds and maintains a
 translation layer.
 
@@ -116,7 +115,7 @@ clients are impossible. Rejected against the portability goal.
 A and C both preserve cohesion; only A preserves portability, because A's
 coupling is to a *format* (universally implementable) while C's is to a *crate*
 (Rust-only, DeviceNix-bound). B buys full independence at the price of the
-end-to-end elegance the locked design (QR-13, QR-28) deliberately keeps. A is
+end-to-end elegance the locked design deliberately keeps. A is
 the only option that holds cohesion and portability at once; its cost — a
 governance contract on the shared wire — is a process problem, not an
 architectural one.
@@ -132,7 +131,7 @@ architectural one.
 **Harder / new work**
 - Need a published, versioned envelope proto artifact independent of the
   `message-kit` crate, plus a compatibility contract with DeviceNix.
-- A translation/optimization path for the DeviceNix local-daemon transport must
+- A translation/optimization path for a local-daemon transport must
   be kept behind the same client API.
 
 **To revisit**
@@ -141,7 +140,7 @@ architectural one.
 - A **JSON wire representation** for constrained platforms (BrightScript has no
   native protobuf). **Decided 2026-06-05: yes** — a JSON profile is part of the
   standard (protobuf stays the source of truth; JSON is a profile of it).
-  Tracked as **QR-31**.
+  Tracked as a separate item.
 
 ## Action Items
 
@@ -149,22 +148,20 @@ architectural one.
 2. [ ] Add the shared envelope `.proto` to Fabric Kit as a tracked stub until
        message-kit publishes the canonical artifact; wire fabric messages to
        ride in its payload (+ round-trip test).
-3. [ ] Reframe `AGENT.md`: wire-spec dependency, WebSocket-primary transport,
+3. [ ] Reframe the README: wire-spec dependency, WebSocket-primary transport,
        identity types not the server crate, portability-boundary note.
 4. [~] **Home decided 2026-06-05:** the normative spec + `.proto` live in
-       `quickring/quickring.me` (alongside `docs/protocol.md`); fabric-kit
+       https://github.com/slash-builder/hearth (alongside `docs/protocol.md`); fabric-kit
        vendors a pinned copy. Still open: base-layer governance / DeviceNix
        compatibility contract (tied to the open-standard framing — ADR-0002).
 5. [x] **Decided 2026-06-05: yes** — a JSON wire profile is part of the
        standard, for platforms without native protobuf (Roku-class). Protobuf
-       remains canonical; JSON is a profile of it. Tracked as QR-31.
-6. [ ] Reflect the seam decision on QR-13 and QR-29; defer QR-2's Dart binding
+       remains canonical; JSON is a profile of it. Tracked as a separate item.
+6. [ ] Reflect the seam decision in the dependent projects; defer the Dart binding
        to `flutter_rust_bridge`.
 
 ## References
 
-- `AGENT.md` — Fabric Kit design notes
-- QR-13 (Current = message-kit remote-transport provider), QR-28 (mesh-VPN:
-  "same wire contract, different transport"), QR-29 (Fabric Kit), DEV-1
-  (Messaging Kit), LS-20 (Identity Kit)
-- Quickring protocol spec: `quickring/quickring.me/docs/protocol.md`
+- Related work: the Current daemon as a message-kit remote-transport provider; a mesh-VPN
+  transport ("same wire contract, different transport"); Fabric Kit; Messaging Kit; Identity Kit
+- Quickring protocol spec: `docs/protocol.md` in https://github.com/slash-builder/hearth

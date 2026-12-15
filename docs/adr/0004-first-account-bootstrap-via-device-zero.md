@@ -2,7 +2,7 @@
 
 **Status:** Accepted (Quickring, 2026-06-15)
 **Date:** 2026-06-15
-**Deciders:** Douglas Lockamy (Lockamy Studios)
+**Deciders:** SlashBuilder maintainers
 **Builds on:** ADR-0002 (Quickring is a single, self-contained open standard);
 the protocol's device-pairing model (`docs/protocol.md` §"Device pairing")
 
@@ -121,16 +121,16 @@ it revocable.
 
 1. [x] Courier `/welcome` onboarding implements the two branches (pair existing
        account vs. create account) and the keep/remove recovery-key decision
-       with the lockout warning (UI-only; QR-11).
+       with the lockout warning (UI-only).
 2. [x] Record the resolution in the screen inventory (screens.md §2, §5a) and
        mark first-account bootstrap out of scope in protocol.md §"Device pairing".
 3. [x] Build device-0 provisioning at signup (web + in-app API) and the
-       device-0 `APPROVE`-signing path (QR-11 backend). **Done 2026-08-03,
-       shipped to production.** `quickring/hub` implements the pairing state
+       device-0 `APPROVE`-signing path (backend). **Done 2026-08-03,
+       shipped to production.** the hub implements the pairing state
        machine (`src/pairing.rs`: `TPair`/`RPair`/`DPairClaim`/`DPairResult`,
        Ed25519 signature verification) plus `POST /admin/device0`
        (`src/admin.rs`, gated by `QR_ADMIN_TOKEN`) to seed a device's public
-       key and mint it a bearer token; `quickring/api` implements
+       key and mint it a bearer token; the account API implements
        idempotent per-account provisioning (`src/device0.rs`) and
        `POST /me/bootstrap-device`, which initiates a real pairing session
        against device 0 and auto-approves on claim via a background task.
@@ -153,7 +153,7 @@ it revocable.
        Detail: `quickring.md`'s 2026-08-03 entries, session closeout
        `sessions/2026-08-device0-courier-pairing-prod-deploy-and-ci-archaeology.md`.
 4. [ ] Design + threat-model the web re-auth → device-0 recovery flow.
-       Still open — QR-57/58/60 (web-portal device-0 endpoints, session
+       Still open — (web-portal device-0 endpoints, session
        auth, approval screen) cover this and have not been started.
 5. [ ] Fold device 0 into the E2E key-management design (`docs/encryption.md`).
        Still open, unchanged by the 2026-08-03 work above.
@@ -161,9 +161,9 @@ it revocable.
 ## References
 
 - ADR-0002: Quickring is a single, self-contained open standard
-- Quickring spec: `quickring/quickring.me/docs/protocol.md` §"Device pairing",
+- Quickring spec: `docs/protocol.md` in https://github.com/slash-builder/hearth §"Device pairing",
   §"Open questions"
-- Screen inventory: `quickring/quickring.me/docs/screens.md` §2 (Identity &
+- Screen inventory: `docs/screens.md` in https://github.com/slash-builder/hearth §2 (Identity &
   pairing), §5a (first-account bootstrap)
 - Courier UI: `quickring/courier/UI.md` ("First-account bootstrap"), `/welcome`
-- QR-11 (pairing flow / identity), QR-42 (Courier UI build-out)
+- Related work: the pairing flow and identity; the Courier UI build-out

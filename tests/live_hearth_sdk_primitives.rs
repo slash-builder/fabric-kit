@@ -1,5 +1,5 @@
-//! S1a (BenixOS network-transparent Venue plan): the fabric-kit primitives S0
-//! found missing, proven against a REAL `quickring/hub` over a real Redis.
+//! S1a (Hearth plan): the fabric-kit primitives S0
+//! found missing, proven against a REAL hub over a real Redis.
 //!
 //! 1. `publish_encrypted_typed_no_retain` / `publish_encrypted_no_retain`:
 //!    sealed AND `EPHEMERAL`, no hand-stamped sentinel.
@@ -35,8 +35,8 @@ use fabric_kit::{
 };
 use message_kit::{encode, messages as v1, Body, Envelope};
 
-/// The service type the BenixOS memo wants to carry (the INNER, sealed type).
-const STRIP_BOARD: &str = "benixos.strip-board/1";
+/// An example service type (the INNER, sealed type).
+const STRIP_BOARD: &str = "example.strip-board/1";
 /// The only `payload_type` the hub ever sees on a sealed frame (P22).
 const SENTINEL: &str = "qr.seal/box";
 
@@ -56,7 +56,7 @@ fn hub_hostport() -> String {
 }
 
 /// Whether the hub under test requires a signed Hello. Set `QR_REQUIRE_DEVICE_POP=1`
-/// in the test environment when the hub is started with it (XREVIEW-6 F6): the
+/// in the test environment when the hub is started with it (review round 6 F6): the
 /// bearer-only impostors below are then refused at Hello, which is layer A of
 /// the Hearth sender-authentication design doing its job, and the receiver-side
 /// assertions that need an admitted impostor are exercised by the run with the
@@ -98,7 +98,7 @@ fn skip_or_fail(note: String) {
 async fn stack_available() -> bool {
     // A TCP connect, not a Hello: the hub may be running with
     // `QR_REQUIRE_DEVICE_POP=1`, which refuses an unsigned probe session
-    // (XREVIEW-6 F6), and "something is listening" is all this needs to know.
+    // (review round 6 F6), and "something is listening" is all this needs to know.
     let hub = tokio::time::timeout(
         Duration::from_secs(2),
         tokio::net::TcpStream::connect(hub_hostport()),
@@ -167,7 +167,7 @@ async fn seed_device_zero_root(account: &str) -> DeviceKeypair {
     // The hub's admin and pairing paths bump the key-registration generation
     // in the same write as the key (`register_device_key_if_absent`). A
     // required-PoP hub looks both up at Hello, so seed both the same way
-    // (XREVIEW-6 F6).
+    // (review round 6 F6).
     let _: i64 = redis::cmd("INCR")
         .arg(format!("qr:devicegen:{account}:device-0"))
         .query_async(&mut conn)
@@ -245,7 +245,7 @@ async fn setup() -> World {
             .await
             .expect("device-0 connects")
             // `pair_approve` refuses the default in-memory pin book unless it is
-            // opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+            // opted in by name (review round 8 P3); this throwaway test accepts the hole.
             .with_pin_book(std::sync::Arc::new(
                 fabric_kit::PinBook::in_memory_unsafe_for_approvals("acct-dev"),
             ))
@@ -658,7 +658,7 @@ async fn raw_channel_round_trips_beside_sdk_traffic_with_the_tag_partition_in_fo
     // A raw TPublish on tag 7 and an SDK publish, in flight together.
     let raw_pub = framed(
         7,
-        t_publish(&topic_b, b"unsealed raw", "benixos.raw-probe/1"),
+        t_publish(&topic_b, b"unsealed raw", "example.raw-probe/1"),
     );
     let (_, sdk) = tokio::join!(
         async {
@@ -669,7 +669,7 @@ async fn raw_channel_round_trips_beside_sdk_traffic_with_the_tag_partition_in_fo
         w.a.client.publish_no_retain(
             &topic_b,
             b"sdk".to_vec(),
-            Some("benixos.sdk-probe/1".into())
+            Some("example.sdk-probe/1".into())
         )
     );
     let sdk = sdk.expect("SDK publish resolves on its own reply");
@@ -772,7 +772,7 @@ async fn a_message_kit_frame_rides_inside_the_seal_byte_for_byte_with_no_shared_
     // unknown trailing field so a re-encode would change it.
     let mut frame = framed(
         1,
-        t_publish("anything", b"inner request", "benixos.strip-board/1"),
+        t_publish("anything", b"inner request", "example.strip-board/1"),
     );
     frame.extend_from_slice(&[0x80, 0xFA, 0x01, 0x01]);
     let raw = RawFrame::parse(frame.clone()).expect("a valid envelope");

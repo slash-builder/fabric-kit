@@ -13,10 +13,10 @@
 //! [`encrypt`]/[`decrypt`] — remains primitives serving
 //! [`crate::content_key`] (`ContentKeyGrant`, §5.7-§5.8) and
 //! [`crate::payload`] (the `QRE1` ciphertext frame, §6.1-§6.3), both in
-//! `docs/encryption.md` (`quickring/quickring.me`). `SealedBlob` (§7.2) has
+//! `docs/encryption.md` (<https://github.com/slash-builder/hearth>). `SealedBlob` (§7.2) has
 //! no implementation yet.
 //!
-//! `quickring/hub`'s `pairing.rs` already reserves storage for the *result*
+//! the hub's pairing module already reserves storage for the *result*
 //! this module's [`cross_sign_sealing_key`] produces —
 //! `device_sealing_key_key` / `set_device_sealing_key` — declared and
 //! persistable, populated by nobody. This module is what will eventually
@@ -116,7 +116,7 @@ pub struct SealingKeypair(<SealingKem as KemTrait>::PrivateKey);
 impl SealingKeypair {
     /// Generate a fresh keypair from the OS CSPRNG.
     pub fn generate() -> Self {
-        let (private_key, _public_key) = SealingKem::gen_keypair(&mut rand::rngs::OsRng);
+        let (private_key, _public_key) = SealingKem::gen_keypair();
         Self(private_key)
     }
 
@@ -136,7 +136,7 @@ impl SealingKeypair {
     }
 
     /// The 32-byte public key — the value [`cross_sign_sealing_key`] signs,
-    /// and what gets registered as `hub/src/pairing.rs`'s
+    /// and what gets registered as the hub's `pairing` module's
     /// `device_sealing_key_key` once the integration design lands.
     pub fn public_key_bytes(&self) -> [u8; 32] {
         SealingKem::sk_to_pk(&self.0).to_bytes().into()
@@ -146,14 +146,13 @@ impl SealingKeypair {
 /// Sign `sealing_public_key` with a device's own Ed25519 identity key,
 /// binding it to that identity — `docs/encryption.md` §3.2's
 /// `qr-sealing-binding-v1` construction (Appendix A), **as corrected** by
-/// the 2026-08-18 security sign-off (`vault: wiki/decisions/
-/// 2026-08-18-security-signoff-e2e-round.md` §4): the signed material is
+/// the 2026-08-18 security sign-off (§4): the signed material is
 /// `identity_public_key ‖ sealing_public_key ‖ created_at_ms`, and
 /// deliberately does **not** include `device_id`.
 ///
 /// `device_id` was removed, not merely renamed: the claiming device does
 /// not have one at `TPair(CLAIM)` time (the hub mints it in response to
-/// this very message — see `hub/src/pairing.rs`'s `SealingClaim::from_wire`
+/// this very message — see the hub's `pairing` module's `SealingClaim::from_wire`
 /// docs), so a binding that covered it could never be produced at keygen.
 /// The only property this self-binding needs to provide is *co-possession*
 /// — proof that one principal holds both keys — which is a statement about
@@ -288,7 +287,7 @@ pub fn encrypt(
 ///
 /// [`encrypt`] is the right choice for almost every caller — prefer it.
 /// This variant exists for wire formats whose AAD construction is defined
-/// to include the nonce value itself (`quickring.me: docs/encryption.md`
+/// to include the nonce value itself (`hearth: docs/encryption.md`
 /// §6.3's `QRE1` frame: `AAD = header_bytes[0..52] ‖ …`, and the header
 /// contains the nonce at bytes 28..52). That ordering means the nonce must
 /// be chosen — and the header built — *before* the AAD can be assembled,
@@ -380,13 +379,12 @@ pub fn wrap_key(
             FabricError::Protocol(format!("invalid recipient sealing public key: {e}"))
         })?;
 
-    let (encapped_key, ciphertext) = single_shot_seal::<SealingAead, SealingKdf, SealingKem, _>(
+    let (encapped_key, ciphertext) = single_shot_seal::<SealingAead, SealingKdf, SealingKem>(
         &OpModeS::Base,
         &recipient_public_key,
         info,
         &key_to_protect.0,
         aad,
-        &mut rand::rngs::OsRng,
     )
     .map_err(|_| FabricError::Protocol("HPKE seal failed".into()))?;
 
@@ -638,5 +636,138 @@ mod tests {
             result.is_err(),
             "unwrapping with different AAD must not succeed"
         );
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Wire-compatibility pins for the HPKE suite (RFC 9180, DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 /
+    // ChaCha20-Poly1305, mode_base). Added with the `hpke` 0.12 -> 0.15 upgrade, whose wire format must not change.
+    // The vectors below were produced or checked by `hpke` 0.12.0 as well (a scratch program on the old crate
+    // reproduced the RFC vector and the fixture byte for byte, opened this crate's new output and had its own
+    // output opened by 0.15), so a pass here means old and new seal and open each other's messages.
+    // -----------------------------------------------------------------------------------------------------------------
+
+    use hpke::rand_core::{TryCryptoRng, TryRng};
+
+    /// An RNG that hands out exactly the bytes it was given: it pins the ephemeral key of one seal. HPKE's X25519
+    /// encapsulation draws a single 32-byte IKM, then derives the ephemeral keypair from it (RFC 9180 7.1.3).
+    struct FixedRng<'a>(&'a [u8]);
+
+    impl TryRng for FixedRng<'_> {
+        type Error = std::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            unreachable!("HPKE X25519 encap draws only a 32-byte IKM")
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            unreachable!("HPKE X25519 encap draws only a 32-byte IKM")
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+            assert!(dest.len() <= self.0.len(), "RNG asked for too many bytes");
+            let (head, rest) = self.0.split_at(dest.len());
+            dest.copy_from_slice(head);
+            self.0 = rest;
+            Ok(())
+        }
+    }
+    impl TryCryptoRng for FixedRng<'_> {}
+
+    fn h(s: &str) -> Vec<u8> {
+        hex::decode(s).unwrap()
+    }
+
+    // RFC 9180 appendix A.2.1: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305, mode_base, sequence 0.
+    const RFC_INFO: &str = "4f6465206f6e2061204772656369616e2055726e";
+    const RFC_IKM_E: &str = "909a9b35d3dc4713a5e72a4da274b55d3d3821a37e5d099e74a647db583a904b";
+    const RFC_PK_EM: &str = "1afa08d3dec047a643885163f1180476fa7ddb54c6a8029ea33f95796bf2ac4a";
+    const RFC_PK_RM: &str = "4310ee97d88cc1f088a5576c77ab0cf5c3ac797f3d95139c6c84b5429c59662a";
+    const RFC_SK_RM: &str = "8057991eef8f1f1af18f4a9491d16a1ce333f695d4db8e38da75975c4478e0fb";
+    const RFC_PT: &str = "4265617574792069732074727574682c20747275746820626561757479";
+    const RFC_AAD: &str = "436f756e742d30";
+    const RFC_CT: &str =
+        "1c5250d8034ec2b784ba2cfd69dbdb8af406cfe3ff938e131f0def8c8b60b4db21993c62ce81883d2dd1b51a28";
+
+    #[test]
+    fn hpke_rfc9180_a2_1_seal_reproduces_the_published_enc_and_ciphertext() {
+        let pk = <SealingKem as KemTrait>::PublicKey::from_bytes(&h(RFC_PK_RM)).unwrap();
+        let ikm = h(RFC_IKM_E);
+        let (enc, ct) = hpke::single_shot_seal_with_rng::<SealingAead, SealingKdf, SealingKem>(
+            &OpModeS::Base,
+            &pk,
+            &h(RFC_INFO),
+            &h(RFC_PT),
+            &h(RFC_AAD),
+            &mut FixedRng(&ikm),
+        )
+        .unwrap();
+        assert_eq!(hex::encode(enc.to_bytes()), RFC_PK_EM);
+        assert_eq!(hex::encode(ct), RFC_CT);
+    }
+
+    #[test]
+    fn hpke_rfc9180_a2_1_open_decrypts_the_published_ciphertext() {
+        let kp = SealingKeypair::from_bytes(h(RFC_SK_RM).try_into().unwrap());
+        assert_eq!(kp.public_key_bytes().to_vec(), h(RFC_PK_RM));
+        let enc = <SealingKem as KemTrait>::EncappedKey::from_bytes(&h(RFC_PK_EM)).unwrap();
+        let pt = single_shot_open::<SealingAead, SealingKdf, SealingKem>(
+            &OpModeR::Base,
+            &kp.0,
+            &enc,
+            &h(RFC_INFO),
+            &h(RFC_CT),
+            &h(RFC_AAD),
+        )
+        .unwrap();
+        assert_eq!(hex::encode(pt), RFC_PT);
+    }
+
+    // A fabric-kit-shaped message: recipient seed `[7; 32]`, `info = b"info"`, `aad = b"aad"`, plaintext `[0x5a; 32]`.
+    const FIXTURE_RECIPIENT_PK: &str =
+        "13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d";
+    // Sealed by `hpke` 0.12.0 with ephemeral IKM `[0x42; 32]` (deterministic, so 0.15 must reproduce it exactly).
+    const FIXTURE_012_ENC: &str =
+        "ae3bf1cd87c2d2ed25af4a1a239eed04a990f00e7403e4c8065927de010fd17a";
+    const FIXTURE_012_CT: &str = "9445ed3364f632b912a00fcc65e550fb1413080947730de1558e324b031d2d54e81ce991b5c5337fee33f26505ffc75c";
+    // Sealed by `hpke` 0.12.0 with its own OS RNG (a real, non-deterministic message).
+    const OLD_RANDOM_ENC: &str = "8bcc9a3f5693006d3ba9933f5f5a70e0180d80d98d103b9421b676ee8d284d6f";
+    const OLD_RANDOM_CT: &str = "1511ed443866b33e8edc7b54cc90b0f543cdfb8541ef0751dc383984c5e56e2bf61360f942590bf8e31e69936ab9bccd";
+
+    fn fixture_recipient() -> SealingKeypair {
+        SealingKeypair::from_bytes([7u8; 32])
+    }
+
+    #[test]
+    fn a_wrapped_key_sealed_by_hpke_0_12_still_unwraps() {
+        let recipient = fixture_recipient();
+        assert_eq!(
+            recipient.public_key_bytes().to_vec(),
+            h(FIXTURE_RECIPIENT_PK)
+        );
+        for (enc, ct) in [
+            (FIXTURE_012_ENC, FIXTURE_012_CT),
+            (OLD_RANDOM_ENC, OLD_RANDOM_CT),
+        ] {
+            let wrapped = WrappedKey {
+                enc: h(enc).try_into().unwrap(),
+                ciphertext: h(ct),
+            };
+            let key =
+                unwrap_key(&recipient, &wrapped, b"info", b"aad").expect("0.12 message opens");
+            assert_eq!(key.to_bytes(), [0x5a; 32]);
+        }
+    }
+
+    #[test]
+    fn sealing_with_the_same_ephemeral_key_reproduces_the_hpke_0_12_bytes() {
+        let pk = <SealingKem as KemTrait>::PublicKey::from_bytes(&h(FIXTURE_RECIPIENT_PK)).unwrap();
+        let (enc, ct) = hpke::single_shot_seal_with_rng::<SealingAead, SealingKdf, SealingKem>(
+            &OpModeS::Base,
+            &pk,
+            b"info",
+            &[0x5a; 32],
+            b"aad",
+            &mut FixedRng(&[0x42; 32]),
+        )
+        .unwrap();
+        assert_eq!(hex::encode(enc.to_bytes()), FIXTURE_012_ENC);
+        assert_eq!(hex::encode(ct), FIXTURE_012_CT);
     }
 }

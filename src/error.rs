@@ -29,7 +29,7 @@ pub enum FabricError {
     PairingFormatRetired,
 
     /// `pair_approve` refused to give a new device an id this device has
-    /// already pinned (S1 ruling 5, stage L1; XREVIEW-7 R1-bis). The hub
+    /// already pinned (S1 ruling 5, stage L1; review round 7 R1-bis). The hub
     /// minted, or a hostile hub chose, the id of a device this approver has
     /// verified before, possibly after omitting it from the roster it showed
     /// this session. Nothing was signed or sent. Not retryable with the same
@@ -51,7 +51,7 @@ pub enum FabricError {
     /// `connect_signed_over`) got **no challenge** from the hub, so it cannot
     /// prove possession of its device key. It refuses rather than carry on
     /// with the bearer token alone, which would be a downgrade the caller
-    /// cannot see (XREVIEW-8 C3). Nothing was sent after the version
+    /// cannot see (review round 8 C3). Nothing was sent after the version
     /// handshake. Use [`FabricClient::connect`](crate::FabricClient::connect)
     /// for a deliberately bearer-only session.
     #[error(

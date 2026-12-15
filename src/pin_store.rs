@@ -7,7 +7,7 @@
 //! The hub is a directory, not an authority. Against a hostile hub the
 //! verified roster (§5.4.5) proves that every entry *served* is vouched for by
 //! a chain to the household authority root; it cannot prove that nothing was
-//! *left out*. XREVIEW-7 (second verification) showed the consequence: a hub
+//! *left out*. review round 7 (second verification) showed the consequence: a hub
 //! that omits an existing device `A` from the roster an approver sees gets the
 //! approver to sign a genuine v2 attestation binding `A`'s id to an attacker's
 //! keys (R1), then serves only that entry, and every receiver accepts the
@@ -46,7 +46,7 @@
 //! migration. The first verified roster a device fetches after upgrading pins
 //! every v2 entry it serves. **A substitution made before the upgrade is
 //! therefore pinned as if genuine.** That is the accepted residual of the
-//! design's decision 5 (low risk while the hub is Lockamy-operated and honest);
+//! design's decision 5 (low risk while the hub is operated by the household and honest);
 //! to change the policy (for example to require the entry to be attested by
 //! the root directly, the later `require_root_enrol` of stage L5), edit
 //! [`first_use_rule`] and nothing else.
@@ -106,7 +106,7 @@
 //!   creates it `0700`). The path is resolved **once** (every symlink above it
 //!   is followed at that moment) and every later open, lock, read and rename
 //!   uses only the canonical result, so a symlink somewhere up the given path
-//!   cannot be repointed after the checks (XREVIEW-8 Q3-bis). The given path is
+//!   cannot be repointed after the checks (review round 8 Q3-bis). The given path is
 //!   **resolved by hand, one component at a time, at open** (S1, S1-bis): every
 //!   symlink the kernel would follow, **at any depth** (those named in the given
 //!   path and those inside the target of another link: a chain), is checked.
@@ -262,13 +262,13 @@ pub enum PinStoreError {
     #[error("pin store belongs to account {stored:?}, not {expected:?}")]
     WrongAccount { stored: String, expected: String },
     /// The store file, its directory, or one of their ancestors could be
-    /// replaced by another user (XREVIEW-8 P5, Q3): writable by group or
+    /// replaced by another user (review round 8 P5, Q3): writable by group or
     /// others, owned by someone else, a symlink. The text says which and why.
     /// Not opened.
     #[error("pin store location is not trustworthy: {0}; refusing to use it")]
     UnsafePermissions(String),
     /// The store file, its directory or an ancestor is writable by a group
-    /// (XREVIEW-8, the literal ssh rule: no private-group exception).
+    /// (review round 8, the literal ssh rule: no private-group exception).
     #[error(
         "pin store refused: `{dir}` is writable by group {group_label} (gid `{gid}`); anyone in that \
          group could replace this device's pins. Fix: `chmod g-w '{dir}'`, or keep the store in a \
@@ -282,7 +282,7 @@ pub enum PinStoreError {
         gid: u32,
     },
     /// The store is on a volatile filesystem (tmpfs, ramfs): every pin would be
-    /// lost at reboot and the R1 hole would be back (XREVIEW-8 Q2). Refused by
+    /// lost at reboot and the R1 hole would be back (review round 8 Q2). Refused by
     /// default; [`FilePinStorage::unsafe_allow_volatile_filesystem`] is for tests.
     #[error(
         "pin store {path} is on a volatile filesystem ({fstype}) and would be lost at reboot; \
@@ -290,7 +290,7 @@ pub enum PinStoreError {
     )]
     VolatileFilesystem { path: String, fstype: String },
     /// A pin book that is not backed by durable storage was asked to approve a
-    /// new device (XREVIEW-8 P3). After a restart such a book has forgotten
+    /// new device (review round 8 P3). After a restart such a book has forgotten
     /// every device, which is exactly the state the R1 attack needs.
     #[error(
         "this pin book is in memory only and would forget every device on restart; \
@@ -299,7 +299,7 @@ pub enum PinStoreError {
     )]
     NotDurable,
     /// The book given to a component is not the one its roster source already
-    /// uses (XREVIEW-8 P3, the ordering trap): the client's wraps and approvals
+    /// uses (review round 8 P3, the ordering trap): the client's wraps and approvals
     /// would be pinned by a different book than the authenticator's.
     #[error(
         "this pin book is not the one the roster source (the client) uses; install it on \
@@ -460,7 +460,7 @@ fn first_seen(s: &PinState) -> i64 {
 /// the same answer. `Conflicted` outranks `Pinned`; two pins with different
 /// keys become `Conflicted` **whatever their `seq`**.
 ///
-/// A higher `seq` deliberately does **not** replace a pin here (XREVIEW-8 P2):
+/// A higher `seq` deliberately does **not** replace a pin here (review round 8 P2):
 /// the only thing that may ever justify replacing one is a signed
 /// authority record, which does not exist before stage L2, and a store write is
 /// not one. [`decode`] also refuses any non-zero `seq`, so this branch is
@@ -648,7 +648,7 @@ fn decode(bytes: &[u8]) -> Result<(String, BTreeMap<String, PinState>), PinStore
                 if seq != 0 {
                     // Only a signed authority record (stage L2) may justify a
                     // higher sequence; until it exists, a store that claims one
-                    // is damaged or hostile (XREVIEW-8 P2).
+                    // is damaged or hostile (review round 8 P2).
                     return Err(corrupt(format!(
                         "device {id:?} has sequence number {seq}; only 0 is valid before the \
                          signed lifecycle record exists"
@@ -688,7 +688,7 @@ fn decode(bytes: &[u8]) -> Result<(String, BTreeMap<String, PinState>), PinStore
 /// held, so they should return quickly.
 pub trait PinStorage: Send + Sync {
     /// Whether what this stores survives the process **and a reboot**. There is
-    /// deliberately **no default** (XREVIEW-8 Q2): this is the backend's own
+    /// deliberately **no default** (review round 8 Q2): this is the backend's own
     /// claim, and a default of `true` let a backend that drops writes, or keeps
     /// them in memory, count as durable without ever saying so. Answer `true`
     /// only for storage that survives a restart of the device (a file on a
@@ -765,7 +765,7 @@ pub struct FilePinStorage {
     path: PathBuf,
     allow_volatile: bool,
     /// The canonical path of the store file, resolved **once** on first use
-    /// (XREVIEW-8 Q3-bis). Every later open, lock, read and rename goes through
+    /// (review round 8 Q3-bis). Every later open, lock, read and rename goes through
     /// this path and never through the one the caller gave, so a symlink higher
     /// up the given path cannot be repointed after the checks.
     resolved: std::sync::OnceLock<PathBuf>,
@@ -878,7 +878,7 @@ impl FilePinStorage {
     }
 
     /// Refuse a store location another user could tamper with, and a volatile
-    /// one (XREVIEW-8 P5, Q2, Q3). Unix only for the ownership rules; elsewhere
+    /// one (review round 8 P5, Q2, Q3). Unix only for the ownership rules; elsewhere
     /// the platform's own ACLs are the caller's job. Nothing is refused for a
     /// path that does not exist yet (it is created `0700` / `0600`).
     ///
@@ -955,7 +955,7 @@ impl FilePinStorage {
         Ok(())
     }
 
-    /// Resolve the store path **once** (XREVIEW-8 Q3-bis) and return a storage
+    /// Resolve the store path **once** (review round 8 Q3-bis) and return a storage
     /// that uses only the canonical result.
     ///
     /// The checks below look at the *canonical* path, so they are only worth
@@ -1042,7 +1042,7 @@ impl FilePinStorage {
 
     /// Resolve the given path **by hand**, component by component, the way the
     /// kernel would, and check every symlink it would follow, at any depth
-    /// (XREVIEW-8 S1 and S1-bis).
+    /// (review round 8 S1 and S1-bis).
     ///
     /// Why not `canonicalize`: it follows every link without looking at who can
     /// change it. A restart resolves the given path again, and anyone who can
@@ -1159,7 +1159,7 @@ impl FilePinStorage {
     }
 
     /// Refuse a directory or file that group or others can write. The group
-    /// case names the group and says how to fix it (XREVIEW-8, the ssh rule kept
+    /// case names the group and says how to fix it (review round 8, the ssh rule kept
     /// literally: no private-group exception, which would need NSS).
     #[cfg(unix)]
     fn refuse_if_writable_by_others(path: &Path, m: &fs::Metadata) -> Result<(), PinStoreError> {
@@ -1470,7 +1470,7 @@ pub struct PinBook {
     /// `storage.is_durable()`, read once.
     durable: bool,
     /// The caller explicitly accepted that this book forgets on restart and
-    /// still wants to approve pairings (XREVIEW-8 P3).
+    /// still wants to approve pairings (review round 8 P3).
     approvals_opt_in: bool,
     clock: ClockFn,
     inner: Mutex<Inner>,
@@ -1488,7 +1488,7 @@ impl PinBook {
     /// client on this book cannot approve pairings
     /// ([`FabricClient::pair_approve`](crate::FabricClient::pair_approve) returns
     /// [`PinStoreError::NotDurable`]): after a restart the approver would have
-    /// forgotten every device, which is the state XREVIEW-7's R1 attack needs.
+    /// forgotten every device, which is the state review round 7's R1 attack needs.
     /// Receiving frames on this book is fine (it is better than no pins), with
     /// the restart caveat in the module docs.
     pub fn in_memory(account_id: impl Into<String>) -> Self {
@@ -1573,7 +1573,7 @@ impl PinBook {
     /// holds (including a corrupt store) with an empty book for `account_id`.
     /// Every device is then trusted on first use again.
     ///
-    /// **Stop every process that uses the store first** (XREVIEW-8 P4). A
+    /// **Stop every process that uses the store first** (review round 8 P4). A
     /// process that is still running keeps its pins in memory and merges them
     /// back into the emptied store at its next sync (the safe direction: the
     /// reset is undone, not exploited), and the book that is reset is not the
@@ -1698,7 +1698,7 @@ impl PinBook {
     }
 
     /// Check caller-supplied entries against the pins **without ever recording
-    /// one** (XREVIEW-8 Q1). `filter_roster` is the only
+    /// one** (review round 8 Q1). `filter_roster` is the only
     /// writer of pins, and it is fed only from rosters this device fetched and
     /// verified; a caller that builds entries by hand (or concatenates fetches)
     /// must not be able to create a pin, because a pin is permanent and the
@@ -2055,7 +2055,7 @@ mod tests {
             }
         }
         assert_eq!(merge_state(&a, &b), c, "same seq, different keys");
-        // A higher seq does NOT replace a pin (XREVIEW-8 P2): different keys
+        // A higher seq does NOT replace a pin (review round 8 P2): different keys
         // conflict whatever the sequence number.
         assert!(matches!(
             merge_state(&a, &higher),
@@ -2181,7 +2181,7 @@ mod tests {
         ));
     }
 
-    /// XREVIEW-8 P2 (the reviewer's `xr8_higher_seq_in_the_store_silently_replaces_a_pin`,
+    /// review round 8 P2 (the reviewer's `xr8_higher_seq_in_the_store_silently_replaces_a_pin`,
     /// converted). A store write with `seq = 1` and other keys used to replace the
     /// pin silently and the attacker's entry was then accepted. A non-zero
     /// sequence number is now refused when the store is read (nothing before
@@ -2235,7 +2235,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// XREVIEW-8 Q1. `check_roster` only checks: it never records a pin, never
+    /// review round 8 Q1. `check_roster` only checks: it never records a pin, never
     /// writes the store, keeps agreeing and unpinnable entries, refuses
     /// disagreeing ones, and reports pinnable-but-unpinned ids.
     #[test]
@@ -2280,7 +2280,7 @@ mod tests {
         assert!(out.entries.is_empty(), "and refuses a different key for it");
     }
 
-    // ---- location checks (XREVIEW-8 Q2, Q3) -------------------------------
+    // ---- location checks (review round 8 Q2, Q3) -------------------------------
 
     /// Refused because group or others can write it: the group-writable
     /// variant (with the fix in its text), or the world-writable one.
@@ -2329,7 +2329,7 @@ mod tests {
         );
     }
 
-    /// XREVIEW-8 Q2. A path on tmpfs is refused unless opted in by name; the
+    /// review round 8 Q2. A path on tmpfs is refused unless opted in by name; the
     /// real mount table decides, so this skips where `/dev/shm` is not tmpfs.
     #[cfg(unix)]
     #[test]
@@ -2370,7 +2370,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// XREVIEW-8 Q3: symlinks, owners and ancestors.
+    /// review round 8 Q3: symlinks, owners and ancestors.
     #[cfg(unix)]
     #[test]
     fn the_store_location_must_be_ours_unlinked_and_under_safe_ancestors() {
@@ -2439,7 +2439,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// XREVIEW-8 Q3-bis (the reviewer's `xr11_symlink_in_a_world_writable_ancestor_is_not_checked`,
+    /// review round 8 Q3-bis (the reviewer's `xr11_symlink_in_a_world_writable_ancestor_is_not_checked`,
     /// converted). The store path is `<base>/shared/link/sub/pins.bin`, where
     /// `shared` is `0777` and `link` points into a `0700` tree. The checks used
     /// to run on the canonical path while the store was opened through the path
@@ -2513,7 +2513,7 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
-    /// XREVIEW-8 S1 (the reviewer's `xr12_repointed_link_selects_the_store_on_restart`,
+    /// review round 8 S1 (the reviewer's `xr12_repointed_link_selects_the_store_on_restart`,
     /// converted). Resolving once per storage object does not stop a RESTART from
     /// resolving the same given path again: with `shared` writable by others,
     /// whoever can write it repoints `link` at another `0700` directory the
@@ -2620,7 +2620,7 @@ mod tests {
             if m.contains("passes through a symlink") && m.contains("which others can change"))
     }
 
-    /// XREVIEW-8 S1-bis (the reviewer's `xr13_symlink_chain_through_a_writable_dir`,
+    /// review round 8 S1-bis (the reviewer's `xr13_symlink_chain_through_a_writable_dir`,
     /// converted). `mine/outer` is OUR link in a private directory, and points
     /// into `shared/inner`, a link in a 0777 directory, which points at `safe`.
     /// The walk used to look only at the symlinks named in the GIVEN path, saw
@@ -3180,7 +3180,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// XREVIEW-8 P5. A store directory or file that group or others can write
+    /// review round 8 P5. A store directory or file that group or others can write
     /// is refused on open; a directory the SDK creates is `0700`.
     #[cfg(unix)]
     #[test]
@@ -3240,7 +3240,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// XREVIEW-8 P5. Temp files a crashed writer left behind are removed on
+    /// review round 8 P5. Temp files a crashed writer left behind are removed on
     /// open (when no other process holds the lock) and on the next update.
     #[test]
     fn leftover_temp_files_are_cleaned_up() {

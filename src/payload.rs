@@ -1,5 +1,5 @@
 //! `QRE1` payload framing — the E1 content-encryption ciphertext format
-//! (`quickring.me: docs/encryption.md` §6.1–§6.3).
+//! (`hearth: docs/encryption.md` §6.1–§6.3).
 //!
 //! ## What this is, and isn't
 //!
@@ -30,7 +30,7 @@
 //!
 //! Header is 52 bytes; +16-byte tag = 68 bytes overhead per frame — the
 //! doc's own corrected number (a prior estimate said ~60), and pinned by
-//! [`tests::overhead_is_exactly_68_bytes`] against this module's actual
+//! `tests::overhead_is_exactly_68_bytes` against this module's actual
 //! output rather than trusted from prose.
 //!
 //! ## The AAD (§6.3) — why a plain `sealing::encrypt` call cannot do this
@@ -56,24 +56,23 @@
 //! that is easy to state and easy to get wrong in practice: without the
 //! `len16` prefixes, `topic = "a/b"`, `sender = "c"` and `topic = "a/b/c"`,
 //! `sender = ""` would serialize to the same bytes
-//! (`"a/b" ‖ "c" == "a/b/c" ‖ ""`). [`tests::topic_sender_boundary_does_not_collide`]
+//! (`"a/b" ‖ "c" == "a/b/c" ‖ ""`). `tests::topic_sender_boundary_does_not_collide`
 //! proves the two configurations are not interchangeable — not merely
 //! asserted, per the doc's own instruction that this "must be proven under
 //! test."
 //!
 //! Two properties fall out and are each proven under test, not merely
 //! asserted (§6.3):
-//! - [`tests::a_frame_encoded_for_one_topic_fails_to_decrypt_under_another`] —
+//! - `tests::a_frame_encoded_for_one_topic_fails_to_decrypt_under_another` —
 //!   a frame captured from topic A cannot be replayed onto topic B.
-//! - [`tests::a_tampered_sender_device_id_at_decode_fails`] — the hub
+//! - `tests::a_tampered_sender_device_id_at_decode_fails` — the hub
 //!   cannot lie about who sent a frame (e.g. on `DDeliver`) without
 //!   breaking decryption for every recipient.
 //!
 //! ## `flags` bit 0 and §6.5 — the inner `payload_type` marker
 //!
 //! §6.5's inner `payload_type` wrapping convention is now ruled
-//! (messaging-architect, 2026-09-06, `context/projects/quickring.md`
-//! "Q3/D4"): a sealed frame's outer `payload_type` on the wire stays the
+//! (the maintainer, 2026-09-06): a sealed frame's outer `payload_type` on the wire stays the
 //! `qr.seal/box` sentinel (P22 — denies the hub traffic-class analysis),
 //! but the plaintext the AEAD protects can itself carry a length-prefixed
 //! inner marker naming what kind of thing was encrypted. [`encode_frame`]
@@ -92,7 +91,7 @@
 //! about §6.5. [`decode_frame_with_payload_type`] is the paired decode
 //! side: it inspects the same bit 0 this module has enforced as
 //! reserved-but-unmasked since before this convention was ruled (see
-//! [`tests::bit_zero_alone_does_not_trip_the_reserved_bit_check`]), and
+//! `tests::bit_zero_alone_does_not_trip_the_reserved_bit_check`), and
 //! when set, splits the decrypted bytes back into `(payload_type,
 //! plaintext)`; when clear, it returns `(None, plaintext)` — byte-for-byte
 //! the same plaintext [`decode_frame`] would have returned, which is what
@@ -108,7 +107,7 @@
 //! on — there is no default to synthesize safely inside this function, so
 //! it is a required parameter here. `epoch` is **not** a parameter: §3.6
 //! states it is "always `0` at E1", so this module hardcodes
-//! [`EPOCH_E1`] rather than accepting a value a caller could accidentally
+//! `EPOCH_E1` rather than accepting a value a caller could accidentally
 //! get wrong before epochs exist at all; a caller needing a non-zero epoch
 //! (E3) will need a signature change at that point regardless, since epoch
 //! selection interacts with retention (§3.6) in ways this module does not

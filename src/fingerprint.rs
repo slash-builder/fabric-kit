@@ -10,7 +10,7 @@
 //! ## Two constructions, and why both exist
 //!
 //! **v2 ([`device_fingerprint`])** is the one F7 requires
-//! (`quickring.me: docs/encryption.md` §5.5). It covers **both** of a
+//! (`hearth: docs/encryption.md` §5.5). It covers **both** of a
 //! device's public keys — the Ed25519 identity key and the X25519 sealing
 //! key — so that the thing the human compares is the thing the approver's
 //! signature covers. A fingerprint over only the identity key, in a world
@@ -152,7 +152,7 @@ fn base32_encode(input: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// The conformance vector published in `quickring.me`'s protocol.md.
+    /// The conformance vector published in `hearth`'s protocol.md.
     /// This is not a regression test on an implementation detail — it is
     /// the published contract every binding must reproduce. If this test
     /// needs changing, the wire changed.

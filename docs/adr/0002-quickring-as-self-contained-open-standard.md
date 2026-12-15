@@ -1,14 +1,13 @@
 # ADR-0002: Quickring is a single, self-contained open standard
 
 **Status:** Accepted (Quickring + DeviceNix, 2026-06-05). DeviceNix sign-off
-recorded on DEV-1 and DEV-2 (message-kit reframed as a conforming implementation
+recorded (message-kit reframed as a conforming implementation
 that adopts the Quickring envelope as its canonical bus format).
 **Date:** 2026-06-05
-**Deciders:** Douglas Lockamy (Lockamy Studios); Messaging Architect; DeviceNix /
-message-kit owners (adoption sign-off)
+**Deciders:** SlashBuilder maintainers
 **Builds on:** ADR-0001 (the wire contract is the portability boundary)
 
-> **Amendment (ADR-0007, 2026-08-29, QR-220).** §3's second clause — *"fabric-kit
+> **Amendment (ADR-0007, 2026-08-29).** §3's second clause — *"fabric-kit
 > generates its types from the vendored `.proto`; the `message-kit` crate
 > dependency stays out permanently"* — no longer holds. fabric-kit deleted its
 > vendored copy and now consumes message-kit's canonical generated types.
@@ -24,11 +23,11 @@ message-kit owners (adoption sign-off)
 > one set of generated types." There is still exactly one standard — now with
 > exactly one Rust generation of it.
 
-> **Amendment (CLUS-53, 2026-08-29).** Every `quickring/quickring.me` mention
+> **Amendment (2026-08-29).** Every https://github.com/slash-builder/hearth mention
 > below is a *location*, not a decision — read it as historical record of
 > where the spec lived when this ADR was written (2026-06-05), not current
 > fact. The canonical `quickring.v1` schema moved to `slash-builder/hearth`
-> on 2026-08-22; `quickring/quickring.me` no longer carries a `proto/`
+> on 2026-08-22; https://github.com/slash-builder/hearth no longer carries a `proto/`
 > directory at all. Nothing about *who owns* the standard changed — same
 > correction as ADR-0007's above, one layer up (repo location, not
 > vendoring strategy).
@@ -57,14 +56,14 @@ Publish **Quickring as a single, self-contained open standard** covering both
 the envelope/base layer and the fabric layer (sessions, pub/sub, pairing,
 presence). Specifics:
 
-1. **One normative spec**, in `quickring/quickring.me` (alongside
+1. **One normative spec**, in https://github.com/slash-builder/hearth (alongside
    `docs/protocol.md`), with the `.proto` as the canonical schema artifact and a
-   **JSON profile** (QR-31) as a co-equal encoding. protobuf stays the source of
+   **JSON profile** as a co-equal encoding. protobuf stays the source of
    truth; JSON is a profile of it.
 2. **message-kit (DeviceNix) and fabric-kit are conforming implementations** of
    that standard, not owners of it. message-kit **adopts the Quickring envelope
    as its canonical bus format**, which preserves the "same message end to end,
-   transport-only swap" property (QR-13, QR-28) with **no translation shim**.
+   transport-only swap" property with **no translation shim**.
 3. **Implementations consume the spec, never each other's code.** fabric-kit
    generates its types from the vendored `.proto` (ADR-0001); the `message-kit`
    crate dependency stays out permanently.
@@ -82,7 +81,7 @@ presence). Specifics:
 | "Same message end-to-end" | Preserved (shared base) | **Preserved iff DeviceNix adopts** (committed) |
 | Governance | Two owners; base co-stewarded | **One owner, one spec** |
 | Versioning | Independent base/fabric | One version; base+fabric churn coupled |
-| Brand (QR-27 altitude) | Split | **"Implement Quickring," full stop** |
+| Brand (positioning) | Split | **"Implement Quickring," full stop** |
 | Key dependency | DeviceNix co-publishes base | DeviceNix adopts QR envelope as canonical |
 
 **Pros (B):** best adoption and conformance story; cleanest brand; preserves the
@@ -114,7 +113,7 @@ plan.
   compatibility/versioning policy and a conformance suite, since DeviceNix (and
   others) now depend on it.
 - ~~The DeviceNix adoption sign-off is a hard dependency~~ — **recorded
-  2026-06-05** (DEV-1, DEV-2). message-kit adopts the Quickring envelope as
+  2026-06-05**. message-kit adopts the Quickring envelope as
   canonical; DeviceNix-local transport concerns (SEQPACKET, peer-creds, fd
   passing) remain DeviceNix-owned beneath the standard.
 
@@ -124,21 +123,21 @@ plan.
 
 ## Action Items
 
-1. [ ] Stand up the normative standard in `quickring/quickring.me`: the
-       envelope + fabric spec, the canonical `.proto`, and the JSON profile (QR-31).
-2. [x] **DeviceNix sign-off recorded 2026-06-05** — DEV-1 and DEV-2 reframed:
+1. [ ] Stand up the normative standard in https://github.com/slash-builder/hearth: the
+       envelope + fabric spec, the canonical `.proto`, and the JSON profile.
+2. [x] **DeviceNix sign-off recorded 2026-06-05** — the message-kit work reframed:
        message-kit implements the standard and adopts the Quickring envelope as
        canonical.
 3. [ ] Publish the versioning/compatibility policy + a cross-implementation
        conformance suite (protobuf and JSON encodings agree).
 4. [x] Reframed: message-kit is a *conforming implementation* of the Quickring
-       standard's envelope, not its owner (DEV-1, DEV-2; noted on QR-13).
+       standard's envelope, not its owner .
 5. [ ] fabric-kit continues to vendor a pinned copy of the canonical `.proto`
-       from quickring.me.
+       from the hearth repository.
 
 ## References
 
 - ADR-0001: the wire contract is the portability boundary
-- QR-13 (Current = message-kit transport), QR-28 (mesh: same wire, diff
-  transport), QR-29 (Fabric Kit), QR-31 (JSON wire profile), QR-27 (positioning)
-- Quickring spec: `quickring/quickring.me/docs/protocol.md`
+- Related work: Current as a message-kit transport; a mesh transport (same wire, different
+  transport); Fabric Kit; a JSON wire profile; positioning
+- Quickring spec: `docs/protocol.md` in https://github.com/slash-builder/hearth

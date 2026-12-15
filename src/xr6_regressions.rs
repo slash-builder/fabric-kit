@@ -1,4 +1,4 @@
-//! XREVIEW-6 regression tests. The reviewer's adversarial tests for the S1
+//! review round 6 regression tests. The reviewer's adversarial tests for the S1
 //! signed-frames layer (findings F1, F2, F7, F9, F11, F12 and the receive-path
 //! fuzz), converted from "demonstrates the bug" to "asserts the fix". Each
 //! test names its finding; the original assertion is kept in the doc comment.
@@ -597,7 +597,7 @@ pub(crate) async fn recording_hub_with(
 ) -> (FabricClient, Arc<Mutex<Vec<Vec<u8>>>>) {
     let (client, seen) = recording_hub_plain(roster_mode).await;
     // These tests approve on a throwaway in-memory book, which `pair_approve`
-    // refuses unless it is opted in by name (XREVIEW-8 P3).
+    // refuses unless it is opted in by name (review round 8 P3).
     let client = client
         .with_pin_book(Arc::new(
             crate::pin_store::PinBook::in_memory_unsafe_for_approvals(ACCT),
@@ -940,7 +940,7 @@ fn xr_fuzz_inner_parsers_never_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// XREVIEW-7 (R1 to R4), the second round.
+// review round 7 (R1 to R4), the second round.
 // ---------------------------------------------------------------------------
 
 /// R2. With the default share (a quarter of the bound) two colluding roster

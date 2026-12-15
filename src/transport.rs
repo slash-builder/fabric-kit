@@ -1,9 +1,9 @@
-//! Transport abstraction for the fabric client (QR-7).
+//! Transport abstraction for the fabric client.
 //!
 //! The protocol core is transport-agnostic: it works over any pair of
 //! [`TransportTx`] / [`TransportRx`] halves carrying one encoded `Envelope` per
 //! frame. v0 ships the **WebSocket-to-hub** transport (the portable path per
-//! ADR-0001/0002); the DeviceNix local-daemon (`AF_UNIX`) transport slots in
+//! ADR-0001/0002); a local-daemon (`AF_UNIX`) transport slots in
 //! later behind the same traits. Tests drive the core with in-memory mock
 //! halves.
 
@@ -13,8 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{
-    connect_async_tls_with_config, connect_async_with_config, Connector, MaybeTlsStream,
-    WebSocketStream,
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
 };
 
 use crate::error::FabricError;
@@ -34,14 +33,27 @@ pub trait TransportRx: Send {
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Connect the WebSocket transport to a hub (e.g. `ws://127.0.0.1:8080/v1`).
+///
+/// # Security
+///
+/// Use `wss://`. A `ws://` URL is accepted for any host here, and everything sent over it (the Hello and any bearer
+/// token included) is unencrypted: keep it to loopback and development. See "Transport security" in `SECURITY.md`.
 pub async fn ws_connect(
     url: &str,
 ) -> Result<(Box<dyn TransportTx>, Box<dyn TransportRx>), FabricError> {
     // TCP_NODELAY: small request/response frames otherwise wait on Nagle's algorithm and the peer's delayed ACK (about 40 ms per call measured through
     // the hub on 2026-11-25).
-    let (ws, _response) = connect_async_with_config(url, None, true)
-        .await
-        .map_err(|e| FabricError::Transport(e.to_string()))?;
+    // The TLS configuration is built here, not left to tokio-tungstenite: its default calls rustls 0.23's
+    // `ClientConfig::builder()`, which panics when the process has no unambiguous default crypto provider (for
+    // example a consumer that also enables `aws-lc-rs`). Same trust as before: the bundled Mozilla web roots.
+    let (ws, _response) = connect_async_tls_with_config(
+        url,
+        None,
+        true,
+        Some(Connector::Rustls(crate::hub_tls::web_roots_client_config())),
+    )
+    .await
+    .map_err(|e| FabricError::Transport(e.to_string()))?;
     let (sink, stream) = ws.split();
     Ok((Box::new(WsTx { sink }), Box::new(WsRx { stream })))
 }
@@ -82,7 +94,7 @@ struct WsTx {
 impl TransportTx for WsTx {
     async fn send(&mut self, frame: Vec<u8>) -> Result<(), FabricError> {
         self.sink
-            .send(WsMessage::Binary(frame))
+            .send(WsMessage::Binary(frame.into()))
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))
     }
@@ -97,7 +109,7 @@ impl TransportRx for WsRx {
     async fn recv(&mut self) -> Option<Result<Vec<u8>, FabricError>> {
         loop {
             match self.stream.next().await? {
-                Ok(WsMessage::Binary(b)) => return Some(Ok(b)),
+                Ok(WsMessage::Binary(b)) => return Some(Ok(b.into())),
                 Ok(WsMessage::Ping(_)) | Ok(WsMessage::Pong(_)) => continue,
                 Ok(WsMessage::Close(_)) => return None,
                 Ok(_) => continue, // text/other frames are not part of the wire

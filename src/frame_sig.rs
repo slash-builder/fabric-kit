@@ -68,14 +68,14 @@
 //! first; that is the only effect of the order.) Step 7 asks for a **v2**
 //! attestation because a v1 attestation covers only the identity key, never
 //! the device id, so it cannot say that a key belongs to *this* device id
-//! (XREVIEW-6 F2). A v1-attested device is therefore not a frame sender; it has
+//! (review round 6 F2). A v1-attested device is therefore not a frame sender; it has
 //! no sealing key, so it could not hold the content key in any case.
 //!
 //! **Key pinning (S1 ruling 5, device-lifecycle stage L1).** Every verified
 //! roster this authenticator fetches is recorded in a [`PinBook`]: the first
 //! keys verified for a device id are pinned, and a later roster that serves
 //! different keys for that id is refused ([`AuthError::PinMismatch`], naming
-//! the device), whatever else the hub omits or serves. This closes XREVIEW-7's
+//! the device), whatever else the hub omits or serves. This closes review round 7's
 //! R1-bis (a hub that omits an existing device from the roster an approver sees)
 //! for every receiver that verified the honest entry once, **provided the
 //! book is persistent**: [`FrameAuthenticator::new`] defaults to an in-memory
@@ -129,7 +129,7 @@
 //!   is [`DEFAULT_REPLAY_CAPACITY`] (65 536 entries, on the order of 16 MB when full) and one sender
 //!   may hold at most a quarter of it, 16 384 ([`AuthConfig::replay_per_sender`]);
 //!   a flood past a share is refused as [`AuthError::SenderReplayQuota`].
-//!   Entries live 240 s. **The argument that this is enough** (XREVIEW-7 R2):
+//!   Entries live 240 s. **The argument that this is enough** (review round 7 R2):
 //!   an entry is recorded only for a frame that already verified, and a hub
 //!   with the default publish caps (50 per second per account, shared by every
 //!   device, replies included) cannot deliver more than 12 000 frames in 240 s
@@ -181,7 +181,7 @@ pub const FRAME_SIG_WINDOW_MS: i64 = 120_000;
 /// The longest a verified roster may be reused to check signatures (30 s).
 pub const ROSTER_CACHE_TTL_MS: i64 = 30_000;
 /// After a roster fetch fails, further misses are refused with the same error,
-/// without another fetch, for this long (XREVIEW-7 R3). Without it every task
+/// without another fetch, for this long (review round 7 R3). Without it every task
 /// that was waiting behind the failed fetch would run its own, one after
 /// another, each up to the 10 s request timeout.
 pub const DEFAULT_ROSTER_FAILURE_BACKOFF_MS: i64 = 2_000;
@@ -196,7 +196,7 @@ pub const DEFAULT_REPLAY_CAPACITY: usize = 65_536;
 /// millisecond. A frame stamped the full window ahead stays acceptable until
 /// `signed_at + window`, i.e. `2 x window` after it was first accepted, and
 /// the entry is purged when `expires <= now`; the extra millisecond keeps it
-/// alive through that last acceptable millisecond (XREVIEW-6 F12).
+/// alive through that last acceptable millisecond (review round 6 F12).
 const REPLAY_RETENTION_MS: i64 = 2 * FRAME_SIG_WINDOW_MS + 1;
 
 /// The outer `payload_type` of every sealed frame (P22).
@@ -641,7 +641,7 @@ impl AuthConfig {
     /// Bound on remembered nonces **per sender**, under the global
     /// [`replay_capacity`](Self::replay_capacity). Default: a quarter of the global
     /// bound (at least 1), so no fewer than four devices can fill the memory
-    /// and starve the rest (XREVIEW-6 F7, XREVIEW-7 R2). Must be at least 1.
+    /// and starve the rest (review round 6 F7, review round 7 R2). Must be at least 1.
     pub fn replay_per_sender(mut self, n: usize) -> Self {
         self.replay_per_sender = Some(n.max(1));
         self
@@ -761,7 +761,7 @@ pub struct FrameAuthenticator {
     cfg: AuthConfig,
     clock: ClockFn,
     state: Mutex<State>,
-    /// Single-flight gate for roster refetches (XREVIEW-6 F11): held across
+    /// Single-flight gate for roster refetches (review round 6 F11): held across
     /// the fetch, so concurrent misses wait for the one in progress.
     fetch_gate: tokio::sync::Mutex<()>,
 }
@@ -812,7 +812,7 @@ impl FrameAuthenticator {
                 expected: self.own_account_id.clone(),
             });
         }
-        // The ordering trap (XREVIEW-8 P3): if the roster source already has a
+        // The ordering trap (review round 8 P3): if the roster source already has a
         // book (a client's), a different one here would leave that client's
         // `fetch_roster`, approvals and wraps on a book this authenticator's
         // persistence does not cover. One book, or an error.
@@ -924,7 +924,7 @@ impl FrameAuthenticator {
         //    `server_time_ms` on a live delivery, so a gap there means a clock
         //    is wrong; refuse rather than widen. Both timestamps are
         //    attacker-controlled i64s (the hub's, the signer's): compare with
-        //    `abs_diff`, never a subtraction that can overflow (XREVIEW-6 F9).
+        //    `abs_diff`, never a subtraction that can overflow (review round 6 F9).
         let now = (self.clock)();
         if now.abs_diff(delivery.server_time_ms) > FRAME_SIG_WINDOW_MS as u64 {
             return Err(AuthError::ClockSkew {
@@ -1060,14 +1060,14 @@ impl FrameAuthenticator {
     }
 
     /// Refetch the verified roster and look `sender` up. **Single-flight**
-    /// (XREVIEW-6 F11): the fetch gate is held across the fetch, so N
+    /// (review round 6 F11): the fetch gate is held across the fetch, so N
     /// concurrent misses cost one fetch. A task that waited for the gate
     /// reuses what the task ahead of it fetched (the generation counter moved),
     /// and so does one that arrives within `refetch_min_interval_ms` of the
     /// last fetch (that roster counts as already fresh). Fails closed on a
     /// fetch error. Only entries with a **v2** attestation (a verified
     /// sealing key) are kept: a v1 attestation does not bind the device id
-    /// (XREVIEW-6 F2). Entries are filtered through the pins first (L1): a
+    /// (review round 6 F2). Entries are filtered through the pins first (L1): a
     /// device that is served with keys other than its pinned ones is not a
     /// sender.
     async fn refresh(&self, sender: &str) -> Result<Refreshed, AuthError> {
@@ -1079,7 +1079,7 @@ impl FrameAuthenticator {
         {
             let state = self.state.lock().expect("frame auth state lock");
             // A fetch that failed while this task waited, or within the
-            // backoff window, is this task's answer too (XREVIEW-7 R3): the
+            // backoff window, is this task's answer too (review round 7 R3): the
             // waiters must not each retry in turn.
             if let Some((failed_at, why)) = state.last_failure.as_ref() {
                 let age = (self.clock)().saturating_sub(*failed_at);
@@ -1185,7 +1185,7 @@ impl FrameAuthenticator {
 /// only ever yields a sealing key under a v2 attestation). A v1 attestation
 /// signs the bare identity key, so it does not bind the `device_id` the hub
 /// served it under; accepting it would let a hostile hub serve any v1-attested
-/// device's key under another device's id (XREVIEW-6 F2).
+/// device's key under another device's id (review round 6 F2).
 fn frame_sender_keys(
     entries: HashMap<String, crate::roster::VerifiedRosterEntry>,
 ) -> HashMap<String, [u8; 32]> {
@@ -1713,7 +1713,7 @@ mod tests {
     /// The roster key for A changes while the cache still holds the old one.
     /// Before L1 key pinning this was "rotation": one refetch and the new key
     /// was accepted. A hub cannot be told apart from a rotation, and a hostile
-    /// one could use it to substitute a key (XREVIEW-7 R1-bis), so with pins
+    /// one could use it to substitute a key (review round 7 R1-bis), so with pins
     /// (S1 ruling 5) the new key is **refused** until an authorised rotation
     /// exists (stage L2 and later). The refusal costs exactly one refetch.
     #[tokio::test]

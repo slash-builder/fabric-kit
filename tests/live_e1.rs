@@ -1,4 +1,4 @@
-//! QR-141 acceptance (integration): E1 encrypted messaging over a real hub
+//! Acceptance (integration): E1 encrypted messaging over a real hub
 //! and real Redis, between two independently connected devices.
 //!
 //! `tests/e1_encrypted_messaging.rs` proves the E1 crypto (`payload::
@@ -26,14 +26,13 @@
 //!
 //! This file originally found that `FabricClient::publish_encrypted`
 //! (`src/client.rs`) unconditionally required its topic to start with
-//! `qr.view/` and mislabelled that as "P22", while `quickring/hub`'s own
+//! `qr.view/` and mislabelled that as "P22", while the hub's own
 //! topic grammar (`src/topic.rs`) recognizes only
 //! `account/<id>/{broadcast,feed,device/<dev>}` and `dm/<a>/<b>` — `qr.view`
 //! appears nowhere in the hub. Every `publish_encrypted` call therefore
 //! failed `TOPIC_INVALID` (wire code 20) against a real hub, live-confirmed.
 //!
-//! messaging-architect ruled on it
-//! (`dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`): E1
+//! the maintainer ruled on it: E1
 //! sealing is a **payload-layer** property, orthogonal to topic — a sealed
 //! frame rides any topic the hub's own grammar accepts, identified by the
 //! `qr.seal/box` `payload_type` sentinel (the *actual* content of P22), not
@@ -78,7 +77,7 @@ macro_rules! require_hub {
             Some(client) => client,
             None => {
                 let note = format!(
-                    "no hub reachable at {} (run `make up` in quickring/hub)",
+                    "no hub reachable at {} (run `make up` in the hub repository)",
                     hub_url()
                 );
                 if std::env::var_os("QR_REQUIRE_HUB").is_some() {
@@ -197,7 +196,7 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
         .expect("connect as device-0 (just seeded above)");
     let account = device0.session().account_id.clone();
     // `pair_approve` refuses a client on the default in-memory pin book unless it
-    // is opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+    // is opted in by name (review round 8 P3); this throwaway test accepts the hole.
     let device0 = device0
         .with_pin_book(std::sync::Arc::new(
             fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),
@@ -260,7 +259,7 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
 /// from one connection via the real `publish_encrypted` and decrypt it on
 /// the other via the real `Subscription::decrypt_if_sealed` (E1), over the
 /// real hub, with binary-unsafe plaintext. This is the last unverified
-/// claim in the E2E gate, and — per the messaging-architect ruling (see
+/// claim in the E2E gate, and — per the maintainer ruling (see
 /// module docs) — now exercises the actual high-level SDK API a caller
 /// would use, not a lower-level stand-in for it.
 #[tokio::test]
@@ -343,7 +342,7 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
 
     // --- E1, live, via the HIGH-LEVEL API: publish_encrypted -> decrypt_if_sealed ---
     //
-    // Per the messaging-architect ruling (module docs): sealed frames ride
+    // Per the maintainer ruling (module docs): sealed frames ride
     // any ordinary hub topic — no qr.view/* gate, no client-side topic
     // validation of any kind. `account/<id>/broadcast` is an entirely
     // ordinary content topic, and is exactly the kind of topic §6.5
@@ -376,7 +375,7 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
         .await
         .expect(
             "publish_encrypted must succeed on an ordinary hub topic now that the \
-             qr.view/* gate is gone (messaging-architect ruling)",
+             qr.view/* gate is gone (the maintainer ruling)",
         );
 
     let delivery = tokio::time::timeout(Duration::from_secs(3), sub_a.next())
@@ -469,16 +468,15 @@ async fn e0_then_e1_round_trip_over_the_live_hub() {
     );
 }
 
-/// Regression for the messaging-architect ruling's own qa-engineer routing
-/// note (`dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`):
+/// Regression for the maintainer ruling's own routing note:
 /// `publish_encrypted` succeeds — and stamps the P22 sentinel — on every
 /// hub topic family reachable with a single dev-token account:
 /// `account/<id>/broadcast`, `account/<id>/feed`, and the targeted
 /// `account/<id>/device/<dev>` (any device on the account may
-/// target-publish to another, per `hub/src/topic.rs`'s `can_publish` —
+/// target-publish to another, per the hub's `topic` module's `can_publish` —
 /// only the *listening* side is restricted to the named device). `dm/<a>/
 /// <b>` needs a second, distinct account id (its two components are
-/// account ids, not device ids — `hub/src/topic.rs`) and is not covered
+/// account ids, not device ids — the hub's `topic` module) and is not covered
 /// here; the dev/staging environment this suite runs against has exactly
 /// one (`acct-dev`).
 #[tokio::test]

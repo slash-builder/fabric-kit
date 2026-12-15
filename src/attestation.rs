@@ -1,4 +1,4 @@
-//! The pairing attestation — v1 and v2 (`quickring.me: docs/encryption.md`
+//! The pairing attestation — v1 and v2 (`hearth: docs/encryption.md`
 //! §5.3, "F7").
 //!
 //! An attestation is the approving device's Ed25519 signature over a new
@@ -161,8 +161,8 @@ pub fn attestation_material_v1(new_device_ed25519_pubkey: &[u8; 32]) -> Vec<u8> 
 mod tests {
     use super::*;
 
-    /// The conformance vector published in `quickring.me`'s protocol.md,
-    /// and pinned identically in `quickring/hub`. Two independent
+    /// The conformance vector published in `hearth`'s protocol.md,
+    /// and pinned identically in the hub. Two independent
     /// implementations agreeing with one published vector is what keeps
     /// them from drifting apart; a change here is a change to the wire.
     const KAT_DEVICE_ID: &str = "0191d2c8-0000-7000-8000-000000000001";

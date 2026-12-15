@@ -32,7 +32,7 @@ would consider inappropriate in a professional setting.
 ## Reporting
 
 Reports of unacceptable behaviour can be sent to
-**conduct@lockamystudios.com**. All reports are kept confidential.
+**conduct@slashbuilder.com**. All reports are kept confidential.
 Maintainers are obliged to respect the privacy and safety of the
 reporter; we will not name a reporter without their consent.
 
@@ -67,4 +67,4 @@ Covenant is licensed under
 ---
 
 Adopted: 2026-05-31
-Maintainer contact: conduct@lockamystudios.com
+Maintainer contact: conduct@slashbuilder.com

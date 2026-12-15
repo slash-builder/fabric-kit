@@ -1,5 +1,5 @@
-//! S1c (BenixOS network-transparent Venue plan): sender authentication inside
-//! the seal, proven against a REAL `quickring/hub` over a real Redis.
+//! S1c (Hearth plan): sender authentication inside
+//! the seal, proven against a REAL hub over a real Redis.
 //!
 //! The hub in this stack does NOT require a signed Hello: a paired device can
 //! connect under a sibling's id with only the account token, and the hub stamps
@@ -29,7 +29,7 @@ use fabric_kit::{
 };
 
 /// The service type the provider would carry (the INNER, sealed type).
-const SVC: &str = "benixos.strip-board/1";
+const SVC: &str = "example.strip-board/1";
 /// The only `payload_type` the hub ever sees on a sealed frame (P22).
 const SENTINEL: &str = "qr.seal/box";
 
@@ -49,7 +49,7 @@ fn hub_hostport() -> String {
 }
 
 /// Whether the hub under test requires a signed Hello. Set `QR_REQUIRE_DEVICE_POP=1`
-/// in the test environment when the hub is started with it (XREVIEW-6 F6): the
+/// in the test environment when the hub is started with it (review round 6 F6): the
 /// bearer-only impostors below are then refused at Hello, which is layer A of
 /// the Hearth sender-authentication design doing its job, and the receiver-side
 /// assertions that need an admitted impostor are exercised by the run with the
@@ -91,7 +91,7 @@ fn skip_or_fail(note: String) {
 async fn stack_available() -> bool {
     // A TCP connect, not a Hello: the hub may be running with
     // `QR_REQUIRE_DEVICE_POP=1`, which refuses an unsigned probe session
-    // (XREVIEW-6 F6), and "something is listening" is all this needs to know.
+    // (review round 6 F6), and "something is listening" is all this needs to know.
     let hub = tokio::time::timeout(
         Duration::from_secs(2),
         tokio::net::TcpStream::connect(hub_hostport()),
@@ -156,7 +156,7 @@ async fn seed_device_zero_root(account: &str) -> DeviceKeypair {
     // The hub's admin and pairing paths bump the key-registration generation
     // in the same write as the key (`register_device_key_if_absent`). A
     // required-PoP hub looks both up at Hello, so seed both the same way
-    // (XREVIEW-6 F6).
+    // (review round 6 F6).
     let _: i64 = redis::cmd("INCR")
         .arg(format!("qr:devicegen:{account}:device-0"))
         .query_async(&mut conn)
@@ -235,7 +235,7 @@ async fn setup() -> World {
             .expect("device-0 connects");
     let account = device0.session().account_id.clone();
     // `pair_approve` refuses a client on the default in-memory pin book unless it
-    // is opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+    // is opted in by name (review round 8 P3); this throwaway test accepts the hole.
     let device0 = device0
         .with_pin_book(std::sync::Arc::new(
             fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),
@@ -859,7 +859,7 @@ async fn plaintext_and_unsigned_seals_are_refused() {
     let _ = w.authority_root;
 }
 
-/// XREVIEW-7 R1, against the real hub. The hub mints `new_device_id` at CLAIM
+/// review round 7 R1, against the real hub. The hub mints `new_device_id` at CLAIM
 /// and relays it in `DPairClaim`. A hostile hub that rewrites it to an existing
 /// device's id, to get the user's approval of an attacker's device attested
 /// under that id, is simulated by a relay between device-0 and the hub that
@@ -1135,7 +1135,7 @@ mod l1 {
         )
     }
 
-    /// XREVIEW-7 R1-bis, the reviewer's omission relay (`xr8_...`), now
+    /// review round 7 R1-bis, the reviewer's omission relay (`xr8_...`), now
     /// refused. Session 1: device-0 fetches the honest roster directly and its
     /// persistent pin book records A. Session 2 (a new connection, the same
     /// book file): the hub omits A from every roster device-0 sees and relays a
@@ -1191,7 +1191,7 @@ mod l1 {
         )
         .await;
         // The control approver is on a throwaway in-memory book, which it must
-        // opt in to by name before `pair_approve` will run on it (XREVIEW-8 P3).
+        // opt in to by name before `pair_approve` will run on it (review round 8 P3).
         let relayed = relayed
             .with_pin_book(Arc::new(PinBook::in_memory_unsafe_for_approvals(
                 w.account.clone(),
@@ -1237,7 +1237,7 @@ mod l1 {
                 other.map(|_| "approved")
             ),
         }
-        // XREVIEW-8's `xr9` variant, same session: the approver saw A through a
+        // review round 8's `xr9` variant, same session: the approver saw A through a
         // direct session and the relayed session shares that session's ONE
         // in-memory book (opted in by name). Refused the same way.
         let shared = Arc::new(PinBook::in_memory_unsafe_for_approvals(w.account.clone()));

@@ -1,4 +1,4 @@
-//! E1 end-to-end encrypted messaging integration tests (QR-141).
+//! E1 end-to-end encrypted messaging integration tests.
 //!
 //! Tests the complete flow: encrypt plaintext → publish with P22 sentinel →
 //! subscribe → decrypt → verify plaintext identity.

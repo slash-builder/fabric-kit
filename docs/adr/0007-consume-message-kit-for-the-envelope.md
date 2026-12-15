@@ -2,11 +2,9 @@
 
 **Status:** Accepted
 **Date:** 2026-08-29
-**Deciders:** Messaging Architect (owner of the wire contract across the
-messagekit↔Hearth seam)
+**Deciders:** SlashBuilder maintainers
 **Amends:** ADR-0001 §1 and ADR-0002 §3 — narrowly, on the Rust type-source
 question only. Neither ADR is superseded; see "What is *not* changed" below.
-**Ticket:** QR-220 (Kit Extraction Push)
 
 ## Context
 
@@ -20,7 +18,7 @@ contract that must only ever have one.** And it had already drifted. At the
 moment of this change, this crate's vendored copy differed from the canonical
 schema in exactly two places:
 
-1. `TSubscribe.since_ms` (field 2) — retired and `reserved` upstream by QR-134,
+1. `TSubscribe.since_ms` (field 2) — retired and `reserved` upstream,
    still declared here.
 2. `RVersion.server_version` (field 4) — added directly to this repo's copy on
    2026-08-20 and explicitly marked "not ratified" in `proto/VENDORED.md`.
@@ -42,18 +40,18 @@ copy of a schema is a drift generator; the only reliable fix is to not have one.
    longer a direct `prost` dependency.
 2. **Import through `message_kit::messages`**, the hand-curated façade, not
    through message-kit's private generated module. That path is designed to
-   survive QR-33, when the proto package and generated Rust module both rename
+   survive the planned package rename, when the proto package and generated Rust module both rename
    with zero wire consequence.
 3. **`fabric_kit::proto::v1` survives as a deprecated re-export shim**, removed
-   at QR-33. It was public API, and this crate ships to the Nexus `lockamy`
-   registry as `fabric-kit = { version = "0.1" }`: deleting the path outright
+   at the planned package rename. It was public API, and this crate was already consumed
+   as `fabric-kit = { version = "0.1" }`: deleting the path outright
    would be a breaking change *inside a semver-compatible range*, which cargo
-   would resolve into `quickring/api` and the qr-glue crates with no version
+   would resolve into downstream crates with no version
    signal. Soft transitions over hard ones. The shim is re-exports, not
    definitions — there is no `.proto` left in this repo for anything to drift
    from.
-4. **This is not the QR-33 rename.** The protobuf package is still
-   `quickring.v1`; `WIRE_PROTOCOL` is still `"quickring.v1"`. QR-33 stays a
+4. **This is not the planned package rename.** The protobuf package is still
+   `quickring.v1`; `WIRE_PROTOCOL` is still `"quickring.v1"`. the planned package rename stays a
    separate, breaking change.
 
 ## What is *not* changed
@@ -92,11 +90,11 @@ Verified facts, not assumptions:
   Quickring client that links this crate.
 - `tokio-seqpacket` carries explicit `macos`/`ios` cfg branches, so it is
   expected to *compile* on Apple targets even though `AF_UNIX SOCK_SEQPACKET`
-  is not usable there. **This was not cross-compiled as part of QR-220** — the
+  is not usable there. **This was not cross-compiled as part of this change** — the
   claim here is "no evidence of a build break," not "verified building for
   iOS." Courier's Apple targets should be built once before this is relied on.
 
-**Required follow-up, owned by the messaging architect, before Courier's next
+**Required follow-up, owned by the message-kit maintainers, before Courier's next
 Apple build:** message-kit gains a default-off feature split so the wire layer
 (envelope + codec + messages) is consumable without the local-bus runtime, and
 this crate depends on it with `default-features = false`. That restores

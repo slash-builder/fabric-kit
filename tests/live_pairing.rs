@@ -1,4 +1,4 @@
-//! QR-48-50 acceptance (integration): the SDK's pairing client
+//! Acceptance (integration): the SDK's pairing client
 //! (`FabricClient::pair_initiate`/`pair_approve`/`pair_claim`) against a
 //! real hub and a real Redis.
 //!
@@ -8,7 +8,7 @@
 //! an unreachable hub a hard failure instead of a skip (CI sets it).
 //!
 //! Seeds an "existing" device's key directly in Redis, using the *exact*
-//! key format `quickring/hub`'s own `src/pairing.rs` writes
+//! key format the hub's own pairing module writes
 //! (`qr:devicekey:<account>:<device_id>`) — simulating a device that
 //! already completed a prior pairing (or is device-0, per ADR-0004).
 //! This is a deliberate, explicit coupling to the hub's internal storage
@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use fabric_kit::{DeviceKeypair, FabricClient, FabricError, PairOutcome};
-// QR-220: the wire types are message-kit's now. `fabric_kit::proto::v1`
+// the wire types are message-kit's now. `fabric_kit::proto::v1`
 // still resolves via the deprecated compat shim, but new code uses the
 // canonical path — and the shim's own coverage lives in
 // tests/proto_shim_compat.rs, so this file does not need to trip the
@@ -51,7 +51,7 @@ macro_rules! require_hub {
             Some(client) => client,
             None => {
                 let note = format!(
-                    "no hub reachable at {} (run `make up` in quickring/hub)",
+                    "no hub reachable at {} (run `make up` in the hub repository)",
                     hub_url()
                 );
                 if std::env::var_os("QR_REQUIRE_HUB").is_some() {
@@ -122,7 +122,7 @@ async fn full_pairing_flow_via_the_sdk() {
     let existing = require_hub!("sdk-pairing-existing");
     let account = existing.session().account_id.clone();
     // `pair_approve` refuses a client on the default in-memory pin book unless it
-    // is opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+    // is opted in by name (review round 8 P3); this throwaway test accepts the hole.
     let existing = existing
         .with_pin_book(std::sync::Arc::new(
             fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),

@@ -1,4 +1,4 @@
-//! **The wire-compat gate for Fabric Kit** (QR-220).
+//! **The wire-compat gate for Fabric Kit**.
 //!
 //! A byte-for-byte pinned corpus of encoded `Envelope`s, vendored verbatim
 //! from `slash-builder/message-kit`'s own golden suite
@@ -9,7 +9,7 @@
 //!
 //! ## Why this exists
 //!
-//! QR-220 deletes this crate's vendored `quickring.v1` schema, its
+//! The move to message-kit deletes this crate's vendored `quickring.v1` schema, its
 //! `build.rs` codegen step, and the generated `proto::v1` module, and
 //! consumes `message-kit`'s envelope types instead. The invariant that has
 //! to hold across that change is not "the code compiles" but **"the bytes
@@ -24,7 +24,7 @@
 //! external oracle; this crate is the thing under test.
 //!
 //! Recorded result: **35/35 identical before the refactor and 35/35
-//! identical after it**, which is what makes QR-220 a byte-identical
+//! identical after it**, which is what makes the move a byte-identical
 //! refactor rather than a wire change.
 //!
 //! ## prost drops unknown fields — that is what makes this strong
@@ -56,7 +56,7 @@
 //! ## A golden byte moving is never a test to update
 //!
 //! It is a **wire change**, and it needs a ruling from the
-//! messaging-architect plus a coordinated bump — never a re-bless. There is
+//! the maintainer plus a coordinated bump — never a re-bless. There is
 //! deliberately no bless/regenerate switch in this file: the corpus is
 //! owned by message-kit, and the only correct way to change it is to change
 //! it there, upstream, on purpose — then re-vendor here and update the
@@ -66,7 +66,7 @@
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
-// The seam. THIS BLOCK IS THE ONLY PART OF THIS FILE THAT QR-220 CHANGED.
+// The seam. THIS BLOCK IS THE ONLY PART OF THIS FILE THAT THE MOVE TO MESSAGE-KIT CHANGED.
 //
 // Before: `use fabric_kit::proto::v1::Envelope;` + `prost::Message`, i.e.
 //         this crate's own generated types from its vendored schema.
@@ -234,7 +234,7 @@ fn no_golden_exceeds_the_frame_ceiling() {
     }
 }
 
-/// **QR-134, pinned at the byte level.** `TSubscribe.since_ms` (field 2) is
+/// **Pinned at the byte level.** `TSubscribe.since_ms` (field 2) is
 /// `reserved` in the canonical schema: a subscription is always
 /// forward-only, and catch-up is `TCatchUp`'s job alone.
 ///
@@ -270,7 +270,7 @@ fn t_subscribe_encodes_no_since_ms_field() {
         sub.len(),
         2 + topic_len,
         "TSubscribe carries trailing bytes beyond `topic` — a since_ms (field 2) \
-         key would appear here. QR-134 says forward-only: {}",
+         key would appear here. The schema says forward-only: {}",
         hex::encode(sub),
     );
 }
@@ -282,7 +282,7 @@ fn t_subscribe_encodes_no_since_ms_field() {
 ///
 /// These are the hashes of `slash-builder/message-kit`'s
 /// `tests/golden/*.bin` as vendored here. Changing one is a wire change and
-/// needs a messaging-architect ruling — not a re-bless.
+/// needs a the maintainer ruling — not a re-bless.
 const PINNED_SHA256: &[(&str, &str)] = &[
     (
         "d_deliver",
@@ -452,7 +452,7 @@ fn the_corpus_matches_its_pinned_hashes() {
         drifted.is_empty(),
         "THE GOLDEN CORPUS MOVED — {} of {} vectors no longer match their pinned hash.\n\
          A golden byte moving is a wire change, not a test to re-bless: it needs a\n\
-         messaging-architect ruling and a coordinated bump. If message-kit's corpus\n\
+         the maintainer ruling and a coordinated bump. If message-kit's corpus\n\
          legitimately changed upstream, re-vendor and update these hashes in the same\n\
          commit so both moves are visible together.\n{}",
         drifted.len(),

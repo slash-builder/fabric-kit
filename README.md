@@ -1,138 +1,89 @@
-# Fabric Kit
+# fabric-kit
 
-> The **Quickring SDK**. Topic pub/sub, scene-state sync,
-> family-graph presence, and pairing-token primitives for any
-> Quickring-aware application.
-
+[![ci](https://github.com/slash-builder/fabric-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/slash-builder/fabric-kit/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-![Status: pre-release](https://img.shields.io/badge/status-pre--release-orange.svg)
 
-Fabric Kit is the official SDK for **Quickring**, an opinionated
-household / small-group messaging fabric. It's the library any
-application uses to participate in the fabric — to subscribe to a
-topic, publish an event, read or write household scene state, fetch
-family-graph presence, or mint a pairing token.
+Fabric Kit is a Rust SDK for **Quickring**, a household / small-group messaging fabric. It is the client library an
+application uses to talk to a Quickring hub over WebSocket: connect and complete the handshake, publish and subscribe
+to topics, pair devices, verify the household roster, and seal and open end-to-end encrypted payloads.
 
-Brand-neutral by design — anything Quickring-fabric lives here, but
-anything specific to a particular product family (audio identity,
-device-side capability runtime, household-surface UI patterns) lives
-in a separate kit.
+It is published on crates.io as **`slashbuilder-fabric-kit`**. The library name is `fabric_kit`, so the code says
+`use fabric_kit::...`.
 
-## Status
+**Status: pre-1.0, alpha.** Expect breaking changes between 0.x minor versions, each called out in
+[CHANGELOG.md](CHANGELOG.md). The crate has had several rounds of security review (see the changelog), but it has not
+been audited by a third party. Do not rely on it to protect anything you cannot afford to lose.
 
-Pre-1.0. The four-primitive surface (topics, scene state,
-family-graph, pairing) is locked in shape; concrete implementations
-arrive as the QR-29 stories close. Dart bindings via
-`flutter_rust_bridge` follow when the first Flutter consumer is
-ready.
+## What it is, and what it is not
 
-This crate is only useful when a **Quickring Current** daemon is
-running on the local box — Current is the fabric daemon Fabric Kit
-talks to.
+**In scope.** The client side of the Quickring fabric protocol: a tag-correlated publish / subscribe client over
+WebSocket (`wss://` with the public web roots or with a pinned household CA); device pairing and the roster verifier;
+sender authentication for sealed frames; HPKE-based key wrapping and XChaCha20-Poly1305 payload sealing; a pin store for
+device keys.
+
+**Out of scope.** The fabric protocol itself, which is specified separately
+([`slash-builder/hearth`](https://github.com/slash-builder/hearth)); the hub; anything specific to one product family.
+The wire types are not defined here: they come from
+[`slashbuilder-message-kit`](https://github.com/slash-builder/message-kit), which vendors the canonical schema. The
+protocol package is still named `quickring.v1`; renaming it later is a coordinated, breaking wire change.
 
 ## Quick start
 
 ```toml
 [dependencies]
-fabric-kit = "0.1"
-tokio      = { version = "1", features = ["full"] }
+slashbuilder-fabric-kit = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 ```rust
-// (illustrative — concrete API lands as QR-29 stories close)
+use fabric_kit::FabricClient;
 
-use fabric_kit::{FabricClient, pairing::PAIRING_TOKEN_TTL_SECONDS};
+#[tokio::main]
+async fn main() -> Result<(), fabric_kit::FabricError> {
+    let client = FabricClient::connect("ws://127.0.0.1:8080/v1", "<bearer token>", "my-device").await?;
 
-let client = FabricClient::connect().await?;            // local Current
-
-let _sub = client.topic("household.lights").subscribe().await?;
-client.topic("household.lights").publish(json!({ "scene": "evening" })).await?;
-
-let token = client.pairing().mint(PAIRING_TOKEN_TTL_SECONDS).await?;
-//                                ^ 60 seconds, per the protocol spec
+    let mut sub = client.subscribe("account/<account-id>/broadcast").await?;
+    client
+        .publish("account/<account-id>/broadcast", b"hello".to_vec(), None)
+        .await?;
+    if let Some(delivery) = sub.next().await {
+        println!("{} bytes from {}", delivery.payload.len(), delivery.sender_device_id);
+    }
+    Ok(())
+}
 ```
 
-## The four primitives
+Running it needs a Quickring hub to connect to. The integration tests in `tests/live_*.rs` run against a real hub and
+Redis, and skip themselves with a notice when none is reachable.
 
-| Primitive       | Use                                                                |
-|-----------------|--------------------------------------------------------------------|
-| **Topic**       | Subscribe + publish. The fabric's main event surface.              |
-| **Scene state** | Read / write household-scoped state with eventual-consistency sync. |
-| **Family graph**| Fetch family membership + presence; identity-keyed.                 |
-| **Pairing**     | Mint, parse, validate, expire short-lived pairing tokens (60s TTL). |
+## Transport security
 
-## Audience
+Use `wss://`. `ws://` is for loopback and development only. With no CA pins configured, the SDK will connect over `ws://` to any host and send the token in clear; with pins configured, `ws://` is refused. See [SECURITY.md](SECURITY.md#transport-security).
 
-Anyone building on Quickring — first-party products
-(the Courier file-sharing app, the Thunderhead dashboard, on-device
-Conductors) and third-party Quickring apps. If you're not consuming
-Quickring, this crate isn't useful in isolation — it's an SDK.
+## Platforms and Rust version
 
-## Bindings
-
-The crate ships a Rust core. Bindings to other languages land as
-demand surfaces:
-
-- **Dart** via `flutter_rust_bridge` (when the first Flutter consumer
-  is ready).
-- **Swift / Kotlin** via `uniffi` (if direct-native iOS / Android need
-  surfaces).
-- **C ABI** via `cbindgen` (for arbitrary-language consumers).
-
-## Scope
-
-**In scope.** Topic publish / subscribe wrapping the local Current
-daemon. Scene-state client with sync semantics. Family-graph client.
-Pairing-token primitives. Subscribe-time capability declarations.
-
-**Out of scope.** The Quickring fabric *protocol* itself — that lives
-in `quickring/quickring.me/docs/protocol.md`, governed by Spec Kit's
-conventions. The Current daemon. Anything brand-specific (audio
-identity, the device-side capability gate, household-surface UI) —
-those live in their own kits.
+- **Minimum supported Rust version: see `rust-version` in `Cargo.toml`**, tested in CI with a dependency set resolved for
+  that version.
+- TLS is pure Rust (`rustls` with bundled web roots): no system OpenSSL.
 
 ## Building from source
 
-```bash
+```sh
 git clone https://github.com/slash-builder/fabric-kit.git
 cd fabric-kit
-make all          # build + lint + test
+cargo test
 ```
-
-Requires Rust 1.74+.
-
-Running tests against a live Current daemon requires Quickring
-itself; for unit tests an in-memory transport stub is used.
 
 ## Contributing
 
-Contributions welcome under Apache-2.0. Sign your commits with
-`git commit -s` (Developer Certificate of Origin).
-
-The brand-neutrality of this SDK is load-bearing — if a proposed
-addition is specific to one product family, it probably belongs in
-that family's kit instead. The Quickring protocol spec is the
-canonical reference for what the SDK exposes.
+Contributions are welcome under Apache-2.0, signed off with `git commit -s` (Developer Certificate of Origin). Read
+[CONTRIBUTING.md](CONTRIBUTING.md) first. Report a vulnerability privately: [SECURITY.md](SECURITY.md).
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
-
-The names **Quickring**, **Current**, **Courier**, and the QR-mark
-visual identity are reserved Lockamy Studios trademarks. The Apache
-licence covers the code; the brand is not licensed for use in
-competing or misrepresentative projects.
+Apache-2.0. See [LICENSE](LICENSE).
 
 ## About
 
-Fabric Kit lives in the [slash-builder](https://github.com/slash-builder)
-OSS-infrastructure org and is part of the **Lockamy Studios Kit
-ecosystem** — it implements the [Quickring](https://github.com/quickring)
-fabric protocol but is not itself Quickring-org-hosted. The Current
-daemon is the fabric on the local box; this SDK talks to it.
-Downstream consumers compose this kit with Identity Kit (for the
-account / family-graph types) and, for product-specific layers, with
-Score Kit (Thunderhead Conductors), Design Kit (Flutter UIs), or
-their own application code.
-
-Maintained by [Douglas Lockamy](https://lockamystudios.com).
+Part of the SlashBuilder Kit ecosystem, at [slash-builder](https://github.com/slash-builder). It implements the
+[Quickring](https://github.com/quickring) fabric protocol but is not itself Quickring-org-hosted.

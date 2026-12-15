@@ -66,7 +66,7 @@ macro_rules! require_hub {
             Some(client) => client,
             None => {
                 let note = format!(
-                    "no hub reachable at {} (run `make up` in quickring/hub)",
+                    "no hub reachable at {} (run `make up` in the hub repository)",
                     hub_url()
                 );
                 if std::env::var_os("QR_REQUIRE_HUB").is_some() {
@@ -179,7 +179,7 @@ async fn pair_a_real_device(label_suffix: &str) -> (FabricClient, PairedDevice) 
         .expect("connect as device-0 (just seeded above)");
     let account = device0.session().account_id.clone();
     // `pair_approve` refuses a client on the default in-memory pin book unless it
-    // is opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+    // is opted in by name (review round 8 P3); this throwaway test accepts the hole.
     let device0 = device0
         .with_pin_book(std::sync::Arc::new(
             fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),
@@ -267,7 +267,7 @@ async fn full_key_admission_exchange_via_the_sdk() {
     let epoch = 0u32;
 
     // A subscribes to the broadcast topic BEFORE B publishes anything —
-    // subscriptions are forward-only (QR-134), so ordering here is not
+    // subscriptions are forward-only, so ordering here is not
     // incidental.
     let broadcast_topic = format!("account/{account}/broadcast");
     let mut a_broadcast_sub = device_a
