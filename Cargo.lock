@@ -1524,6 +1524,8 @@ dependencies = [
 [[package]]
 name = "slashbuilder-message-kit"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61b20cb5451dc4a1fd8cfc23572d1216a019d623e49574f44b1328d461d1abef"
 dependencies = [
  "async-trait",
  "bytes",
