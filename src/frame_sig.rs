@@ -59,7 +59,7 @@
 //! | 6 | `sender_device_id` is not this device | [`AuthError::Reflection`] |
 //! | 7 | the sender is in the **verified** roster **with a v2 attestation** (a sealing key), **and its keys agree with the pin** this device made for that id (L1) | [`AuthError::UnknownSender`], [`AuthError::RosterUnavailable`], [`AuthError::PinMismatch`], [`AuthError::PinStore`] |
 //! | 8 | the signature verifies (`verify_strict`) under that entry's key | [`AuthError::BadSignature`] |
-//! | 9 | `|now - signed_at_ms| <= 120 s`, and the hub's own clock agrees with ours to the same bound | [`AuthError::TimestampOutsideWindow`], [`AuthError::ClockSkew`] |
+//! | 9 | `\|now - signed_at_ms\| <= 120 s`, and the hub's own clock agrees with ours to the same bound | [`AuthError::TimestampOutsideWindow`], [`AuthError::ClockSkew`] |
 //! | 10 | `(sender, nonce)` not seen; recorded only here, after 8 and 9 | [`AuthError::Replay`], [`AuthError::SenderReplayQuota`], [`AuthError::ReplayCacheFull`] |
 //!
 //! Step 9 needs no roster, so it **runs before 7**: a stale, future-dated or
