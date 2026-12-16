@@ -1,4 +1,4 @@
-//! Pairing-token primitives (QR-48-50): a device's Ed25519 identity keypair
+//! Pairing-token primitives: a device's Ed25519 identity keypair
 //! and the signature it produces for `TPair(APPROVE)`.
 //!
 //! The wire flow itself (`TPair`/`RPair`/`DPairClaim`/`DPairResult`) lives
@@ -9,8 +9,8 @@
 //!
 //! ## Algorithm
 //!
-//! Ed25519, matching `quickring/hub`'s own implementation choice
-//! (`hub/src/pairing.rs`) — protocol.md itself pins no algorithm
+//! Ed25519, matching the hub's own implementation choice
+//! (the hub's `pairing` module) — protocol.md itself pins no algorithm
 //! ("signature over `new_device_pubkey` by an existing-device signing
 //! key"), so this has to agree with whatever the hub actually verifies
 //! against, not just be internally self-consistent.
@@ -25,6 +25,7 @@
 //! are the serialization boundary for that.
 
 use ed25519_dalek::{Signer, SigningKey};
+use rand::RngCore;
 
 /// protocol.md: "The pair session expires after 60 seconds."
 pub const PAIRING_SESSION_TTL_SECONDS: u64 = 60;
@@ -39,15 +40,18 @@ pub const PAIRING_SESSION_TTL_SECONDS: u64 = 60;
 ///   when it was itself paired — on hand to sign the claimed device's
 ///   pubkey. A device that has never itself completed a pairing (e.g. a
 ///   `StaticCreds` dev/test account) has nothing to sign with; see
-///   `hub/src/pairing.rs`'s docs on the device-0/bootstrap gap for why
+///   the hub's `pairing` module's docs on the device-0/bootstrap gap for why
 ///   that's a real, not-yet-closed precondition, not a bug here.
 pub struct DeviceKeypair(SigningKey);
 
 impl DeviceKeypair {
     /// Generate a fresh keypair from the OS CSPRNG.
     pub fn generate() -> Self {
-        let mut rng = rand::rngs::OsRng;
-        Self(SigningKey::generate(&mut rng))
+        // ed25519-dalek 3's `SigningKey::generate` wants a `rand_core` 0.10 RNG; this crate's RNG is `rand` 0.8's `OsRng`.
+        // Drawing the 32-byte seed here and calling `from_bytes` is exactly what `generate` does internally.
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(seed.as_mut_slice());
+        Self(SigningKey::from_bytes(&seed))
     }
 
     /// Reload a previously-generated keypair from its persisted 32-byte
@@ -82,6 +86,26 @@ impl DeviceKeypair {
 mod tests {
     use super::*;
 
+    /// RFC 8032 section 7.1, TEST 1 (empty message): pins that the Ed25519 stack (ed25519-dalek 3 on curve25519-dalek 5)
+    /// derives the same public key and signature from a seed as the 2.x stack this crate used before.
+    #[test]
+    fn ed25519_rfc8032_test_1_known_answer() {
+        let seed: [u8; 32] =
+            hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let kp = DeviceKeypair::from_bytes(seed);
+        assert_eq!(
+            hex::encode(kp.public_key_bytes()),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        assert_eq!(
+            hex::encode(kp.sign(b"")),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+    }
+
     #[test]
     fn generate_produces_usable_keys() {
         let kp = DeviceKeypair::generate();
@@ -111,7 +135,7 @@ mod tests {
 /// The pairing payload a new device scans or is given (QR code or text):
 /// `quickring://pair?session=<id>&endpoint=<percent-encoded hub URL>[&ca=<pin>,<pin>]`.
 ///
-/// `session` and `endpoint` are what the hub itself writes (`hub/src/pairing.rs`,
+/// `session` and `endpoint` are what the hub itself writes (the hub's `pairing` module,
 /// `TPair(INITIATE)`'s `qr_payload`). **`ca`** is added by the approving device
 /// for a household whose hub is pinned (see [`crate::hub_tls`]): a
 /// comma-separated list of 1 to [`crate::hub_tls::MAX_PINS`] SPKI pins (64 hex
@@ -133,7 +157,7 @@ pub struct PairPayload {
     /// roster and content-key grants against a root it got in person.
     pub household_root: Option<[u8; 32]>,
     /// A fallback dial address (`alt=`, percent-encoded `host:port`, e.g.
-    /// `192.168.50.212:443`) for when the endpoint's name does not resolve. Dial
+    /// `192.0.2.212:443`) for when the endpoint's name does not resolve. Dial
     /// [`Self::fallback_endpoint`] with [`crate::hub_tls::HubTrust::with_server_name`]
     /// set to the endpoint's host, so the certificate is still checked against
     /// the name. Only with pins.
@@ -359,11 +383,11 @@ mod pair_payload_tests {
 
     #[test]
     fn the_hubs_own_payload_parses_and_pins_round_trip() {
-        let hub = "quickring://pair?session=3f2a-11&endpoint=wss%3A%2F%2Fhearth.softsurve.com%2Fv1";
+        let hub = "quickring://pair?session=3f2a-11&endpoint=wss%3A%2F%2Fhearth.example.com%2Fv1";
         let p = PairPayload::parse(hub).unwrap();
         assert_eq!(
             (p.session.as_str(), p.endpoint.as_str()),
-            ("3f2a-11", "wss://hearth.softsurve.com/v1")
+            ("3f2a-11", "wss://hearth.example.com/v1")
         );
         assert!(p.hub_trust().unwrap().is_none());
         assert_eq!(
@@ -381,18 +405,18 @@ mod pair_payload_tests {
         let full = PairPayload::parse(&uri)
             .unwrap()
             .with_household_root([9u8; 32])
-            .with_alt(Some("192.168.50.212:443".into()));
+            .with_alt(Some("192.0.2.212:443".into()));
         let furi = full.to_uri();
         assert!(
             furi.contains(&format!("&root={}", "09".repeat(32)))
-                && furi.ends_with("&alt=192.168.50.212%3A443")
+                && furi.ends_with("&alt=192.0.2.212%3A443")
         );
         let fb = PairPayload::parse(&furi).unwrap();
         assert_eq!(fb, full);
-        assert_eq!(fb.endpoint_host(), Some("hearth.softsurve.com"));
+        assert_eq!(fb.endpoint_host(), Some("hearth.example.com"));
         let (url, trust) = fb.fallback_endpoint().unwrap().unwrap();
-        assert_eq!(url, "wss://192.168.50.212:443/v1");
-        assert_eq!(trust.server_name(), Some("hearth.softsurve.com"));
+        assert_eq!(url, "wss://192.0.2.212:443/v1");
+        assert_eq!(trust.server_name(), Some("hearth.example.com"));
         // unknown parameters are ignored; order does not matter
         let reordered = format!(
             "quickring://pair?x=1&ca={}&endpoint=wss%3A%2F%2Fh%2Fv1&session=s",
@@ -406,8 +430,8 @@ mod pair_payload_tests {
 
     #[test]
     fn an_ip_endpoint_with_pins_and_no_fallback_is_a_complete_payload() {
-        // The venus no-domain path: wss://<ip>/v1, the certificate's SAN is the IP, no alt=.
-        let hub = "quickring://pair?session=s-1&endpoint=wss%3A%2F%2F192.168.50.212%2Fv1";
+        // The no-domain path: wss://<ip>/v1, the certificate's SAN is the IP, no alt=.
+        let hub = "quickring://pair?session=s-1&endpoint=wss%3A%2F%2F192.0.2.212%2Fv1";
         let p = PairPayload::parse(hub)
             .unwrap()
             .with_hub_ca_pins(&[[3u8; 32], [4u8; 32]])
@@ -415,8 +439,8 @@ mod pair_payload_tests {
         let back = PairPayload::parse(&p.to_uri()).unwrap();
         assert_eq!(back, p);
         assert!(!back.to_uri().contains("alt="));
-        assert_eq!(back.endpoint, "wss://192.168.50.212/v1");
-        assert_eq!(back.endpoint_host(), Some("192.168.50.212"));
+        assert_eq!(back.endpoint, "wss://192.0.2.212/v1");
+        assert_eq!(back.endpoint_host(), Some("192.0.2.212"));
         assert!(
             back.fallback_endpoint().unwrap().is_none(),
             "no fallback without alt"

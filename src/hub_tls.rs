@@ -1,5 +1,5 @@
 //! Pinned trust for a hub's `wss://` certificate: a **household CA** instead of
-//! the public web roots (WP4's venus design: TLS ends on the household's own
+//! the public web roots (TLS ends on the household's own
 //! host, with a primary and a backup CA, both name-constrained to the hub's
 //! name and address, and pinned by every client).
 //!
@@ -32,6 +32,33 @@ use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
 
 use crate::error::FabricError;
+
+/// The rustls crypto provider every TLS configuration in this crate uses: `ring`, chosen explicitly. rustls 0.23 has no
+/// single built-in default (it picks one from the crate features, and panics when two are compiled in), and this crate
+/// already ran on `ring` under rustls 0.22, so the choice is kept and made visible. `ring` is pure-Rust-plus-asm with no
+/// system dependency; the alternative, `aws-lc-rs`, needs a C/CMake toolchain on every Courier target.
+///
+/// rustls 0.23.48 deprecated `rustls::crypto::ring::default_provider` ("no support for post-quantum algorithms"): this
+/// connection offers only the classical X25519/secp256r1/secp384r1 key exchanges, as it always did. Moving to
+/// `aws-lc-rs` for hybrid ML-KEM is a separate decision (build-matrix cost), not part of this advisory upgrade.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// A rustls client configuration that trusts the bundled Mozilla web roots (`wss://` without household pins).
+pub(crate) fn web_roots_client_config() -> Arc<rustls::ClientConfig> {
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("the ring provider supports the default TLS protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
 
 /// The most pins one trust may hold.
 pub const MAX_PINS: usize = 8;
@@ -155,11 +182,13 @@ impl HubTrust {
 
     /// A rustls client configuration that trusts only these pins.
     pub fn client_config(&self) -> Arc<rustls::ClientConfig> {
-        let cfg = rustls::ClientConfig::builder()
+        let cfg = rustls::ClientConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("the ring provider supports the default TLS protocol versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
                 trust: self.clone(),
-                provider: Arc::new(rustls::crypto::ring::default_provider()),
+                provider: ring_provider(),
             }))
             .with_no_client_auth();
         Arc::new(cfg)
@@ -267,13 +296,25 @@ impl ServerCertVerifier for PinnedVerifier {
 pub(crate) mod tests {
     use super::*;
     use rcgen::{
-        BasicConstraints, Certificate, CertificateParams, GeneralSubtree, IsCa, NameConstraints,
-        SanType,
+        BasicConstraints, Certificate, CertificateParams, GeneralSubtree, IsCa, KeyPair,
+        NameConstraints, SanType,
     };
 
+    /// A throwaway CA: rcgen 0.13 keeps the signed certificate and its key apart, and both are needed to issue leaves.
+    pub(crate) struct TestCa {
+        cert: Certificate,
+        key: KeyPair,
+    }
+
+    impl TestCa {
+        pub(crate) fn der(&self) -> Vec<u8> {
+            self.cert.der().to_vec()
+        }
+    }
+
     /// A throwaway household CA, name-constrained to `hearth.test` and `127.0.0.1`.
-    pub(crate) fn ca(constrained: bool) -> Certificate {
-        let mut p = CertificateParams::new(vec![]);
+    pub(crate) fn ca(constrained: bool) -> TestCa {
+        let mut p = CertificateParams::new(vec![]).unwrap();
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         p.distinguished_name
             .push(rcgen::DnType::CommonName, "throwaway household CA");
@@ -289,28 +330,29 @@ pub(crate) mod tests {
                 excluded_subtrees: vec![],
             });
         }
-        Certificate::from_params(p).unwrap()
+        let key = KeyPair::generate().unwrap();
+        let cert = p.self_signed(&key).unwrap();
+        TestCa { cert, key }
     }
 
     /// A leaf for `names` (DNS) and `ips`, signed by `ca`: (leaf DER, leaf key PKCS#8 DER).
     pub(crate) fn leaf(
-        ca: &Certificate,
+        ca: &TestCa,
         names: &[&str],
         ips: &[std::net::IpAddr],
     ) -> (Vec<u8>, Vec<u8>) {
-        let mut p = CertificateParams::new(names.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let mut p = CertificateParams::new(names.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .unwrap();
         for ip in ips {
             p.subject_alt_names.push(SanType::IpAddress(*ip));
         }
-        let c = Certificate::from_params(p).unwrap();
-        (
-            c.serialize_der_with_signer(ca).unwrap(),
-            c.serialize_private_key_der(),
-        )
+        let key = KeyPair::generate().unwrap();
+        let c = p.signed_by(&key, &ca.cert, &ca.key).unwrap();
+        (c.der().to_vec(), key.serialize_der())
     }
 
-    pub(crate) fn pin_of(ca: &Certificate) -> [u8; 32] {
-        spki_sha256_of_cert_der(&ca.serialize_der().unwrap()).unwrap()
+    pub(crate) fn pin_of(ca: &TestCa) -> [u8; 32] {
+        spki_sha256_of_cert_der(&ca.der()).unwrap()
     }
 
     fn verify(
@@ -321,7 +363,7 @@ pub(crate) mod tests {
     ) -> Result<(), rustls::Error> {
         let v = PinnedVerifier {
             trust: trust.clone(),
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: ring_provider(),
         };
         let inter: Vec<CertificateDer> = chain
             .iter()
@@ -340,7 +382,7 @@ pub(crate) mod tests {
     #[test]
     fn the_pin_is_the_sha256_of_the_cas_spki_der() {
         let ca = ca(true);
-        let want: [u8; 32] = Sha256::digest(ca.get_key_pair().public_key_der()).into();
+        let want: [u8; 32] = Sha256::digest(ca.key.public_key_der()).into();
         assert_eq!(pin_of(&ca), want);
         assert_eq!(parse_pin(&hex::encode(want)).unwrap(), want);
         assert!(parse_pin("abcd").is_err());
@@ -355,40 +397,25 @@ pub(crate) mod tests {
         let trust = HubTrust::from_spki_sha256(&[pin_of(&primary), pin_of(&backup)]).unwrap();
         let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         let (l, _) = leaf(&primary, &["hearth.test"], &[ip]);
-        let p_der = primary.serialize_der().unwrap();
+        let p_der = primary.der();
         // the CA comes in the chain (leaf + CA): name and IP SAN both verify
         verify(&trust, &l, std::slice::from_ref(&p_der), "hearth.test").unwrap();
         verify(&trust, &l, std::slice::from_ref(&p_der), "127.0.0.1").unwrap();
         // a leaf from the backup CA verifies too
         let (lb, _) = leaf(&backup, &["hearth.test"], &[]);
-        verify(
-            &trust,
-            &lb,
-            &[backup.serialize_der().unwrap()],
-            "hearth.test",
-        )
-        .unwrap();
+        verify(&trust, &lb, &[backup.der()], "hearth.test").unwrap();
         // wrong host name
         assert!(verify(&trust, &l, std::slice::from_ref(&p_der), "other.test").is_err());
         // a CA that is not pinned, even if it sends itself along
         let (ls, _) = leaf(&stranger, &["hearth.test"], &[]);
-        assert!(verify(
-            &trust,
-            &ls,
-            &[stranger.serialize_der().unwrap()],
-            "hearth.test"
-        )
-        .is_err());
+        assert!(verify(&trust, &ls, &[stranger.der()], "hearth.test").is_err());
         // no CA in the chain and none supplied: nothing to anchor to
         assert!(verify(&trust, &l, &[], "hearth.test").is_err());
         // ... unless the caller supplies the pinned CA certificate
         let with_ca = trust.clone().with_ca_der(&p_der).unwrap();
         verify(&with_ca, &l, &[], "hearth.test").unwrap();
         assert!(
-            trust
-                .clone()
-                .with_ca_der(&stranger.serialize_der().unwrap())
-                .is_err(),
+            trust.clone().with_ca_der(&stranger.der()).is_err(),
             "a supplied CA must match a pin"
         );
         // the CA's name constraints hold: a pinned CA cannot vouch for another name

@@ -1,4 +1,4 @@
-//! QR-137 acceptance (integration): the SDK's roster verifier
+//! Acceptance (integration): the SDK's roster verifier
 //! (`RosterEntry` verification per protocol.md §5.4) against a real hub and
 //! real Redis.
 //!
@@ -14,7 +14,7 @@
 //! ## for context; this file used to work around them, it no longer needs
 //! ## to)
 //!
-//! 1. **Hub-side, closed by `quickring/hub` PR #20 (`b0d9b58`).**
+//! 1. **Hub-side, closed by a hub pull request.**
 //!    `RRoster.household_authority_root_pubkey` was not populated via the
 //!    sanctioned dev/redis-seed pairing path, so `fetch_roster`
 //!    deterministically failed at verification step 1 (previously asserted
@@ -113,7 +113,7 @@ macro_rules! require_hub {
             Some(client) => client,
             None => {
                 let note = format!(
-                    "no hub reachable at {} (run `make up` in quickring/hub)",
+                    "no hub reachable at {} (run `make up` in the hub repository)",
                     hub_url()
                 );
                 if std::env::var_os("QR_REQUIRE_HUB").is_some() {
@@ -177,13 +177,13 @@ async fn seed_device_key(account: &str, device_id: &str, pubkey: &[u8]) {
 /// nothing could ever sign under it), and hub PR #20's own bootstrap
 /// primitive (`bootstrap_cli::bootstrap_device0`) is `SET NX` — first write
 /// wins — so a second bootstrap attempt through *that* path is correctly a
-/// no-op (confirmed by `quickring/hub`'s own
+/// no-op (confirmed by the hub's own
 /// `dev_seeded_device0_yields_a_stable_correct_root_after_a_real_pairing`).
 /// This test has no access to that hub-internal primitive — only the wire
 /// and Redis — so it mirrors hub's own dev-seed pattern at the layer it CAN
 /// reach: `DEL` the exact key `pairing::register_device_key_if_absent`
 /// writes (`qr:devicekey:<account>:device-0`, confirmed against
-/// `quickring/hub`'s `src/pairing.rs`: `device_key_key` /
+/// the hub's pairing module: `device_key_key` /
 /// `DEVICE_ZERO_ID == "device-0"`), then a plain, unconditional `SET` — the
 /// same `seed_device_key` helper already used for every other seeded
 /// device in this file — to install a keypair this test generated and
@@ -261,7 +261,7 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
         .expect("connect as device-0 (just seeded above)");
     let account = device0.session().account_id.clone();
     // `pair_approve` refuses a client on the default in-memory pin book unless it
-    // is opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+    // is opted in by name (review round 8 P3); this throwaway test accepts the hole.
     let device0 = device0
         .with_pin_book(std::sync::Arc::new(
             fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),
@@ -323,7 +323,7 @@ async fn pair_a_real_device(label_suffix: &str) -> PairedDevice {
     }
 }
 
-/// QR-137: pair a device for real, fetch the real roster, and confirm the
+/// pair a device for real, fetch the real roster, and confirm the
 /// paired device shows up as a fully verified, sealing-key-bearing entry —
 /// this file's original acceptance criterion, no longer blocked (see module
 /// docs, "History"). Stretch goal folded in here rather than as a separate
@@ -398,7 +398,7 @@ async fn roster_read_after_v2_pairing() {
     // The grantor is device-0 — the household entity, whose identity key is
     // the household authority root. It signs each §5.7 record; the paired
     // device accepts it only because that signature verifies against the
-    // root it already holds (QR-228: before the content_key.rs cutover this
+    // root it already holds (before the content_key.rs cutover this
     // path emitted an unsigned blob and would have accepted a record from
     // anyone who could read the public roster).
     let content_key = SymmetricKey::from_bytes([0x5Eu8; 32]);
@@ -448,7 +448,7 @@ async fn roster_read_after_v2_pairing() {
          the original content key byte-for-byte"
     );
 
-    // The other half of QR-228, live: the same record must be *rejected*
+    // The other half of that change, live: the same record must be *rejected*
     // when the signer cannot be resolved to an authority this device holds.
     // `None` is §5.8 step 3's "unverifiable grantor", and a wrong root is a
     // signer mismatch — both deny, and neither yields a key.
@@ -478,7 +478,7 @@ async fn roster_read_after_v2_pairing() {
     );
 }
 
-/// QR-137, test #5 (LOAD-BEARING): signature reconstruction from the
+/// Test #5 (LOAD-BEARING): signature reconstruction from the
 /// entry's own fields, not a repeated copy. `roster::verify_roster` and
 /// `roster::verify_link` are `pub(crate)` (confirmed: calling either from
 /// this file does not compile), so this exercises the *exact* public,
@@ -644,7 +644,7 @@ async fn signature_reconstruction_from_entry_fields() {
     );
 }
 
-/// QR-137: fetch-before-wrap. Now that `fetch_roster` is unblocked (module
+/// fetch-before-wrap. Now that `fetch_roster` is unblocked (module
 /// docs, "History"), the positive path wraps to an actually-fetched,
 /// actually-verified roster — no hand-constructed entry needed for that
 /// half any more. See doc comments inline for what each assertion proves.
@@ -713,7 +713,7 @@ async fn fetch_before_wrap_enforced() {
     // roster passed to `seal_to_devices` MUST be freshly verified…") and
     // what the type system / runtime actually enforces at this layer.
     //
-    // QR-228 narrowed this but did not close it, and the distinction is
+    // An earlier change narrowed this but did not close it, and the distinction is
     // worth stating precisely, because it is the difference between two
     // very different bugs:
     //
@@ -726,7 +726,7 @@ async fn fetch_before_wrap_enforced() {
     //     which discloses that key to whoever holds the matching private
     //     half. Fetch-before-wrap is still the caller's obligation, and it
     //     is still unenforced by this API. That is a type-shape property,
-    //     not something either QR-228 or a live hub changes.
+    //     not something either that change or a live hub changes.
     let ghost_sealing = sealing::SealingKeypair::generate();
     let never_fetched_entry = VerifiedRosterEntry {
         device_id: "ghost-never-fetched".to_string(),
@@ -744,7 +744,7 @@ async fn fetch_before_wrap_enforced() {
         &authority_root,
         std::slice::from_ref(&never_fetched_entry),
     );
-    // FLIPPED (XREVIEW-8 Q1). This characterization test used to assert that
+    // FLIPPED (review round 8 Q1). This characterization test used to assert that
     // `seal_to_devices` wraps to an entry that never came from `fetch_roster`.
     // The grantor side is now closed as far as the type shape allows: the SDK
     // keeps a pin for every device it verified through `fetch_roster`, and

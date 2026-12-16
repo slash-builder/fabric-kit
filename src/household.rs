@@ -1,6 +1,4 @@
-//! Household authority root (R8/R9, `dlockamy/vault:
-//! wiki/decisions/household-roles-and-creation.md` and
-//! `wiki/decisions/household-model-validation.md`) — the client-side
+//! Household authority root (R8/R9) — the client-side
 //! primitives for the **authority-root rotation** that replaces a
 //! permanent, server-generated device-0 identity.
 //!
@@ -8,7 +6,7 @@
 //!
 //! [`HouseholdAuthorityRoot`] is an **authority** key (Ed25519, roots a
 //! Biscuit capability chain by chain-signing) — structurally identical to
-//! [`DeviceKeypair`](crate::DeviceKeypair) (a device's own identity key)
+//! `DeviceKeypair` (a device's own identity key)
 //! but a **distinct type on purpose**: the two must never be interchanged
 //! or derived from one another (R9's "the rules are inverses" — chained
 //! signing is correct for authority, and would be a defect for the
@@ -56,6 +54,7 @@
 //! verify.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::RngCore;
 
 use crate::pairing::DeviceKeypair;
 
@@ -84,8 +83,11 @@ impl HouseholdAuthorityRoot {
     /// authority (never in a bootstrap/operator context — see this
     /// module's docs).
     pub fn generate() -> Self {
-        let mut rng = rand::rngs::OsRng;
-        Self(SigningKey::generate(&mut rng))
+        // ed25519-dalek 3's `SigningKey::generate` wants a `rand_core` 0.10 RNG; this crate's RNG is `rand` 0.8's `OsRng`.
+        // Drawing the 32-byte seed here and calling `from_bytes` is exactly what `generate` does internally.
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(seed.as_mut_slice());
+        Self(SigningKey::from_bytes(&seed))
     }
 
     /// Reload a previously-generated root from its persisted 32-byte seed
@@ -98,7 +100,7 @@ impl HouseholdAuthorityRoot {
     }
 
     /// The 32-byte seed to persist **locally, and only locally** — this
-    /// must never be sent to a Lockamy-operated server, at any point, even
+    /// must never be sent to any server, at any point, even
     /// transiently (R8's whole point). Round-trips through
     /// [`from_bytes`](Self::from_bytes).
     pub fn to_bytes(&self) -> [u8; 32] {
@@ -131,7 +133,7 @@ impl HouseholdAuthorityRoot {
 /// than this timestamp."
 ///
 /// Self-contained modulo `account_id`, mirroring F6/F7's pairing
-/// attestation (`hub/src/pairing.rs`): `device0_pubkey` is captured **at
+/// attestation (the hub's `pairing` module): `device0_pubkey` is captured **at
 /// signing time**, not looked up later, so this record verifies
 /// ([`verify_transition_attestation`]) against nothing but its own fields
 /// plus the caller-supplied `account_id` — never a copy of `account_id`

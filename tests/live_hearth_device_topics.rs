@@ -1,8 +1,8 @@
-//! S0 (BenixOS network-transparent Venue plan): prove the Hearth hub path end
+//! S0 (Hearth plan): prove the Hearth hub path end
 //! to end with EXISTING code only. Two paired `FabricClient`s (two device
-//! identities, one household/account) exchange a `benixos.strip-board/1`
+//! identities, one household/account) exchange a `example.strip-board/1`
 //! payload on each other's **device topics**, sealed (E1) and published
-//! `EPHEMERAL`, through a real `quickring/hub` over a real Redis.
+//! `EPHEMERAL`, through a real hub over a real Redis.
 //!
 //! What is asserted (each in its own test, all against a REAL hub):
 //!
@@ -53,8 +53,8 @@ use fabric_kit::{
 };
 use message_kit::{decode, encode, messages as v1, Body, Envelope, MAX_ENVELOPE_BYTES};
 
-/// The service type the BenixOS memo wants to carry (the INNER, sealed type).
-const STRIP_BOARD: &str = "benixos.strip-board/1";
+/// An example service type (the INNER, sealed type).
+const STRIP_BOARD: &str = "example.strip-board/1";
 /// The only `payload_type` the hub ever sees on a sealed frame (P22).
 const SENTINEL: &str = "qr.seal/box";
 /// A small, binary-unsafe stand-in for a strip-wire frame.
@@ -211,7 +211,7 @@ async fn setup() -> World {
         .expect("device-0 connects");
     let account = device0.session().account_id.clone();
     // `pair_approve` refuses a client on the default in-memory pin book unless it
-    // is opted in by name (XREVIEW-8 P3); this throwaway test accepts the hole.
+    // is opted in by name (review round 8 P3); this throwaway test accepts the hole.
     let device0 = device0
         .with_pin_book(std::sync::Arc::new(
             fabric_kit::PinBook::in_memory_unsafe_for_approvals(account.clone()),
@@ -610,7 +610,7 @@ async fn device_topic_delivery_reaches_only_the_addressed_device() {
     let mut sub_a = w.a.client.subscribe(&topic_a).await.expect("A own");
     let mut sub_b = w.b.client.subscribe(&topic_b).await.expect("B own");
 
-    // No other device may even listen on B's topic (QR-116).
+    // No other device may even listen on B's topic.
     let err = match w.device0.subscribe(&topic_b).await {
         Ok(_) => panic!("device-0 must not subscribe to B's device topic"),
         Err(e) => e,
@@ -702,7 +702,7 @@ async fn unknown_and_unpaired_clients_are_refused_or_cannot_produce_an_accepted_
     }
 
     // R4: it CAN publish to B's device topic (the hub allows any account
-    // device to target any sibling, `hub/src/topic.rs:can_publish`). The hub
+    // device to target any sibling, the hub's `topic` module). The hub
     // stamps the intruder's own id. The defence is the seal, not the hub:
     //   (a) plaintext with the right inner type -> B must reject (not sealed)
     t.publish_no_retain(
@@ -775,7 +775,7 @@ async fn unknown_and_unpaired_clients_are_refused_or_cannot_produce_an_accepted_
 
 /// PINS CURRENT BEHAVIOUR (a gap, not a feature). The hub verifies device
 /// proof-of-possession only when the client volunteers a signature
-/// (`hub/src/session.rs:307-325`; `hub/src/conn.rs` computes the key lookup
+/// (the hub's `session` module; the hub's `conn` module computes the key lookup
 /// only `if !th.device_key_signature.is_empty()`). A paired device's bearer
 /// token authenticates the ACCOUNT, not the device. So device B can connect as
 /// device A's id with no signature, receive A's device-topic traffic, and

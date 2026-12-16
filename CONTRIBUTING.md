@@ -1,107 +1,81 @@
 # Contributing to Fabric Kit
 
-Thanks for your interest. Contributions are welcome — bug reports,
-feature requests, documentation improvements, and code patches.
+Thanks for your interest. Contributions are welcome: bug reports, feature requests, documentation improvements and code patches.
 
 ## Quick reference
 
-| Item                 | Value                                                |
-|----------------------|------------------------------------------------------|
-| License              | Apache-2.0 (code) — Quickring trademarks reserved    |
-| Sign-off             | `git commit -s` (Developer Certificate of Origin)    |
-| Required approver    | A code owner — see [`.github/CODEOWNERS`](.github/CODEOWNERS) |
-| Primary CI           | Jenkins (`jenkins.softsurve.com`) — the `Jenkinsfile` runs here |
-| Conduct              | [Contributor Covenant 2.1](CODE_OF_CONDUCT.md) — reports to `conduct@lockamystudios.com` |
-
-**Live-hub tests (QR-151).** `.github/workflows/ci.yml` is a mirror for
-fork contributors and has no hub/redis sidecar (a real hub image lives in
-a private Nexus registry the mirror can't and shouldn't reach — see the
-workflow file's header comment). `tests/live_pairing.rs`, `live_roster.rs`,
-`live_e1.rs`, and `live_hub.rs` soft-skip there by design; the job log
-lists them and posts a `::warning::` annotation so that's visible instead
-of a silent green check. **Jenkins is the only CI surface that actually
-exercises the live-hub path** — a GitHub Actions green check on a PR does
-not mean those suites ran for real.
+| Item | Value |
+|---|---|
+| Licence | Apache-2.0 |
+| Sign-off | `git commit -s` (Developer Certificate of Origin) |
+| Required approver | A code owner: see [`.github/CODEOWNERS`](.github/CODEOWNERS) |
+| CI | GitHub Actions, on every pull request |
+| Conduct | [Contributor Covenant 2.1](CODE_OF_CONDUCT.md); reports to `conduct@slashbuilder.com` |
+| Security | [SECURITY.md](SECURITY.md); never a public issue |
 
 ## Before you start
 
-Open an issue first for substantial design changes — new public API
-surfaces, breaking changes, new dependencies. Small changes (typos,
-doc fixes, small bug fixes) can go straight to a PR.
+Open an issue first for substantial design changes: new public API surfaces, breaking changes, new dependencies. Small changes (typos, doc fixes, small bug fixes) can go straight to a pull request.
 
 ### Kit-specific invariants
 
-**Brand-neutrality is load-bearing.** Fabric Kit is the *Quickring*
-SDK. Anything Lockamy-/Thunderhead-specific (Sonic Signature,
-device-side capability runtime, Conductor patterns) belongs in
-Score Kit, not here. PRs that drift the brand boundary will be asked to
-move the change to the right kit.
-
-The four primitive surfaces — **topic pub/sub**, **scene state**,
-**family graph**, **pairing** — are governed by the public Quickring
-protocol specification. Wire-affecting changes need a matching spec
-revision.
-
-The 60-second pairing-token TTL
-(`pairing::PAIRING_TOKEN_TTL_SECONDS`) is a spec value, not a
-configurable knob.
+- **Brand-neutrality is load-bearing.** Fabric Kit is the *Quickring* SDK. Anything specific to one product family belongs in that product's own kit; a change that drifts the boundary will be asked to move.
+- **The wire contract is not defined here.** The wire types come from [`slashbuilder-message-kit`](https://github.com/slash-builder/message-kit) and the protocol is specified in [`slash-builder/hearth`](https://github.com/slash-builder/hearth). A wire-affecting change needs a matching spec revision first. `tests/golden_vectors.rs` is a byte-exact gate: do not re-bless it to make a test pass.
+- **Cryptography is deliberately narrow.** Read the notes in `Cargo.toml` before adding a cryptographic dependency: a new crate appearing in the dependency diff is meant to read as a review red flag, not a routine addition.
 
 ## Local development
 
-```bash
-make all           # build + lint + test
-make build         # cargo build
-make test          # cargo test
-make lint          # cargo fmt --check + cargo clippy -D warnings
-make fmt           # cargo fmt --all
+```sh
+cargo build
+cargo test
+cargo fmt --all --check
+cargo clippy --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 ```
 
-Requires Rust 1.74+. End-to-end tests against a live Current daemon
-need Quickring itself; unit tests use an in-memory transport stub and
-do not.
+The `tests/live_*.rs` suites run against a real Quickring hub and Redis (set `QR_HUB_URL` and `QR_REDIS_URL`; see the header of each file). Without one they skip themselves with a notice, so a green run on a machine with no hub means those suites did **not** run. Set `QR_REQUIRE_HUB=1` to make an unreachable hub a failure instead of a skip.
 
-Cross-kit Cargo dependencies on `message-kit` and `identity-kit` are
-commented out in `Cargo.toml` until those crates have first Nexus
-releases — uncomment locally if you need to develop against them.
+Requires the Rust version in `rust-version` in `Cargo.toml` or newer. No other system dependency: TLS is pure Rust.
 
 ## Code style
 
-- `cargo fmt --all` — must produce no diff before PR.
-- `cargo clippy --all-targets --all-features -- -D warnings` — must
-  pass with zero warnings.
+- `cargo fmt --all` must produce no diff.
+- `cargo clippy --all-targets --all-features -- -D warnings` must pass with zero warnings.
+- Public items are documented, and `cargo doc` runs with warnings denied.
+
+## Continuous integration
+
+Every pull request runs formatting, clippy, docs, tests on Linux (x86-64 and arm64), macOS and Windows, the minimum-supported-Rust check, `cargo-deny` (advisories, licences, sources), `cargo-semver-checks`, a hygiene check, and a DCO check. CI has no hub, so the live suites skip there.
 
 ## Pull request process
 
-1. Fork the repo and create a feature branch from `main`.
-2. Make changes; sign each commit with `git commit -s`.
-3. Run `make all` locally and confirm it passes.
-4. Push your branch and open a PR against `main`.
-5. Address review feedback. The code owner
-   (see [`.github/CODEOWNERS`](.github/CODEOWNERS)) must approve before
-   merge.
-6. The maintainer merges.
+1. Fork the repository and create a branch from `main`.
+2. Make your changes and sign off each commit with `git commit -s`.
+3. Run the commands above and confirm they pass.
+4. Open a pull request against `main` and address review feedback. A code owner must approve before merge.
+5. The maintainer merges (squash by default).
 
-## Developer Certificate of Origin
+## Sign your commits (DCO)
 
-Signing your commits with `-s` attests to the
-[Developer Certificate of Origin](https://developercertificate.org/).
+This project uses the [Developer Certificate of Origin 1.1](https://developercertificate.org/).
+By adding a `Signed-off-by` line you certify that you wrote the change or have the right to submit it
+under the project's licence (Apache-2.0).
 
-## License
+```sh
+git commit -s -m "your message"      # adds: Signed-off-by: Your Name <you@example.com>
+git rebase --signoff main            # add the line to commits you already made
+```
 
-By submitting a contribution, you agree it will be licensed under the
-[Apache License 2.0](LICENSE).
+Use your real name and a working email address. A check on every pull request fails if any
+non-merge commit is missing the line.
 
-The names **Quickring**, **Current**, **Courier**, and the QR-mark
-visual identity are reserved Lockamy Studios trademarks; see the
-README for the trademark note.
+Under section 5 of the Apache License 2.0, a contribution you submit is licensed under the same
+terms as the project unless you state otherwise. There is no separate contributor agreement.
 
 ## Code of Conduct
 
-This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md).
-Report problems to **conduct@lockamystudios.com**.
+This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md). Be kind, assume good intent, and report problems to **conduct@slashbuilder.com**.
 
 ## About
 
-Fabric Kit lives in the [Quickring](https://github.com/quickring) org
-and is part of the **Lockamy Studios Kit ecosystem**. See
-[`AGENT.md`](AGENT.md) for design notes.
+Fabric Kit is part of the **SlashBuilder Kit ecosystem**. See the [README](README.md) for the project overview.

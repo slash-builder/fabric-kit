@@ -8,6 +8,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Known limitations
+- Plain `ws://` is accepted to any host when no CA pins are configured, so the Hello and any bearer token travel unencrypted. `ws://` is refused when pins are present. Documented under "Transport security" in the README and SECURITY.md; to be tightened (for example a non-loopback `ws://` only on explicit opt-in) in a later release.
+
+## [0.1.0] - first public release (date set when published)
+
+> The crate was developed privately before this release. The entries below are that history, kept as written;
+> nothing before 0.1.0 was published to crates.io.
+
+### Changed
+
+- **Published to crates.io as `slashbuilder-fabric-kit`.** The library name is unchanged (`fabric_kit`), so
+  `use fabric_kit::...` needs no edit. The wire types come from `slashbuilder-message-kit` 0.2 on crates.io.
+- The MSRV is declared (`rust-version`) and tested in CI.
+
 ### Added (P0 security review 2026-12-07: SR-2 root-direct enrolment, SR-5 (b) Hello ids)
 
 - **Root-direct roster reads** (SR-2). `EnrolmentPolicy { ChainToRoot, RootDirect }`
@@ -25,9 +39,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   byte. `hello_id_ok` is public so callers can validate configuration early.
   Behaviour change only for ids that could never be safe to sign without a
   context string (a space above all); hub-minted UUIDs and account ids such as
-  `benix-lab` and `dj-home` pass.
+  `lab-1` and `home-1` pass.
 
-### Changed (XREVIEW-8 sixth verification)
+### Changed (review round 8 sixth verification)
 
 - **`FilePinStorage` refuses a given path that passes through a symlink in a
   directory others can write** (S1). Resolving once per storage object did not
@@ -54,7 +68,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   session that is meant to be bearer-only. One new variant on the (not
   `#[non_exhaustive]`) `FabricError`.
 
-### Changed (follow-ups to the L1 key pinning, XREVIEW-8 fourth verification)
+### Changed (follow-ups to the L1 key pinning, review round 8 fourth verification)
 
 - **SOURCE-BREAKING: `PinStorage::is_durable` has no default.** It used to
   default to `true`, so a custom backend that dropped writes or kept them in
@@ -98,7 +112,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A receiver pins each device id to the first keys (identity, sealing, a
   sequence number reserved for L2) it verified against the household root, and
   refuses a roster that serves different keys for a pinned id. Closes the
-  XREVIEW-7 R1-bis residual (a hostile hub that omits an existing device from
+  review round 7 R1-bis residual (a hostile hub that omits an existing device from
   the roster an approver sees) for every device that has seen the honest entry
   once; the condition for merging #48. No wire change and no authority: a
   mismatch is refused, logged once, and surfaced as a typed error naming the
@@ -120,7 +134,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `a_changed_roster_key_is_refused_by_the_pin_...`); rotation needs the signed
   record of a later stage. Needs Rust 1.89 for `FilePinStorage` (`File::try_lock`).
 
-### Changed (review of the L1 pinning, XREVIEW-8)
+### Changed (review of the L1 pinning, review round 8)
 
 - **`pair_approve` refuses to run on an in-memory pin book** unless the caller
   opts in by name (`PinBook::in_memory_unsafe_for_approvals`, or
@@ -161,17 +175,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The v2 path is unchanged. `pair_claim` / `pair_claim_over` were already v2
   only (a test now pins it). v1 *verification* is untouched: devices paired in
   the v1 era still appear in a verified roster (identity key, no sealing key,
-  not a frame sender, not a wrap target, as since XREVIEW-6 F2); re-pair them.
+  not a frame sender, not a wrap target, as since review round 6 F2); re-pair them.
   **API:** one new variant on the (not `#[non_exhaustive]`) `FabricError`,
   which a caller with an exhaustive `match` must handle; none of the known
-  consumers (Courier, gateway, api, hearth-agent-poc, benix-claim-agent)
-  matches the enum exhaustively. Needs a hub that rejects v1 claims
-  (`quickring/hub` `s1/reject-v1-pairing`) to be complete, but works against
+  consumers matches the enum exhaustively. Needs a hub that rejects v1 claims
+  to be complete, but works against
   any hub.
 
 ### Fixed
 
-- **XREVIEW-6 review of the S1c layer (all inside the unreleased S1c work).**
+- **review round 6 review of the S1c layer (all inside the unreleased S1c work).**
   F1: `pair_approve` refuses a `new_device_pubkey` that is not 32 bytes on both
   the v1 and v2 branches (a v1 approval signs the claimed bytes verbatim with
   no context string, so it was a frame-signing oracle); an honest 32-byte v1
@@ -209,19 +222,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   protocol feature. Live tests: `tests/live_hearth_signed_frames.rs`; the S1a
   `#[ignore]`d marker is now `sender_check_plugs_in_at_open_authenticated`.
 
-- **S1d: the Hearth provider, as a separate workspace crate
-  (`crates/hearth-provider`, `publish = false`), stacked on S1c.** An
-  implementation of message-kit's `RemoteTransport` over a hub session: node
-  address = `account/<a>/device/<d>`, the message-kit frame carried inside the
-  E1 seal as a signed, `EPHEMERAL` publish, service selected by `payload_type`,
-  every inbound frame authenticated with S1c's `FrameAuthenticator`, and a
-  deny-by-default `PeerPolicy` for what an authenticated device may call. The
-  root `Cargo.toml` becomes a workspace root with `default-members` covering
-  both crates; **the SDK crate itself is unchanged** (no source or API change in
-  `fabric-kit`). Live test: `crates/hearth-provider/tests/live_two_routers.rs`.
+- **S1d: the Hearth provider** was developed as a separate, unpublished workspace crate stacked on S1c. It is not part of this repository's public tree; the SDK crate is unchanged by it.
 
-- **S1a: SDK primitives for the Hearth provider (BenixOS network-transparent
-  Venue plan), all additive.**
+- **S1a: SDK primitives for the Hearth provider (Hearth plan), all additive.**
   `FabricClient::publish_encrypted_no_retain` and
   `publish_encrypted_typed_no_retain` (sealed AND `EPHEMERAL`; the existing
   `publish_encrypted*` stay retained); `FabricClient::catch_up` (`TCatchUp`,
@@ -240,7 +243,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   callers (message-kit's `Router` counts from 1).
 
 - **§6.5 inner `payload_type` marker for sealed frames (Q3/D4,
-  messaging-architect ruling, 2026-09-06) —
+  the maintainer ruling, 2026-09-06) —
   `encode_frame_with_payload_type`/`decode_frame_with_payload_type` in
   `payload.rs`, plus the new `FabricClient::publish_encrypted_typed` (takes a
   `payload_type`) and `Subscription::decrypt_if_sealed` surfacing
@@ -271,22 +274,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   should switch to `publish_encrypted_typed` one release later. Until then,
   `publish_encrypted` (legacy, bit-0-clear frames) is safe for all readers.
 
-- **`FabricClient::publish_no_retain` (QR-211).** Additive sibling of
-  `publish` that sets `TPublish.no_retain = true` (QR-210) — the hub still
+- **`FabricClient::publish_no_retain`.** Additive sibling of
+  `publish` that sets `TPublish.no_retain = true` — the hub still
   delivers the frame live but must not retain it in the 7-day catch-up
-  store. Motivated by `slash-builder/gateway`'s stream-relay: WebRTC
+  store. Motivated by the gateway's stream-relay: WebRTC
   signaling frames (`"signal"`-typed publishes) embed LAN topology and
-  public IP and must never sit in catch-up per security-engineer's QR-206
+  public IP and must never sit in catch-up per a security review
   ruling. `publish`'s own signature and behavior are unchanged (`no_retain`
-  stays unset/`false` for it). Needs `message-kit`'s `no_retain` field,
-  currently git-pinned to `feat/qr-210-revendor-no-retain` (PR #13,
-  unmerged) — see this crate's `Cargo.toml` comment; swap back to the
-  `lockamy` registry once that lands.
+  stays unset/`false` for it).
 
 - **§5.6 key-admission exchange — new `key_admission` module, plus
   `FabricClient::request_content_key_admission`/`reply_to_key_request`.**
   The `qr.view/invoke /keys/request` ↔ `qr.view/reply` wire exchange
-  (`quickring.me: docs/encryption.md` §5.6) that carries a §5.7
+  (`hearth: docs/encryption.md` §5.6) that carries a §5.7
   `ContentKeyGrant` between two real devices is now live end to end,
   verified against a real hub and real Redis
   (`tests/live_key_admission.rs`): device B publishes a request to the
@@ -295,7 +295,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   grant to B's device topic; B parses the reply and unwraps it, recovering
   the exact content key A held. No envelope or payload-family change — this
   rides the existing `qr.view/*` `payload_type` convention already live in
-  `slash-builder/gateway`'s remote-invoke path.
+  the gateway's remote-invoke path.
 
   **§5.6's "not automatic" rule: the type closes the easy failure modes,
   corrected 2026-09-05 to stop overclaiming the rest.** An earlier version
@@ -330,7 +330,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **QR-220 — this crate no longer vendors the `quickring.v1` schema or
+- **This crate no longer vendors the `quickring.v1` schema or
   generates its own envelope types.** `proto/`, `proto/VENDORED.md`,
   `build.rs`, and the generated `proto::v1` module are deleted;
   `message-kit` owns the one canonical copy and this crate consumes it
@@ -349,7 +349,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   **35/35 identical both times.** This crate previously had no wire-level
   test at all.
 
-  This is **not** the QR-33 rename — the protobuf package is still
+  This is **not** the planned package rename — the protobuf package is still
   `quickring.v1` and `WIRE_PROTOCOL` is still `"quickring.v1"`.
 
   The vendored copy had already drifted from canonical in two places, both
@@ -357,9 +357,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `RVersion.server_version` (field 4), added here unratified on 2026-08-20
   and since ratified upstream with identical number and type; and
   `TSubscribe.since_ms` (field 2), retired and `reserved` upstream by
-  QR-134 but still declared here.
+  the retirement of `since_ms` but still declared here.
 
-- **`TSubscribe.since_ms` is gone (QR-134).** A subscription is always
+- **`TSubscribe.since_ms` is gone.** A subscription is always
   forward-only; catch-up across a gap is `TCatchUp`'s job alone. The one
   call site passed `since_ms: None`, so the field was never encoded —
   removing it is a zero-byte change, pinned by
@@ -374,13 +374,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`fabric_kit::proto::v1`** — kept as a re-export shim over message-kit's
   canonical types so existing `fabric_kit::proto::v1::*` imports keep
-  resolving, and **removed at QR-33**. It was public API, and this crate
-  ships to the Nexus `lockamy` registry as `fabric-kit = { version = "0.1" }`;
+  resolving, and **removed at the planned package rename**. It was public API, and this crate
+  was already consumed as `fabric-kit = { version = "0.1" }`;
   deleting the path outright would have been a breaking change inside a
   semver-compatible range, which cargo would have resolved into
-  `quickring/api` and the qr-glue crates with no version signal. Migrate to
+  downstream crates with no version signal. Migrate to
   `message_kit::messages::*` / `message_kit::{Envelope, Body}` — prefer the
-  `messages` façade, whose paths survive QR-33.
+  `messages` façade, whose paths survive the planned package rename.
 
 ### Known issue
 
@@ -391,13 +391,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `transport`, `messenger`, or `handler`. This is the reduced form of the
   cost ADR-0001 §1 warned about. The owed fix is a default-off feature
   split in message-kit plus `default-features = false` here (ADR-0007).
-  QR-220 did not cross-compile for Apple targets; `tokio-seqpacket` carries
+  The message-kit migration did not cross-compile for Apple targets; `tokio-seqpacket` carries
   explicit `macos`/`ios` cfg branches so no break is expected, but that is
   "no evidence of a break," not a verified iOS build.
 
 ### Security
 
-- **QR-228 — E0's live seal path was unauthenticated: anyone who could read
+- **E0's live seal path was unauthenticated: anyone who could read
   a household's roster could put a content key of their choosing onto any
   device in it.** `src/seal.rs`'s `seal_to_devices` emitted a bare
   `enc ‖ ct` HPKE blob with **no grantor signature**, an **empty `aad`** (so
@@ -416,7 +416,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   caller who picked the wrong function. E0 now routes entirely through
   `src/content_key.rs`, which already implemented the byte-exact §5.7
   `ContentKeyGrant` record and all seven §5.8 verification steps but had
-  zero callers (QR-229). Every sealed key is now signed by the grantor over
+  zero callers. Every sealed key is now signed by the grantor over
   material that includes the recipient's device id and sealing public key,
   bound to the household through the HPKE `aad`, and bound to
   `(key_id, epoch)` through the HPKE `info`.
@@ -467,7 +467,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   caller obligation. See `tests/live_roster.rs`'s
   `fetch_before_wrap_enforced`.
 
-- **QR-230 — `DSessionRevoked` was silently dropped, so revocation never
+- **`DSessionRevoked` was silently dropped, so revocation never
   propagated to the client.** The hub's revocation push is untagged (it
   answers no request), so it fell through `dispatch`'s generic
   tagged-reply arm, matched no pending tag, and was discarded with a
@@ -517,7 +517,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `watch_revocation_fires_on_revocation`,
   `an_unrecognized_revoke_reason_is_still_a_revocation`.
 
-- **QR-231 — `pair_approve` signed an attestation over a sealing key whose
+- **`pair_approve` signed an attestation over a sealing key whose
   claim-time binding it never verified.** `DPairClaim` relays the claiming
   device's X25519 sealing key together with `binding_sig`, the claimant's
   own cross-signature over it (§3.2's `qr-sealing-binding-v1`). Nothing in
@@ -558,13 +558,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **QR-141 — `publish_encrypted` gated on a `qr.view/*` topic prefix that
-  `quickring/hub`'s own topic grammar (`hub/src/topic.rs`) does not
+- **`publish_encrypted` gated on a `qr.view/*` topic prefix that
+  the hub's own topic grammar (the hub's `topic` module) does not
   recognize, so every E1 publish through this SDK failed `TOPIC_INVALID`
   against a real hub, live-confirmed.** The gate was also mislabelled as
   "P22" — P22 is only the unconditional `qr.seal/box` `payload_type`
-  sentinel stamp, which is unchanged and correct. Per messaging-architect's
-  ruling (`dlockamy/vault: wiki/decisions/qr-e1-topic-scope-ruling.md`): E1
+  sentinel stamp, which is unchanged and correct. Per the maintainer's
+  ruling: E1
   sealing is payload-layer and topic-orthogonal, so `publish_encrypted` now
   performs no topic validation of its own — a sealed frame rides any topic
   the hub's own grammar accepts (`account/<id>/{broadcast,feed,device/<dev>}`,
@@ -578,7 +578,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hub (previously it could only prove the lower-level primitives, since the
   high-level entry point could not reach the wire at all).
 
-- **QR-137 — `pair_claim`/`pair_approve` were sending empty F7 sealing-key
+- **`pair_claim`/`pair_approve` were sending empty F7 sealing-key
   fields and signing only v1 attestation material, so no live-paired device
   could ever be an E0 seal target.** `pair_claim`/`pair_claim_over` now mint
   an X25519 [`SealingKeypair`] at `TPair(CLAIM)` time and cross-sign it with
@@ -603,10 +603,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   real device and verifies the wire-relayed binding signature under
   `sealing::verify_sealing_key_cross_signature`.
 
-- **QR-53 — `pair_claim_over` had no heartbeat, so a claimed pairing session
+- **`pair_claim_over` had no heartbeat, so a claimed pairing session
   could be idle-closed by the hub before a human approved it.** Confirmed
-  live 2026-08-14 against production (`dlockamy@gmail.com`'s account): the
-  hub's idle-close is 90s, but `quickring/gateway`'s `enroll.rs` waits up to
+  live 2026-08-14 against production (a test account): the
+  hub's idle-close is 90s, but a gateway's enrolment code waits up to
   `APPROVAL_TIMEOUT` (120s) for approval on `PendingPairing::wait_for_result`
   — and unlike `connect_over`, `pair_claim_over` never spawned the 30s
   `TPing` heartbeat that keeps every other connection flavor alive, so any
@@ -621,7 +621,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **QR-9 — the SDK wire-tap + the debug pane's envelope log.**
+- **the SDK wire-tap + the debug pane's envelope log.**
   `FabricClient::wire_events()` returns a `WireTap`: a diagnostics stream of
   every envelope in and out as `WireEvent { seq, direction, kind, tag, time_ms }`
   — metadata only, never payload bytes, so the no-wire-types-in-the-API rule
@@ -631,17 +631,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   debug pane as the raw envelope log (direction arrow, type, tag, timestamp,
   newest at bottom). Unit test covers handshake replay + live publish events.
 
-- **QR-8 — the v0 agent app shell** at `examples/agent/`: a Flutter macOS app
-  (Material 3, go_router, provider, shared_preferences) over a
-  `flutter_rust_bridge` glue crate (`examples/agent/rust/`, `rust_lib_agent`)
-  that wraps the fabric-kit `FabricClient`. Config screen (hub URL / static
-  dev creds / device id, `--dart-define=QR_DEVICE_ID` per-instance override),
-  connect-on-start lifecycle, broadcast subscription streaming into the debug
-  pane (publish control + received list; the QR-9 raw envelope log is the
-  remaining slice). Bootstrap: `examples/agent/BOOTSTRAP.md` (flutter create +
-  FRB integrate/generate run locally). Root crate sets `autoexamples = false`.
+- A v0 Flutter agent app shell lived in this repository's private history under `examples/agent/`; it is not part of the public tree.
 
-- **QR-7 — the SDK protocol core.** `FabricClient` is real: `connect()` runs
+- **The SDK protocol core.** `FabricClient` is real: `connect()` runs
   the Version/Hello handshake over WebSocket (the portable path per ADR-0001/2);
   `publish()`/`subscribe()` are **tag-correlated request futures** that resolve
   on the matching R-message and fail with `FabricError::Hub` on RError;
@@ -650,7 +642,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   30s; 10s request timeout. The public API exposes **zero protobuf/tag types**
   (`SessionInfo`, `Delivery`, `PublishReceipt`, `Subscription`).
 - `transport` module: `TransportTx`/`TransportRx` traits with the WebSocket
-  implementation — the future DeviceNix local-daemon transport and the test
+  implementation — the future local-daemon transport and the test
   mocks plug in behind the same seam.
 - `FabricError` gains `Timeout`, `Hub { code, message }`, and `Protocol`.
 - Tests: mock-transport unit tests (handshake, RError rejection, out-of-order
@@ -659,7 +651,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   delivery, presence digest, unauthorized publish.
 - New dependencies: `tokio-tungstenite`, `futures-util`.
 
-### Deferred (tracked on QR-7)
+### Deferred
 
 - Reconnect with backoff. On disconnect, pending requests fail with
   `NotConnected` and subscription streams end.
@@ -672,16 +664,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   topic ops, catch-up, the pairing flow, presence, and the complete `RError`
   set. Generated from the **vendored canonical schema**
   `proto/quickring/v1/quickring.proto` (a pinned copy of the standard in
-  `quickring/quickring.me`; see `proto/VENDORED.md`).
+  https://github.com/slash-builder/hearth; see `proto/VENDORED.md`).
 - Build-time protobuf codegen via `build.rs` (`protox` + `prost-build`,
   pure-Rust — no system `protoc` required). New `[build-dependencies]`:
   `prost-build`, `protox`.
 - Round-trip tests over the `Envelope` oneof and nested pairing oneof, plus
-  enum-stability guards (QR-2 acceptance).
+  enum-stability guards (acceptance).
 
 ### Changed
 
-- QR-2 now consumes the **canonical** Quickring schema rather than a local
+- The crate now consumes the **canonical** Quickring schema rather than a local
   subset. Replaced the earlier hand-rolled fabric subset and the placeholder
   `proto::wire` (message-kit envelope stub) with the single vendored canonical
   `.proto`; the `Envelope` is part of the standard, so a message rides in its
@@ -699,18 +691,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   runtime gate lives in App Store Kit).
 - `FabricError` with `NotConnected`, `InvalidPairing`, `Transport`,
   `NotImplemented`, `Io` variants.
-- `Jenkinsfile` for the studio's internal Jenkins (build → test →
-  publish to Nexus cargo-hosted on tagged releases).
-- `Makefile` with `all`, `build`, `lint`, `test`, `fmt`, `check`,
-  `publish` targets.
-- Project documentation: `README.md`, `AGENT.md`, `CONTRIBUTING.md`,
+- Project documentation: `README.md`, `CONTRIBUTING.md`,
   `CODE_OF_CONDUCT.md`, `.github/CODEOWNERS`, this `CHANGELOG.md`.
 
 ### Notes
 
-- Cross-kit Cargo dependencies on `message-kit` and `identity-kit` are
-  commented out until first Nexus releases land.
 - Dart bindings (via `flutter_rust_bridge`) follow when the first
   Flutter consumer is ready.
 
-[Unreleased]: https://github.com/quickring/fabric-kit/commits/main
+[Unreleased]: https://github.com/slash-builder/fabric-kit/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/slash-builder/fabric-kit/releases/tag/v0.1.0

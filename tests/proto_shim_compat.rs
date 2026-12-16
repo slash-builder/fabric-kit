@@ -1,13 +1,12 @@
-//! Coverage for the deprecated `fabric_kit::proto::v1` compatibility shim
-//! (QR-220).
+//! Coverage for the deprecated `fabric_kit::proto::v1` compatibility shim.
 //!
-//! `pub mod proto` was public API before QR-220, and this crate ships to the
-//! Nexus `lockamy` registry as `fabric-kit = { version = "0.1" }`. Removing
+//! `pub mod proto` was public API before the move to message-kit, and this crate was already consumed as
+//! `fabric-kit = { version = "0.1" }`. Removing
 //! the path outright would have been a breaking change *inside a
 //! semver-compatible range* — cargo would resolve the new version into
-//! `quickring/api` and the qr-glue crates and break them with no version
+//! downstream crates and break them with no version
 //! signal. So the path survives as re-exports of message-kit's canonical
-//! types, deprecated, scheduled for removal at QR-33's major bump.
+//! types, deprecated, scheduled for removal at the planned package rename's major bump.
 //!
 //! This file is the only place that is allowed to trip the deprecation
 //! lint, so that CI's `clippy --all-targets -- -D warnings` stays clean

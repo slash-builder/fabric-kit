@@ -1,5 +1,5 @@
 //! `ContentKeyGrant` — the wire record that admits one device to a
-//! household's content-key set (`quickring.me: docs/encryption.md` §5.6,
+//! household's content-key set (`hearth: docs/encryption.md` §5.6,
 //! §5.7, §5.8).
 //!
 //! ## What this is, and isn't
@@ -11,7 +11,7 @@
 //! [`crate::client::FabricClient::reply_to_key_request`], publishes and
 //! parses them. What is here is the primitive both sides of that exchange
 //! need: [`grant_content_key`] on the grantor's side,
-//! [`verify_content_key_grant`] on the recipient's. As of QR-228 these are
+//! [`verify_content_key_grant`] on the recipient's. These are now
 //! no longer "ready for a caller" — they *are* E0's live path (see "This
 //! module is E0's live path" below), and as of the §5.6 wire-integration
 //! work they are reachable end to end between two real devices, not just
@@ -32,7 +32,7 @@
 //! [`verify_content_key_grant`] takes a `grantor: Option<GrantorAuthority>`
 //! rather than a bare public key, and [`GrantorAuthority`] has exactly two
 //! variants, both carrying a locally-held value: a `VerifiedRosterEntry`
-//! (which, by this crate's construction, only [`crate::roster::verify_roster`]
+//! (which, by this crate's construction, only `crate::roster::verify_roster`
 //! produces, after a full §5.4.5 attestation-chain check) or the household
 //! authority root key itself (which terminates every such chain and so can
 //! never be a roster entry — see [`GrantorAuthority::AuthorityRoot`]).
@@ -57,7 +57,7 @@
 //! emitted a bare `enc ‖ ct` blob with no signature, no household binding,
 //! and no epoch binding, which meant anyone who could read the (public)
 //! roster could forge a content key onto any device. It was deleted rather
-//! than kept behind a flag — see this crate's `CHANGELOG.md` (QR-228).
+//! than kept behind a flag — see this crate's `CHANGELOG.md`.
 //!
 //! ## Byte layout (§5.7)
 //!
@@ -78,7 +78,7 @@
 //! Total `156 + L` bytes — 204 at `L = 48` (32-byte key + 16-byte
 //! Poly1305 tag). Verified by this module's own arithmetic (`HEADER_LEN` +
 //! `TRAILER_LEN` + `L`) and pinned by
-//! [`tests::a_grant_has_the_spec_total_length_at_the_standard_key_size`],
+//! `tests::a_grant_has_the_spec_total_length_at_the_standard_key_size`,
 //! rather than trusted from the doc prose alone — this session has already
 //! caught two real byte-arithmetic errors in this doc elsewhere tonight.
 //!
@@ -242,7 +242,7 @@ impl ContentKeyGrant {
 /// never a key read off the grant being checked.
 ///
 /// The second variant is not a loophole, it is a necessity: `roster.rs`'s
-/// [`crate::roster::verify_link`] treats the authority root as the value
+/// `crate::roster::verify_link` treats the authority root as the value
 /// that *terminates* an approver chain, so the root key itself can never
 /// appear as a [`VerifiedRosterEntry`]. Without [`Self::AuthorityRoot`] the
 /// single most common E0 case — device-0, the household entity, sealing the
@@ -254,10 +254,10 @@ impl ContentKeyGrant {
 /// whereas this variant asserts only what is actually true.
 pub enum GrantorAuthority<'a> {
     /// A device whose pairing attestation chain verified to the household
-    /// authority root. Only [`crate::roster::verify_roster`] produces these.
+    /// authority root. Only `crate::roster::verify_roster` produces these.
     ///
     /// Must carry a verified sealing key (a v2 attestation); a v1-attested
-    /// entry is refused as a grantor (XREVIEW-8 V2).
+    /// entry is refused as a grantor (review round 8 V2).
     RosterVerified(&'a VerifiedRosterEntry),
     /// The household authority root key itself (device-0 pre-handoff, or
     /// whatever key a verified `TransitionAttestation` chain currently
@@ -602,9 +602,9 @@ pub fn verify_content_key_grant(
         )
     })?;
     // A legacy v1-attested device (no verified sealing key) is not a grantor:
-    // a v1 attestation does not bind the device id (XREVIEW-6 F2), so "this key
+    // a v1 attestation does not bind the device id (review round 6 F2), so "this key
     // belongs to this device" was never established, and v1 pairing is off
-    // (S1 ruling 10, XREVIEW-8 V2).
+    // (S1 ruling 10, review round 8 V2).
     if let GrantorAuthority::RosterVerified(entry) = &grantor {
         if entry.sealing.is_none() {
             return Err(FabricError::Protocol(
@@ -724,7 +724,7 @@ mod tests {
         VerifiedRosterEntry {
             device_id: "dev-grantor".to_string(),
             ed25519_pubkey: identity.public_key_bytes(),
-            // A grantor must be v2-attested (XREVIEW-8 V2); its own sealing key
+            // A grantor must be v2-attested (review round 8 V2); its own sealing key
             // is otherwise unused in this module.
             sealing: Some(crate::roster::VerifiedSealingKey {
                 x25519_pubkey: [0x42; 32],
@@ -766,7 +766,7 @@ mod tests {
         assert!(content_key.ct_eq(&recovered));
     }
 
-    /// XREVIEW-8 V2: a legacy v1-attested device (no verified sealing key) is not
+    /// review round 8 V2: a legacy v1-attested device (no verified sealing key) is not
     /// a grantor, even when its signature is otherwise perfect.
     #[test]
     fn a_v1_attested_device_is_not_accepted_as_a_grantor() {
@@ -1487,7 +1487,7 @@ mod tests {
         );
     }
 
-    /// The core QR-228 regression: a party who knows only what the *public*
+    /// The core regression: a party who knows only what the *public*
     /// roster discloses (a device's id and X25519 sealing public key) must
     /// not be able to put a content key of their choosing onto that device.
     /// The old `seal.rs` blob had no signature at all, so this attack
@@ -1525,7 +1525,7 @@ mod tests {
         );
         assert!(
             result.is_err(),
-            "QR-228: a content key sealed by a party with no granting authority must be \
+            "a content key sealed by a party with no granting authority must be \
              rejected, not silently adopted"
         );
     }

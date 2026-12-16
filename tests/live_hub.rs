@@ -1,6 +1,6 @@
-//! QR-7 acceptance (integration): the SDK against a live hub.
+//! Acceptance (integration): the SDK against a live hub.
 //!
-//! Requires a running hub (`make up` in `quickring/hub`) at `QR_HUB_URL`
+//! Requires a running hub (`make up` in the hub repository) at `QR_HUB_URL`
 //! (default `ws://127.0.0.1:8080/v1`) with the dev credential. Tests SKIP with
 //! a notice when no hub is reachable, so `make test` stays runnable without it.
 
@@ -30,7 +30,7 @@ macro_rules! require_hub {
             Some(client) => client,
             None => {
                 let note = format!(
-                    "no hub reachable at {} (run `make up` in quickring/hub)",
+                    "no hub reachable at {} (run `make up` in the hub repository)",
                     hub_url()
                 );
                 // CI provisions a hub + redis and sets QR_REQUIRE_HUB=1, so an
@@ -113,7 +113,7 @@ async fn unauthorized_publish_surfaces_hub_error() {
 
 /// Version/Diagnostics debug surface (QR — DJ-requested, 2026-08-20):
 /// `RVersion.server_version` (additive field 4, not yet ratified by
-/// messaging-architect) round-trips end to end against a REAL hub — not
+/// the maintainer) round-trips end to end against a REAL hub — not
 /// just the in-process mock in `src/client.rs`'s unit tests. Only
 /// meaningful against a hub built from a branch that sends the field; an
 /// older/unmodified hub is expected to leave `server_version` empty, which

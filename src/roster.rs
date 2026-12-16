@@ -1,5 +1,5 @@
 //! Roster read (D3) — the client-side verifier for `TRoster`/`RRoster`
-//! (`quickring.me: docs/protocol.md` "Roster read",
+//! (`hearth: docs/protocol.md` "Roster read",
 //! `docs/encryption.md` §5.4).
 //!
 //! A device learns a peer's public keys by asking the hub for the peer's
@@ -40,13 +40,13 @@
 //! **A `device_id` served twice is denied, both copies.** A v1 attestation
 //! signs only the bare identity key, so it does not bind the `device_id` a hub
 //! serves it under; "the last copy wins" would let a hub put one device's
-//! genuine key under another's id (XREVIEW-6 F2). `verify_roster` drops every
+//! genuine key under another's id (review round 6 F2). `verify_roster` drops every
 //! entry whose `device_id` appears more than once in a reply.
 //!
 //! ## Fail-closed, structurally
 //!
 //! [`RosterFetch::entries`] contains **only** entries that passed every one
-//! of the seven checks in §5.4.5, run in order, in [`verify_roster`]. There
+//! of the seven checks in §5.4.5, run in order, in `verify_roster`. There
 //! is no field on [`VerifiedRosterEntry`] or anywhere else in this module's
 //! public shape that exposes an unverified or partially-verified value —
 //! an entry that fails any check simply is not in the map. This is a
@@ -59,7 +59,7 @@
 //!
 //! A root that does not match what this device already holds, and cannot
 //! be chained to it via a verified [`message_kit::messages::TransitionAttestation`],
-//! is a harder failure than a single bad entry: [`verify_roster`] returns
+//! is a harder failure than a single bad entry: `verify_roster` returns
 //! `Err` rather than an empty [`RosterFetch`], because an empty roster and
 //! "this whole reply is untrusted" must not look the same to a caller.
 //!
@@ -83,7 +83,7 @@
 //! `ed25519_pubkey`), re-verifying every intermediate hop's own attestation
 //! the same way, until it reaches an attestation signed directly by the
 //! effective household authority root, or a bounded depth
-//! ([`MAX_CHAIN_DEPTH`]) / cycle is hit and the chain is rejected. Walking
+//! (`MAX_CHAIN_DEPTH`) / cycle is hit and the chain is rejected. Walking
 //! a chain of any real depth therefore requires the **whole-roster** form
 //! of `TRoster` (empty `device_ids`) — which is what §5.4.4 already
 //! recommends for a wrap anyway — since a `device_ids`-scoped reply will
@@ -100,7 +100,7 @@
 //! authority root's own bytes — i.e. whoever holds the root signs at least
 //! the first post-handoff approval with it directly. That is a real
 //! open question for whoever designs the handoff's device-approval step
-//! (messaging-architect/data-architect), not something this module can
+//! (the maintainer/the maintainer), not something this module can
 //! paper over; flagged rather than guessed past.
 
 use std::collections::{HashMap, HashSet};
@@ -110,7 +110,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use crate::attestation::{attestation_material_v1, verify_attestation_v2};
 use crate::error::FabricError;
 use crate::sealing::verify_sealing_key_cross_signature;
-// QR-220: canonical wire types from message-kit (see `crate::proto`).
+// canonical wire types from message-kit (see `crate::proto`).
 // Aliased to `v1` so the reader-facing `v1::RosterEntry` spellings below —
 // which the doc comments and the D3 spec references both use — are
 // unchanged by the extraction.
@@ -292,7 +292,7 @@ pub(crate) fn verify_roster_with_policy(
         }
     }
 
-    // XREVIEW-6 F2: a device id served twice is a hostile or broken hub. A v1
+    // review round 6 F2: a device id served twice is a hostile or broken hub. A v1
     // attestation does not bind the device id, so "the last copy wins" would
     // let the hub put one device's genuine key under another's id. Deny
     // every copy: neither the genuine entry nor the relabelled one is
@@ -311,7 +311,7 @@ pub(crate) fn verify_roster_with_policy(
         if duplicated_ids.contains(entry.device_id.as_str()) {
             tracing::warn!(
                 device_id = %entry.device_id,
-                "roster serves this device_id more than once; denying every copy (XREVIEW-6 F2)"
+                "roster serves this device_id more than once; denying every copy (review round 6 F2)"
             );
             continue;
         }

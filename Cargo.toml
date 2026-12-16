@@ -1,43 +1,23 @@
 [package]
-name = "fabric-kit"
+name = "slashbuilder-fabric-kit"
 version = "0.1.0"
-authors = ["Douglas Lockamy <dlockamy@lockamystudios.com>"]
 edition = "2021"
-description = "Brand-neutral Quickring SDK — topic pub/sub, scene-state, family-graph sync, and pairing primitives for the Lockamy Studios Kit ecosystem"
+rust-version = "1.89"
+description = "Quickring SDK for Rust: topic pub/sub, scene-state, family-graph sync, pairing and end-to-end sealing primitives"
 repository = "https://github.com/slash-builder/fabric-kit"
+documentation = "https://docs.rs/slashbuilder-fabric-kit"
 license = "Apache-2.0"
+readme = "README.md"
 keywords = ["quickring", "sdk", "pubsub", "messaging", "kit"]
 categories = ["network-programming", "asynchronous"]
+# An allow-list, not an exclude: nothing but the library, the docs and the licence can ship by accident.
+include = ["/src/", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
-# examples/agent is a Flutter app (QR-8) — not a cargo example, and not part of
-# the published crate. Exclude it so `cargo publish` doesn't try to archive its
-# build/ dir (a gitignored, sometimes-dangling symlink from local macOS dev),
-# which is what made the publish fail with "failed to open for archiving".
-autoexamples = false
-# CLUS-42: this repo's Jenkinsfile sets CARGO_HOME=$WORKSPACE/.cargo and
-# writes real Nexus credentials there for the publish step, then runs
-# `cargo publish --allow-dirty` from that same directory -- which
-# suppresses cargo's own "untracked files in the package root" warning.
-# Without excluding it, .cargo/credentials.toml (and the downloaded
-# registry cache) would ship inside the published crate, exactly as
-# confirmed live in slash-builder/storage-kit 0.1.1 on Nexus. See that
-# repo's fix/exclude-cargo-dir-from-package PR for the full incident.
-# .cargo/config.toml itself (the Nexus registry index pointer,
-# intentionally git-tracked, no secret) stays included.
-exclude = ["/examples", ".cargo/credentials.toml", ".cargo/registry/", ".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cargo/.global-cache"]
-
+# The library keeps the short name `fabric_kit` so `use fabric_kit::...` is unchanged for every consumer; only the
+# published package name carries the `slashbuilder-` prefix.
 [lib]
+name = "fabric_kit"
 path = "src/lib.rs"
-
-# S1d: the Hearth provider (message-kit `RemoteTransport` over a hub session)
-# lives in this repo as a SEPARATE crate so the SDK stays a plain library.
-# `default-members` keeps a bare `cargo build/test/clippy` (Jenkins, `make`)
-# covering it; `cargo fmt` needs `--all` to reach it (the Makefile already
-# passes it). The nested package is excluded from fabric-kit's own `.crate`
-# by cargo automatically.
-[workspace]
-members = ["crates/hearth-provider"]
-default-members = [".", "crates/hearth-provider"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
@@ -50,7 +30,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # reachable only over TLS (i.e. every real deployment; only a bare `ws://`
 # loopback dev hub ever worked). Found 2026-08-02 verifying Courier
 # connectivity against the newly-live production hub.
-tokio-tungstenite = { version = "0.21", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# The public web roots for a plain `wss://` connection (see `transport::ws_connect`). Already in the tree: it is what
+# tokio-tungstenite's `rustls-tls-webpki-roots` feature resolves.
+webpki-roots = "1"
 futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -59,15 +42,17 @@ thiserror = "1.0"
 uuid = { version = "1", features = ["serde", "v4"] }
 hex = "0.4"
 async-trait = "0.1"
-# Pairing (QR-48-50): DeviceKeypair, and the APPROVE signature — Ed25519 to
-# match quickring/hub's own implementation choice (protocol.md pins no
+# Pairing: DeviceKeypair, and the APPROVE signature — Ed25519 to
+# match the hub's own implementation choice (protocol.md pins no
 # algorithm, so this has to agree with what the hub actually verifies
-# against, not just be internally consistent). `rand_core` feature enables
-# SigningKey::generate, which is real (non-test) public API here — unlike
-# the hub, which only ever verifies.
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+# against, not just be internally consistent). Version 3, not 2: 2.x sits on
+# curve25519-dalek 4, which is inside RUSTSEC-2026-0620's range (fixed in 5.1.0).
+# The `rand_core` feature is off: `DeviceKeypair::generate` draws its own seed
+# from `rand` 0.8's OsRng and calls `SigningKey::from_bytes`, so no `rand_core`
+# 0.10 RNG type ever crosses this crate's API.
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 rand = "0.8"
-# F7 (quickring.me: docs/encryption.md 5.5): SHA-256 for the device
+# F7 (hearth: docs/encryption.md 5.5): SHA-256 for the device
 # fingerprint the human compares during APPROVE. Display hashing over two
 # PUBLIC keys (ed25519_pubkey, x25519_pubkey) plus a context string --
 # verified at merge time (2026-08-16) that `fingerprint.rs::
@@ -78,13 +63,16 @@ rand = "0.8"
 # own tree already resolves to, so no second `sha2`/`digest` major enters
 # the tree.
 sha2 = "0.10"
-# Pinned household-CA trust for wss:// (src/hub_tls.rs, WP4's venus design): the same rustls,
+# Pinned household-CA trust for wss:// (src/hub_tls.rs, design): the same rustls,
 # rustls-webpki and pki-types versions tokio-tungstenite's rustls-tls-webpki-roots already resolves,
 # so no new crate enters the tree. No webpki-roots fallback for a pinned connection.
-rustls = "0.22"
-webpki = { package = "rustls-webpki", version = "0.102" }
+# rustls 0.23 needs a crypto provider chosen explicitly: `ring`, which is what this crate already used under 0.22
+# (and the only provider compiled in, so tokio-tungstenite's own default resolves to it too). `aws-lc-rs` would need
+# a C/CMake toolchain on every Courier target. `tls12` is kept because 0.22 enabled it by default.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
+webpki = { package = "rustls-webpki", version = "0.103.17" }
 # Sealing primitives — crate selection and algorithm choices are normative,
-# from `quickring/quickring.me/docs/encryption.md` §5.9/§6.2/§3.2 (the
+# from `docs/encryption.md` in https://github.com/slash-builder/hearth §5.9/§6.2/§3.2 (the
 # encryption design doc this work was pending on; landed 2026-08-16).
 # `sealing.rs` is additive only — see that module's docs for what is/isn't
 # wired up yet.
@@ -97,7 +85,7 @@ webpki = { package = "rustls-webpki", version = "0.102" }
 # iOS/Android/macOS). Mint/serialize the sealing keypair through `hpke`'s own
 # `Kem` API only — deliberately NOT `x25519-dalek` directly: "two paths to
 # one key type is how you get two encodings" (§5.9).
-hpke = { version = "0.12", default-features = false, features = ["x25519", "alloc"] }
+hpke = { version = "0.15.3", default-features = false, features = ["x25519", "chacha", "alloc", "getrandom"] }
 # Content-layer AEAD: XChaCha20-Poly1305 specifically (192-bit random nonce),
 # not the 96-bit IETF variant — §6.2's ruling. Multiple devices publish under
 # one content key with no coordination point, so nonces are random, not
@@ -120,98 +108,25 @@ subtle = "2"
 # HKDF-SHA256 internally; that dependency lives inside the `hpke` crate, not
 # here.
 #
-# rand_core: this whole set — `ed25519-dalek` 2 (via `signature` 2), `hpke`
-# 0.12, and `chacha20poly1305` 0.10 (via `aead` 0.5) — sits on a single
-# `rand_core` 0.6, verified via `cargo generate-lockfile`. Do not add a crate
-# from a newer RustCrypto generation to this set without checking; a mismatch
-# surfaces as an inscrutable trait-bound error, not a version conflict.
+# rand_core: two generations now coexist on purpose. `hpke` 0.15 and `ed25519-dalek` 3 (curve25519-dalek 5) sit on
+# `rand_core` 0.10; `rand` 0.8 and `chacha20poly1305` 0.10 (via `aead` 0.5) stay on 0.6. No RNG type crosses between
+# them: this crate draws the Ed25519 seed and the XChaCha nonce from `rand` 0.8's OsRng, and `hpke` draws its own
+# ephemeral key through its `getrandom` feature. Do not hand a `rand` 0.8 RNG to an `hpke` or `ed25519-dalek` 3 call; a
+# mismatch surfaces as an inscrutable trait-bound error, not a version conflict.
 
-# Internal Kit deps — published to nexus.softsurve.com cargo-hosted.
-# identity-kit = { version = "0.1", registry = "lockamy" }
-#
-# QR-220: the wire contract. This crate no longer vendors the `quickring.v1`
-# schema and no longer generates its own envelope types — message-kit owns
-# the one canonical copy and this crate consumes it. One versioned wire
-# format, never two, and it is never transcoded: crossing the box boundary
-# only reframes the same bytes.
-#
-# Registry (not path) so CI/prod resolve the published crate; uncomment the
-# path override for local dev against an unpublished message-kit — the same
-# pattern quickring/api uses for this crate.
-# QR-211/QR-210: git-pinned to `slash-builder/message-kit`'s
-# `feat/qr-210-revendor-no-retain` branch (PR #13, open/unmerged) instead of
-# the `lockamy` registry — that branch adds the additive `optional bool
-# no_retain = 5` field on `TPublish`, which `publish_no_retain` (client.rs)
-# needs to set. Not yet published to Nexus, same situation this crate's own
-# QR-210 landed as the canonical `retention_class` on field 5 (CLUS-87);
-# back on the registry, no git pin.
-message-kit = { version = "0.1", registry = "lockamy" }
-# message-kit = { path = "../../slash-builder/message-kit" }
-
-# No `[build-dependencies]`: `prost-build` + `protox` and `build.rs` were
-# only ever there to compile this crate's vendored copy of the schema, and
-# QR-220 deleted it. There is also no direct `prost` dependency anymore —
-# `message_kit::{encode, decode}` is the only envelope codec this crate
-# uses, so prost is an implementation detail of message-kit, not a thing
-# this crate reaches past its dependency to touch.
-
-# QR-206 addendum (dlockamy/vault: wiki/decisions/qr-206-media-kit-ruling-
-# 2026-08-27.md, second half): the WebRTC peer-connection lifecycle for
-# Courier<->household-terminator data-channel streaming (Jellyfin over
-# Courier). `webrtc` (webrtc-rs), not `str0m` — str0m is sans-I/O and would
-# push connection-lifecycle work this feature needs onto the caller; webrtc
-# is pure-Rust with no system deps, matching this crate's existing
-# `rustls-tls-webpki-roots`/`protox`/`hpke` no-system-deps posture. Off by
-# default: only Courier and the gateway terminator crate need this, not
-# every fabric-kit consumer.
-webrtc = { version = "0.8", optional = true }
-
-[features]
-webrtc = ["dep:webrtc"]
+# The wire contract. This crate does not vendor the `quickring.v1` schema and does not generate its own envelope
+# types: message-kit owns the one canonical copy and this crate consumes it. One versioned wire format, never two, and it
+# is never transcoded: crossing the box boundary only reframes the same bytes. `message_kit::{encode, decode}` is the
+# only envelope codec this crate uses, so `prost` is an implementation detail of message-kit.
+slashbuilder-message-kit = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 pretty_assertions = "1.4"
 # tests/hub_tls_e2e.rs and hub_tls unit tests: throwaway CAs and a loopback TLS server (both already in the tree).
-rcgen = "0.10"
-tokio-rustls = "0.25"
+rcgen = "0.13"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 # tests/live_pairing.rs only — seeds an "existing" device's key directly in
 # the hub's own Redis store (device-0 simulation until that service
 # exists). Not used by any published/production code path.
 redis = { version = "0.27", features = ["tokio-comp"] }
-
-# ---------------------------------------------------------------------------
-# TEMPORARY, OFF-UPSTREAM VENDOR PATCH — QUEUE_BYTES_LIMIT stopgap (2026-09-09)
-# ---------------------------------------------------------------------------
-# Works around a real upstream limitation, not a bug in this crate: every
-# `webrtc-sctp` release from 0.8.0 through 0.17.2 (confirmed identical
-# across all of them, scoping pass tonight) hardcodes its outgoing SCTP
-# pending-queue cap at a private `QUEUE_BYTES_LIMIT: usize = 128 * 1024`
-# (128 KiB) constant in `src/queue/pending_queue.rs`, with no feature flag,
-# env var, or builder method to raise it. A bulk transfer over the `webrtc`
-# feature's data channel (Jellyfin video, tunneled through
-# `slash-builder/gateway`'s `qr-stream-bridge` terminator) reproducibly
-# stalls the instant 131072 bytes are outstanding — live-confirmed against
-# venus with a real 64.6 MB file.
-#
-# `vendor/webrtc-sctp-0.8.0-patched/` is the real, byte-identical 0.8.0
-# crate source (crates.io checksum
-# 7df742d91cfbd982f6ab2bfd45a7c3ddfce5b2f55913b2f63877404d1b3259db) with
-# exactly that one constant raised to 4 MiB — see that directory's
-# `VENDOR-PATCH.md` for the full reasoning and the exact diff. This is
-# deliberately narrow and temporary: the real fix is a multi-session
-# `webrtc-rs` 0.20+ architectural migration (tracked separately — see
-# `dlockamy/vault: context/projects/gateway-pm.md`, QR-206 addendum). Drop
-# this whole `[patch]` table and the `vendor/` directory once that
-# migration lands and pins whatever `webrtc`/`webrtc-sctp` version it
-# resolves to.
-#
-# Only takes effect for builds where *this* Cargo.toml is the workspace
-# root (i.e. building/testing fabric-kit directly) — Cargo does not honor
-# `[patch]` tables from a dependency's own manifest. `slash-builder/gateway`
-# carries an identical, independently-committed `[patch.crates-io.webrtc-sctp]`
-# pointing at its own copy of this same vendored source for exactly that
-# reason; see that repo's root `Cargo.toml` and its own copy's
-# `VENDOR-PATCH.md` for why the duplication is deliberate, not an oversight.
-[patch.crates-io]
-webrtc-sctp = { path = "vendor/webrtc-sctp-0.8.0-patched" }

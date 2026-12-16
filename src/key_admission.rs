@@ -1,5 +1,5 @@
 //! §5.6 — admitting a device to the content-key set: the `qr.view/invoke
-//! /keys/request` / `qr.view/reply` exchange (`quickring.me:
+//! /keys/request` / `qr.view/reply` exchange (`hearth:
 //! docs/encryption.md` §5.6, §5.7).
 //!
 //! ## What this module is
@@ -16,7 +16,7 @@
 //! There is no new envelope variant and no new payload family, per §5.6:
 //! this rides the existing `qr.view/invoke`/`qr.view/reply` `payload_type`
 //! convention already established for remote invoke
-//! (`slash-builder/gateway`'s `qr-gateway/src/hub.rs`, which this module's
+//! (the gateway's hub module, which this module's
 //! `{path, args}` JSON shape mirrors exactly — see that file's own inbound
 //! handling for the live precedent this was checked against, not invented
 //! independently of it).
@@ -129,7 +129,7 @@ use crate::error::FabricError;
 pub const KEY_REQUEST_PAYLOAD_TYPE: &str = "qr.view/invoke";
 /// The `path` inside a step-1 body that identifies it as a §5.6
 /// key-admission request, as opposed to any other `qr.view/invoke` traffic
-/// sharing the same broadcast topic (e.g. `qr-gateway`'s own remote-invoke
+/// sharing the same broadcast topic (e.g. the gateway's own remote-invoke
 /// use of the same payload_type family, for an entirely different `path`).
 pub const KEY_REQUEST_PATH: &str = "/keys/request";
 /// `payload_type` for §5.6 step 2.
@@ -169,7 +169,7 @@ pub struct KeyRequestArgs {
 }
 
 /// The step-1 wire envelope: `{ path, args }`, matching the shape
-/// `qr-gateway/src/hub.rs` already parses for other `qr.view/invoke`
+/// the gateway's hub module already parses for other `qr.view/invoke`
 /// traffic.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct KeyRequestInvoke {
@@ -299,7 +299,7 @@ pub fn parse_key_grant_reply(delivery: &Delivery) -> Option<ParsedKeyGrantReply>
 /// and no way to build one from a bare `bool`.
 ///
 /// - [`Self::RecentSelfApproval`] is checked against the wall clock by
-///   [`Self::validate`] (called internally by
+///   `Self::validate` (called internally by
 ///   [`crate::client::FabricClient::reply_to_key_request`], not left to the
 ///   caller to remember): a stale timestamp is rejected and no reply is
 ///   built, regardless of what the caller believed. Constructing this
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn parse_key_request_returns_none_for_the_right_payload_type_but_wrong_path() {
         // Same payload_type family, a real qr.view/invoke frame, but a
-        // different op — e.g. qr-gateway's own remote-invoke traffic on the
+        // different op — e.g. the gateway's own remote-invoke traffic on the
         // same broadcast topic.
         let other = serde_json::json!({
             "path": "/some/other/op",

@@ -186,7 +186,7 @@ macro_rules! assert_pin_mismatch {
 // The reviewer's omission attack, from the receiver's side.
 // ---------------------------------------------------------------------------
 
-/// XREVIEW-7 R1-bis, receiver half. A receiver has verified honest `A` once. A
+/// review round 7 R1-bis, receiver half. A receiver has verified honest `A` once. A
 /// hostile hub then (1) omits `A` and (2) serves only an attacker-signed entry
 /// for `A`'s id (the entry a hub gets once an approver signed for it). The
 /// attacker's frames, validly signed under the substituted key, are refused as
@@ -717,7 +717,7 @@ async fn concurrent_frames_on_one_authenticator_never_admit_the_substituted_key(
 // The approver.
 // ---------------------------------------------------------------------------
 
-/// XREVIEW-7 R1-bis, approver half. A new session of an approver that pinned
+/// review round 7 R1-bis, approver half. A new session of an approver that pinned
 /// `A` in an earlier session (a persistent book). The hub omits `A` from every
 /// roster it shows this session, so the session-local known-id set and the
 /// roster question both say "unused", and relays a claim carrying `A`'s id.
@@ -884,7 +884,7 @@ impl PinStorage for Durable {
 }
 
 // ---------------------------------------------------------------------------
-// XREVIEW-8 fixes.
+// review round 8 fixes.
 // ---------------------------------------------------------------------------
 
 fn wrap_entry(id: &str, ed: [u8; 32], x: [u8; 32]) -> VerifiedRosterEntry {
