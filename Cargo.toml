@@ -51,7 +51,7 @@ async-trait = "0.1"
 # from `rand` 0.8's OsRng and calls `SigningKey::from_bytes`, so no `rand_core`
 # 0.10 RNG type ever crosses this crate's API.
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
-rand = "0.8"
+rand = "0.10"
 # F7 (hearth: docs/encryption.md 5.5): SHA-256 for the device
 # fingerprint the human compares during APPROVE. Display hashing over two
 # PUBLIC keys (ed25519_pubkey, x25519_pubkey) plus a context string --
