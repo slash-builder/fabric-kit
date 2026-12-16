@@ -11,7 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Known limitations
 - Plain `ws://` is accepted to any host when no CA pins are configured, so the Hello and any bearer token travel unencrypted. `ws://` is refused when pins are present. Documented under "Transport security" in the README and SECURITY.md; to be tightened (for example a non-loopback `ws://` only on explicit opt-in) in a later release.
 
-## [0.1.0] - first public release (date set when published)
+## [0.1.0] - 2026-12-16 - first public release
 
 > The crate was developed privately before this release. The entries below are that history, kept as written;
 > nothing before 0.1.0 was published to crates.io.
