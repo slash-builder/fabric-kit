@@ -68,8 +68,9 @@ sha2 = "0.10"
 # so no new crate enters the tree. No webpki-roots fallback for a pinned connection.
 # rustls 0.23 needs a crypto provider chosen explicitly: `ring`, which is what this crate already used under 0.22
 # (and the only provider compiled in, so tokio-tungstenite's own default resolves to it too). `aws-lc-rs` would need
-# a C/CMake toolchain on every Courier target. `tls12` is kept because 0.22 enabled it by default.
-rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
+# a C/CMake toolchain on every Courier target. Default is TLS 1.3 only so downstream workspaces enforcing TLS 1.3-only
+# (e.g. household links) never have `rustls/tls12` unified in; opt in with the `tls12` feature when needed.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "ring"] }
 webpki = { package = "rustls-webpki", version = "0.103.17" }
 # Sealing primitives — crate selection and algorithm choices are normative,
 # from `docs/encryption.md` in https://github.com/slash-builder/hearth §5.9/§6.2/§3.2 (the
@@ -119,6 +120,11 @@ subtle = "2"
 # is never transcoded: crossing the box boundary only reframes the same bytes. `message_kit::{encode, decode}` is the
 # only envelope codec this crate uses, so `prost` is an implementation detail of message-kit.
 slashbuilder-message-kit = "0.2"
+
+[features]
+default = []
+# Opt-in TLS 1.2 support on rustls. Off by default so workspaces enforcing TLS 1.3-only are not forced to compile TLS 1.2.
+tls12 = ["rustls/tls12"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
