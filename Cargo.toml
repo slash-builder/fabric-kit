@@ -130,7 +130,7 @@ tls12 = ["rustls/tls12"]
 tokio = { version = "1", features = ["full", "test-util"] }
 pretty_assertions = "1.4"
 # tests/hub_tls_e2e.rs and hub_tls unit tests: throwaway CAs and a loopback TLS server (both already in the tree).
-rcgen = "0.13"
+rcgen = "0.14"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 # tests/live_pairing.rs only — seeds an "existing" device's key directly in
 # the hub's own Redis store (device-0 simulation until that service
