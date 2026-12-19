@@ -259,16 +259,25 @@ impl ServerCertVerifier for PinnedVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        #[cfg(feature = "tls12")]
+        {
+            rustls::crypto::verify_tls12_signature(
+                _message,
+                _cert,
+                _dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+        #[cfg(not(feature = "tls12"))]
+        {
+            Err(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::Tls12NotOffered,
+            ))
+        }
     }
 
     fn verify_tls13_signature(
