@@ -62,7 +62,7 @@ rand = "0.8"
 # here, and it did. Pinned to "0.10" to match the version ed25519-dalek's
 # own tree already resolves to, so no second `sha2`/`digest` major enters
 # the tree.
-sha2 = "0.10"
+sha2 = "0.11"
 # Pinned household-CA trust for wss:// (src/hub_tls.rs, design): the same rustls,
 # rustls-webpki and pki-types versions tokio-tungstenite's rustls-tls-webpki-roots already resolves,
 # so no new crate enters the tree. No webpki-roots fallback for a pinned connection.
