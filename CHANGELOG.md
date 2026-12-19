@@ -11,6 +11,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Known limitations
 - Plain `ws://` is accepted to any host when no CA pins are configured, so the Hello and any bearer token travel unencrypted. `ws://` is refused when pins are present. Documented under "Transport security" in the README and SECURITY.md; to be tightened (for example a non-loopback `ws://` only on explicit opt-in) in a later release.
 
+## [0.1.1] - 2026-12-19
+
+### Changed
+- **TLS 1.3 only by default (`rustls` `tls12` moved behind opt-in feature).** Removed `"tls12"` from default `rustls` features in `Cargo.toml` and added opt-in `tls12 = ["rustls/tls12"]` (off by default). `hub_tls` now rejects TLS 1.2 signatures with `PeerIncompatible::Tls12NotOffered` unless `tls12` is explicitly enabled, preventing Cargo feature unification from re-enabling TLS 1.2 in TLS 1.3-only consumers (`benixos-hearth-host` SR-5). (#64)
+
 ## [0.1.0] - first public release (date set when published)
 
 > The crate was developed privately before this release. The entries below are that history, kept as written;
