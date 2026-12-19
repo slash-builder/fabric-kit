@@ -95,7 +95,7 @@ hpke = { version = "0.15.3", default-features = false, features = ["x25519", "ch
 # (every HPKE seal is single-shot with a fresh ephemeral key, so nonce reuse
 # is impossible by construction there) — that's `hpke`'s own internal choice,
 # not something built separately here.
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "getrandom"] }
 # Zeroize secret key material on drop (content keys, decrypted-key buffers).
 zeroize = { version = "1", features = ["zeroize_derive"] }
 # Constant-time comparison of secret-adjacent values (e.g. content-key equality).
