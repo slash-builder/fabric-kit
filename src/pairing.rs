@@ -25,7 +25,7 @@
 //! are the serialization boundary for that.
 
 use ed25519_dalek::{Signer, SigningKey};
-use rand::RngCore;
+use rand::TryRng;
 
 /// protocol.md: "The pair session expires after 60 seconds."
 pub const PAIRING_SESSION_TTL_SECONDS: u64 = 60;
@@ -50,7 +50,9 @@ impl DeviceKeypair {
         // ed25519-dalek 3's `SigningKey::generate` wants a `rand_core` 0.10 RNG; this crate's RNG is `rand` 0.8's `OsRng`.
         // Drawing the 32-byte seed here and calling `from_bytes` is exactly what `generate` does internally.
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(seed.as_mut_slice());
+        rand::rngs::SysRng
+            .try_fill_bytes(seed.as_mut_slice())
+            .expect("OS RNG unavailable");
         Self(SigningKey::from_bytes(&seed))
     }
 

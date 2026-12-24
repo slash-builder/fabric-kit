@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Dependency gate (default-deny): `slashbuilder-message-kit` 0.2 -> 0.2.1 (drops the build-time `prost-build`/`protox`/`prettyplease` closure); `thiserror` 1 -> 2, `sha2` 0.10 -> 0.11, `chacha20poly1305` 0.10 -> 0.11 and `rand` 0.8 -> 0.10 so each shares one copy with `hpke`, `ed25519-dalek` 3 and `tungstenite`. Internal only; no public API change.
+
 ### Known limitations
 - Plain `ws://` is accepted to any host when no CA pins are configured, so the Hello and any bearer token travel unencrypted. `ws://` is refused when pins are present. Documented under "Transport security" in the README and SECURITY.md; to be tightened (for example a non-loopback `ws://` only on explicit opt-in) in a later release.
 

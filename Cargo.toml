@@ -22,7 +22,7 @@ path = "src/lib.rs"
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 # rustls-tls-webpki-roots: pure-Rust TLS (rustls + bundled Mozilla roots), no
-# system OpenSSL — matches this repo's protox/prost-build "no system deps"
+# system OpenSSL — keeps this repo's "no system deps"
 # stance and avoids a vendored-OpenSSL cross-compile headache across
 # Courier's real target matrix (iOS/Android/macOS). Without a TLS feature
 # here, tokio-tungstenite's `connect_async` cannot upgrade to `wss://` at
@@ -31,14 +31,15 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # loopback dev hub ever worked). Found 2026-08-02 verifying Courier
 # connectivity against the newly-live production hub.
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-# The public web roots for a plain `wss://` connection (see `transport::ws_connect`). Already in the tree: it is what
-# tokio-tungstenite's `rustls-tls-webpki-roots` feature resolves.
+# The public web roots for a plain `wss://` connection (see `transport::ws_connect`). Kept at 1.x on purpose:
+# tokio-tungstenite 0.30 still resolves webpki-roots 0.26, so a second (data-only) copy stays in the tree until
+# tokio-tungstenite moves to 1.x; there is no 1.x-compatible way to share it from here.
 webpki-roots = "1"
 futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"
-thiserror = "1.0"
+thiserror = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 hex = "0.4"
 async-trait = "0.1"
@@ -48,10 +49,10 @@ async-trait = "0.1"
 # against, not just be internally consistent). Version 3, not 2: 2.x sits on
 # curve25519-dalek 4, which is inside RUSTSEC-2026-0620's range (fixed in 5.1.0).
 # The `rand_core` feature is off: `DeviceKeypair::generate` draws its own seed
-# from `rand` 0.8's OsRng and calls `SigningKey::from_bytes`, so no `rand_core`
+# from `rand`'s `SysRng` and calls `SigningKey::from_bytes`, so no `rand_core`
 # 0.10 RNG type ever crosses this crate's API.
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
-rand = "0.8"
+rand = "0.10"
 # F7 (hearth: docs/encryption.md 5.5): SHA-256 for the device
 # fingerprint the human compares during APPROVE. Display hashing over two
 # PUBLIC keys (ed25519_pubkey, x25519_pubkey) plus a context string --
@@ -59,10 +60,10 @@ rand = "0.8"
 # device_fingerprint_bytes` touches no secret material. NOT key derivation.
 # This intentionally trips the "deliberately absent" tripwire below --
 # checked, not bypassed; the tripwire's job was to make a reviewer stop
-# here, and it did. Pinned to "0.10" to match the version ed25519-dalek's
+# here, and it did. Pinned to "0.11" to match the version ed25519-dalek's
 # own tree already resolves to, so no second `sha2`/`digest` major enters
 # the tree.
-sha2 = "0.10"
+sha2 = "0.11"
 # Pinned household-CA trust for wss:// (src/hub_tls.rs, design): the same rustls,
 # rustls-webpki and pki-types versions tokio-tungstenite's rustls-tls-webpki-roots already resolves,
 # so no new crate enters the tree. No webpki-roots fallback for a pinned connection.
@@ -95,7 +96,7 @@ hpke = { version = "0.15.3", default-features = false, features = ["x25519", "ch
 # (every HPKE seal is single-shot with a fresh ephemeral key, so nonce reuse
 # is impossible by construction there) — that's `hpke`'s own internal choice,
 # not something built separately here.
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "getrandom"] }
 # Zeroize secret key material on drop (content keys, decrypted-key buffers).
 zeroize = { version = "1", features = ["zeroize_derive"] }
 # Constant-time comparison of secret-adjacent values (e.g. content-key equality).
@@ -109,17 +110,16 @@ subtle = "2"
 # HKDF-SHA256 internally; that dependency lives inside the `hpke` crate, not
 # here.
 #
-# rand_core: two generations now coexist on purpose. `hpke` 0.15 and `ed25519-dalek` 3 (curve25519-dalek 5) sit on
-# `rand_core` 0.10; `rand` 0.8 and `chacha20poly1305` 0.10 (via `aead` 0.5) stay on 0.6. No RNG type crosses between
-# them: this crate draws the Ed25519 seed and the XChaCha nonce from `rand` 0.8's OsRng, and `hpke` draws its own
-# ephemeral key through its `getrandom` feature. Do not hand a `rand` 0.8 RNG to an `hpke` or `ed25519-dalek` 3 call; a
-# mismatch surfaces as an inscrutable trait-bound error, not a version conflict.
+# rand_core: one generation. `rand` 0.10, `hpke` 0.15, `chacha20poly1305` 0.11 and `ed25519-dalek` 3 (curve25519-dalek 5)
+# all sit on `rand_core` 0.10, the same one `tokio-tungstenite` 0.30 already pulls in via `tungstenite`. This crate draws
+# the Ed25519 seed and the XChaCha nonce from `rand`'s `SysRng`; `hpke` draws its own ephemeral key through its
+# `getrandom` feature.
 
 # The wire contract. This crate does not vendor the `quickring.v1` schema and does not generate its own envelope
 # types: message-kit owns the one canonical copy and this crate consumes it. One versioned wire format, never two, and it
 # is never transcoded: crossing the box boundary only reframes the same bytes. `message_kit::{encode, decode}` is the
 # only envelope codec this crate uses, so `prost` is an implementation detail of message-kit.
-slashbuilder-message-kit = "0.2"
+slashbuilder-message-kit = "0.2.1"
 
 [features]
 default = []
