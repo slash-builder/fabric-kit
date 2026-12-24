@@ -119,7 +119,7 @@ subtle = "2"
 # types: message-kit owns the one canonical copy and this crate consumes it. One versioned wire format, never two, and it
 # is never transcoded: crossing the box boundary only reframes the same bytes. `message_kit::{encode, decode}` is the
 # only envelope codec this crate uses, so `prost` is an implementation detail of message-kit.
-slashbuilder-message-kit = "0.2.1"
+slashbuilder-message-kit = "0.3"
 
 [features]
 default = []

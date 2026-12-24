@@ -1099,9 +1099,9 @@ dependencies = [
 
 [[package]]
 name = "slashbuilder-message-kit"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f69fc8295ceca97d5a5312643fcec28fdad2a08fc9b913ae4c8ae3806953aa3"
+checksum = "6d751f0901b1d0c7c0f96898df47aa963969e2a9cc6fcc1ee0012a133f13c86e"
 dependencies = [
  "async-trait",
  "bytes",

@@ -624,6 +624,7 @@ pub(crate) async fn recording_hub_plain(
                     max_envelope_size: 1 << 20,
                     hello_challenge: Vec::new(),
                     server_version: "xr".into(),
+                    hello_pop_format: 0,
                 })),
                 Body::THello(_) => Some(Body::RHello(v1::RHello {
                     session_id: "s".into(),
