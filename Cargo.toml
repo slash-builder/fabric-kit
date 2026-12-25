@@ -83,7 +83,7 @@ webpki = { package = "rustls-webpki", version = "0.103.17" }
 # HKDF-SHA256) / HKDF-SHA256 / ChaCha20-Poly1305 (§5.7's `hpke_suite = 0x01`).
 # `hpke` (rust-hpke), not `hpke-rs`: pure Rust on RustCrypto traits, no
 # backend-crate selection, no system dependency — matches this repo's
-# `protox`/`rustls` no-system-deps stance (Courier cross-compiles to
+# `rustls` no-system-deps stance (Courier cross-compiles to
 # iOS/Android/macOS). Mint/serialize the sealing keypair through `hpke`'s own
 # `Kem` API only — deliberately NOT `x25519-dalek` directly: "two paths to
 # one key type is how you get two encodings" (§5.9).
