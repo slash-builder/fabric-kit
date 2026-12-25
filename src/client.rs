@@ -1227,7 +1227,10 @@ impl FabricClient {
     /// its bearer token alone, because it could not tell. (This used to fall
     /// back to bearer-only. Every hub of this protocol issues a 32-byte
     /// challenge; use [`Self::connect`] for a session that is meant to be
-    /// bearer-only.)
+    /// bearer-only.) If the hub negotiates an unsupported
+    /// `RVersion.hello_pop_format` (anything other than `0`), the call fails
+    /// closed with [`FabricError::Protocol`] before signing or sending
+    /// `THello`.
     pub async fn connect_signed(
         url: &str,
         bearer_token: &str,
@@ -1311,22 +1314,26 @@ impl FabricClient {
                 max_envelope_size: 0,
             }))
             .await?;
-        let (hello_challenge, negotiated_max_envelope_size, server_version) = match body {
-            Body::RVersion(v) if v.version == PROTOCOL_VERSION => {
-                (v.hello_challenge, v.max_envelope_size, v.server_version)
-            }
-            Body::RVersion(v) => {
-                return Err(FabricError::Protocol(format!(
-                    "hub speaks unsupported version {}",
-                    v.version
-                )))
-            }
-            other => {
-                return Err(FabricError::Protocol(format!(
-                    "expected RVersion, got {other:?}"
-                )))
-            }
-        };
+        let (hello_challenge, hello_pop_format, negotiated_max_envelope_size, server_version) =
+            match body {
+                Body::RVersion(v) if v.version == PROTOCOL_VERSION => (
+                    v.hello_challenge,
+                    v.hello_pop_format,
+                    v.max_envelope_size,
+                    v.server_version,
+                ),
+                Body::RVersion(v) => {
+                    return Err(FabricError::Protocol(format!(
+                        "hub speaks unsupported version {}",
+                        v.version
+                    )))
+                }
+                other => {
+                    return Err(FabricError::Protocol(format!(
+                        "expected RVersion, got {other:?}"
+                    )))
+                }
+            };
 
         // Device proof-of-possession: sign (challenge ‖ account_id ‖ device_id)
         // with the device key, when both a signer and a challenge are present.
@@ -1351,6 +1358,15 @@ impl FabricClient {
                      and use only A-Z, a-z, 0-9 and '-' (SR-5)"
                         .into(),
                 ));
+            }
+            // Fail closed on any PoP format this client does not implement
+            // (Step 1 of the PoP format rollout): never sign format 0 bytes
+            // when the hub asked for another format, and never send THello.
+            if hello_pop_format != 0 {
+                return Err(FabricError::Protocol(format!(
+                    "refusing to sign a Hello: unsupported RVersion.hello_pop_format \
+                     {hello_pop_format} (only format 0 is supported)"
+                )));
             }
         }
         if signer.is_some() && hello_challenge.is_empty() {
@@ -3520,6 +3536,14 @@ mod tests {
         challenge: Vec<u8>,
         report: mpsc::Sender<(Vec<u8>, Vec<u8>)>,
     ) -> (Box<dyn TransportTx>, Box<dyn TransportRx>) {
+        spawn_challenge_hub_with_pop_format(challenge, 0, report)
+    }
+
+    fn spawn_challenge_hub_with_pop_format(
+        challenge: Vec<u8>,
+        hello_pop_format: u32,
+        report: mpsc::Sender<(Vec<u8>, Vec<u8>)>,
+    ) -> (Box<dyn TransportTx>, Box<dyn TransportRx>) {
         let (client_out_tx, mut client_out_rx) = mpsc::channel::<Vec<u8>>(32);
         let (hub_out_tx, hub_out_rx) = mpsc::channel::<Vec<u8>>(32);
         tokio::spawn(async move {
@@ -3535,7 +3559,7 @@ mod tests {
                                 max_envelope_size: 1024 * 1024,
                                 hello_challenge: challenge.clone(),
                                 server_version: "mock-hub-test".to_string(),
-                                hello_pop_format: 0,
+                                hello_pop_format,
                             }),
                         );
                         let _ = hub_out_tx.send(r).await;
@@ -3728,6 +3752,110 @@ mod tests {
             .expect("connect");
         let (_challenge, sig) = report_rx.recv().await.expect("hub saw THello");
         assert!(sig.is_empty(), "plain connect never signs");
+    }
+
+    #[tokio::test]
+    async fn connect_signed_succeeds_with_hello_pop_format_0() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+        let kp = DeviceKeypair::generate();
+        let pubkey = kp.public_key_bytes();
+        let challenge = vec![0x42; 32];
+        let (report_tx, mut report_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_challenge_hub_with_pop_format(challenge.clone(), 0, report_tx);
+
+        let client = FabricClient::connect_signed_over(tx, rx, "tok", "dev-42", "acct-paired", &kp)
+            .await
+            .expect("connect_signed with hello_pop_format == 0 must succeed");
+        assert_eq!(client.session().account_id, "acct-paired");
+
+        let (got_challenge, sig) = report_rx.recv().await.expect("hub saw THello");
+        assert_eq!(got_challenge, challenge);
+        let mut expected_msg = got_challenge;
+        expected_msg.extend_from_slice(b"acct-paired");
+        expected_msg.extend_from_slice(b"dev-42");
+        let vk = VerifyingKey::from_bytes(&pubkey).unwrap();
+        let sig = Signature::from_bytes(&sig.try_into().expect("64-byte sig"));
+        vk.verify(&expected_msg, &sig)
+            .expect("format 0 signature must still verify over challenge || account || device");
+    }
+
+    #[tokio::test]
+    async fn connect_signed_refuses_hello_pop_format_1_without_sending_hello() {
+        let kp = DeviceKeypair::generate();
+        let challenge = vec![0x5A; 32];
+        let (report_tx, mut report_rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_challenge_hub_with_pop_format(challenge, 1, report_tx);
+
+        match FabricClient::connect_signed_over(tx, rx, "tok", "dev-42", "acct-paired", &kp).await {
+            Err(FabricError::Protocol(msg)) => {
+                assert!(
+                    msg.contains("hello_pop_format") && msg.contains('1'),
+                    "unexpected error message: {msg}"
+                );
+            }
+            Err(other) => panic!("expected Protocol refusal, got {other:?}"),
+            Ok(_) => panic!("connect_signed must fail closed on hello_pop_format == 1"),
+        }
+
+        // Waiting for the channel to close ensures the hub task drained every
+        // outbound frame before exiting; None proves zero THello frames arrived.
+        assert!(
+            report_rx.recv().await.is_none(),
+            "hub must receive zero THello frames when hello_pop_format == 1 is refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_signed_refuses_unknown_hello_pop_format_without_sending_hello() {
+        for format in [2u32, 99, u32::MAX] {
+            let kp = DeviceKeypair::generate();
+            let challenge = vec![0x5A; 32];
+            let (report_tx, mut report_rx) = mpsc::channel(1);
+            let (tx, rx) = spawn_challenge_hub_with_pop_format(challenge, format, report_tx);
+
+            match FabricClient::connect_signed_over(tx, rx, "tok", "dev-42", "acct-paired", &kp)
+                .await
+            {
+                Err(FabricError::Protocol(msg)) => {
+                    assert!(
+                        msg.contains("hello_pop_format") && msg.contains(&format.to_string()),
+                        "format {format}: unexpected error message: {msg}"
+                    );
+                }
+                Err(other) => panic!("format {format}: expected Protocol refusal, got {other:?}"),
+                Ok(_) => panic!("format {format}: connect_signed must fail closed"),
+            }
+
+            assert!(
+                report_rx.recv().await.is_none(),
+                "format {format}: hub must receive zero THello frames"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_connect_succeeds_with_nonzero_hello_pop_format() {
+        // Unsigned connects hold no signer and never sign a PoP, so a nonzero
+        // hello_pop_format must not break them.
+        for format in [1u32, 99] {
+            let challenge = vec![0x5A; 32];
+            let (report_tx, mut report_rx) = mpsc::channel(1);
+            let (tx, rx) = spawn_challenge_hub_with_pop_format(challenge, format, report_tx);
+
+            let client = FabricClient::connect_over(tx, rx, "tok", "dev-42")
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("unsigned connect must succeed for hello_pop_format == {format}: {e:?}")
+                });
+            assert_eq!(client.session().account_id, "acct-paired");
+
+            let (_challenge, sig) = report_rx.recv().await.expect("hub saw THello");
+            assert!(
+                sig.is_empty(),
+                "format {format}: unsigned connect must not send a device_key_signature"
+            );
+        }
     }
 
     #[tokio::test]
