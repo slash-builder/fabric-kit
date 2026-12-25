@@ -82,7 +82,7 @@ use hpke::{
     single_shot_open, single_shot_seal, Deserializable, Kem as KemTrait, OpModeR, OpModeS,
     Serializable,
 };
-use rand::RngCore;
+use rand::TryRng;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -233,7 +233,9 @@ impl SymmetricKey {
     /// reason).
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut bytes)
+            .expect("OS RNG unavailable");
         Self(bytes)
     }
 
@@ -310,7 +312,7 @@ pub fn encrypt_with_nonce(
         .map_err(|_| FabricError::Protocol("invalid symmetric key length".into()))?;
     cipher
         .encrypt(
-            XNonce::from_slice(nonce),
+            &XNonce::from(*nonce),
             Payload {
                 msg: plaintext,
                 aad,
@@ -332,7 +334,7 @@ pub fn decrypt(
         .map_err(|_| FabricError::Protocol("invalid symmetric key length".into()))?;
     cipher
         .decrypt(
-            XNonce::from_slice(nonce),
+            &XNonce::from(*nonce),
             Payload {
                 msg: ciphertext,
                 aad,
@@ -430,7 +432,9 @@ pub fn unwrap_key(
 
 fn random_xnonce() -> [u8; 24] {
     let mut nonce = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut nonce)
+        .expect("OS RNG unavailable");
     nonce
 }
 

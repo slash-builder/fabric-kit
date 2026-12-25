@@ -113,7 +113,7 @@
 //! selection interacts with retention (§3.6) in ways this module does not
 //! own.
 
-use rand::RngCore;
+use rand::TryRng;
 
 use crate::error::FabricError;
 use crate::sealing::{self, SymmetricKey};
@@ -254,7 +254,9 @@ pub(crate) fn seal_frame_with(
     build_inner: impl FnOnce(&[u8]) -> Result<Vec<u8>, FabricError>,
 ) -> Result<Vec<u8>, FabricError> {
     let mut nonce = [0u8; NONCE_LEN];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut nonce)
+        .expect("OS RNG unavailable");
 
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(&MAGIC);

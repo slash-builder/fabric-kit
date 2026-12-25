@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use message_kit::messages as v1;
 use message_kit::{decode, encode, Body, Envelope, MAX_ENVELOPE_BYTES};
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 use tokio::sync::mpsc;
 
 use crate::client::{Delivery, FabricClient, PairClaimNotice, PROTOCOL_VERSION};
@@ -860,30 +860,30 @@ async fn xr_fuzz_authenticate_never_panics_or_admits_a_mutation() {
         clock.clone(),
         AuthConfig::default().replay_capacity(usize::MAX),
     );
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut oks = 0usize;
     for i in 0..iters {
         let mode = i % 5;
         let frame: Vec<u8> = match mode {
             0 => {
-                let n = rng.gen_range(0..200);
-                (0..n).map(|_| rng.gen()).collect()
+                let n = rng.random_range(0..200);
+                (0..n).map(|_| rng.random()).collect()
             }
             1 | 2 => {
                 // a valid seal, attacker-chosen flags and plaintext
                 let mut h = Vec::new();
                 h.extend_from_slice(b"QRE1");
                 h.extend_from_slice(&[1, 1]);
-                let flags: u16 = if mode == 1 { 3 } else { rng.gen() };
+                let flags: u16 = if mode == 1 { 3 } else { rng.random() };
                 h.extend_from_slice(&flags.to_be_bytes());
                 h.extend_from_slice(&KEY_ID);
                 h.extend_from_slice(&0u32.to_be_bytes());
                 let mut nonce = [0u8; 24];
                 rng.fill_bytes(&mut nonce);
                 h.extend_from_slice(&nonce);
-                let n = rng.gen_range(0..160);
-                let mut pt: Vec<u8> = (0..n).map(|_| rng.gen()).collect();
-                if n > 72 && rng.gen_bool(0.5) {
+                let n = rng.random_range(0..160);
+                let mut pt: Vec<u8> = (0..n).map(|_| rng.random()).collect();
+                if n > 72 && rng.random_bool(0.5) {
                     pt[72] = 255; // type_len overrun
                 }
                 let aad = frame_aad(&h, &own_topic(), "dev-a").unwrap();
@@ -894,13 +894,13 @@ async fn xr_fuzz_authenticate_never_panics_or_admits_a_mutation() {
             _ => {
                 let good = signed(&key, &a, "dev-a", T0);
                 let mut f = good.clone();
-                let flips = rng.gen_range(1..4);
+                let flips = rng.random_range(1..4);
                 for _ in 0..flips {
-                    let p = rng.gen_range(0..f.len());
-                    f[p] ^= 1 << rng.gen_range(0..8);
+                    let p = rng.random_range(0..f.len());
+                    f[p] ^= 1 << rng.random_range(0..8);
                 }
-                if rng.gen_bool(0.1) {
-                    let cut = rng.gen_range(0..f.len());
+                if rng.random_bool(0.1) {
+                    let cut = rng.random_range(0..f.len());
                     f.truncate(cut);
                 }
                 if f == good {
@@ -929,10 +929,10 @@ async fn xr_fuzz_authenticate_never_panics_or_admits_a_mutation() {
 /// parses after authentication).
 #[test]
 fn xr_fuzz_inner_parsers_never_panic() {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     for _ in 0..200_000 {
-        let n = rng.gen_range(0..64);
-        let b: Vec<u8> = (0..n).map(|_| rng.gen()).collect();
+        let n = rng.random_range(0..64);
+        let b: Vec<u8> = (0..n).map(|_| rng.random()).collect();
         let _ = decode(&b, MAX_ENVELOPE_BYTES);
         let _ = crate::raw::RawFrame::parse(b.clone());
         let _ = crate::payload::split_inner_payload_type(&b);
