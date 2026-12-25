@@ -452,6 +452,7 @@ impl RawSession {
                 subscription_id: sub_id,
                 since_ms,
                 limit: 100,
+                after_message_id: None,
             }))
             .await
         {

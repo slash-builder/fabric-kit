@@ -1907,6 +1907,9 @@ impl FabricClient {
                 subscription_id: subscription_id.to_string(),
                 since_ms,
                 limit,
+                // No cursor id half: `since_ms` alone, exactly as before message-kit 0.3. `None` (absent) and
+                // `Some("")` are different cursors on the wire, so this is deliberately absent, not empty.
+                after_message_id: None,
             }))
             .await?;
         match body {
@@ -3381,6 +3384,7 @@ mod tests {
                                 max_envelope_size: 1024 * 1024,
                                 hello_challenge: Vec::new(),
                                 server_version: "mock-hub-test".to_string(),
+                                hello_pop_format: 0,
                             }),
                         );
                         let _ = hub_out_tx.send(r).await;
@@ -3531,6 +3535,7 @@ mod tests {
                                 max_envelope_size: 1024 * 1024,
                                 hello_challenge: challenge.clone(),
                                 server_version: "mock-hub-test".to_string(),
+                                hello_pop_format: 0,
                             }),
                         );
                         let _ = hub_out_tx.send(r).await;
@@ -3819,6 +3824,7 @@ mod tests {
                                 max_envelope_size: 1024 * 1024,
                                 hello_challenge: Vec::new(),
                                 server_version: "mock-hub-test".to_string(),
+                                hello_pop_format: 0,
                             }),
                         );
                         let _ = hub_out_tx.send(r).await;
@@ -3927,6 +3933,7 @@ mod tests {
                                     max_envelope_size: 1024 * 1024,
                                     hello_challenge: Vec::new(),
                                     server_version: "mock-hub-test".to_string(),
+                                    hello_pop_format: 0,
                                 }),
                             ))
                             .await;
@@ -4257,6 +4264,7 @@ mod tests {
                                 max_envelope_size: 1024 * 1024,
                                 hello_challenge: Vec::new(),
                                 server_version: "mock-hub-test".to_string(),
+                                hello_pop_format: 0,
                             }),
                         );
                         let _ = hub_out_tx.send(r).await;
@@ -4500,6 +4508,7 @@ mod tests {
                         max_envelope_size: 1024 * 1024,
                         hello_challenge: Vec::new(),
                         server_version: "mock-recording".to_string(),
+                        hello_pop_format: 0,
                     })),
                     Body::THello(_) => Some(Body::RHello(v1::RHello {
                         session_id: "sess".to_string(),
@@ -4536,6 +4545,7 @@ mod tests {
                         }],
                         has_more: true,
                         server_time_ms: 42,
+                        cursor_applied: false,
                     })),
                     _ => None,
                 };

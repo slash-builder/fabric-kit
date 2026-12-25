@@ -83,8 +83,8 @@ impl HouseholdAuthorityRoot {
     /// authority (never in a bootstrap/operator context — see this
     /// module's docs).
     pub fn generate() -> Self {
-        // ed25519-dalek 3's `SigningKey::generate` wants a `rand_core` 0.10 RNG; this crate's RNG is `rand` 0.8's `OsRng`.
-        // Drawing the 32-byte seed here and calling `from_bytes` is exactly what `generate` does internally.
+        // This crate's RNG is `rand` 0.10's `SysRng`, the OS CSPRNG (getrandom; the vDSO fast path on Linux).
+        // Drawing the 32-byte seed here and calling `from_bytes` is exactly what `SigningKey::generate` does internally.
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
         rand::rngs::SysRng
             .try_fill_bytes(seed.as_mut_slice())
